@@ -4041,6 +4041,29 @@ t_resign_uki()
 	return 0
 }
 
+# The root devices are compared as strings, not as a regex.  A label
+# can have "(" (jq failed, and no entry was found) or "." (it matched
+# any character).  "root=" must start an option (not "xroot=")
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_entries_root_names()
+{
+	load
+	local entryfile="$workdir/entries.json" entry_token=t subvol_prefix=@ all_rootfs_cache="/dev/vda2|LABEL=my(root|LABEL=a.b"
+	bootctl_entries()
+	{
+		jq -n '[{id: "t-label-5.conf", options: "root=LABEL=my(root rootflags=subvol=@/.snapshots/5/snapshot"},
+			{id: "t-dot-5.conf", options: "root=LABEL=aXb rootflags=subvol=@/.snapshots/5/snapshot"},
+			{id: "t-prefix-5.conf", options: "xroot=/dev/vda2 rootflags=subvol=@/.snapshots/5/snapshot"},
+			{id: "t-device-5.conf", options: "quiet  root=/dev/vda2 rootflags=subvol=@/.snapshots/5/snapshot"},
+			{id: "t-none.conf"}]'
+	}
+	update_entries_for_this_system
+	is "this system" "t-label-5.conf t-device-5.conf" "$(jq -r '[.[].id] | join(" ")' "$entryfile")"
+	update_entries_for_snapshot 5
+	is "snapshot 5" "t-label-5.conf t-device-5.conf" "$(jq -r '[.[].id] | join(" ")' "$entryfile")"
+	return 0
+}
+
 # `set_default_entry` refuses an entry that is not there
 # shellcheck disable=SC2034  # read by the sourced library
 t_set_default_unknown()
@@ -5125,6 +5148,7 @@ done <<-'EOF'
 	t_uki_signer_changed        uki_signer_changed: the next boot measures another certificate into PCR 7, for a UKI or a kernel
 	t_resign_all_ukis           resign_all_ukis installs only the kernels that have a UKI entry
 	t_resign_uki                resign_uki builds the UKI again from its own sections, once per run
+	t_entries_root_names        the root devices are compared as strings, also with "(" or "." in a label
 	t_set_default_unknown       set_default_entry refuses an entry that is not there
 	t_pcr_lists                 remove_pcr and policy_missing_pcrs, policy_extra_pcrs on comma lists of PCRs
 	t_pcrlock_file_cache        a cached variation is written also when its directory is gone

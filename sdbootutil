@@ -2064,6 +2064,14 @@ all_rootfs()
 	echo "$all_rootfs_cache"
 }
 
+# The jq function "has_root": the options of the entry have a "root="
+# with one of the root devices of this system.  The devices are in
+# $roots, separated by "|" (see `get_all_rootfs`).  They are compared
+# as strings.  A label can have characters that a regex reads, such as
+# "(" or "."
+# shellcheck disable=SC2016  # jq variables
+jq_has_root='def has_root: ($roots | split("|")) as $r | any(.options // "" | split(" ")[]; startswith("root=") and (.[5:] | IN($r[])));'
+
 # The entries of this system come in two forms.  The ones that
 # sdbootutil writes name the root and the snapshot in "options".  The
 # ones made by "bootctl link" have no "options": their file name is
@@ -2075,22 +2083,19 @@ update_entries_for_snapshot()
 {
 	local n="$1"
 	[ -n "$n" ] || { update_entries_for_this_system; return; }
-	local root
-	root="$(all_rootfs)"
 
 	# "root=" and "rootflags=" can be in any order.  Each one must
 	# match a whole option
-	update_entries jq "[.[]|select((.options // \"\" | test(\"(^| )root=(?:$root)( |$)\") and test(\"(^| )rootflags=subvol=${subvol_prefix}/.snapshots/$n/snapshot( |$)\"))
-				   or (.type == \"type1\" and (.id|test(\"^${entry_token}-commit_${n}[.@+]\"))))]"
+	update_entries jq --arg roots "$(all_rootfs)" "$jq_has_root
+		[.[]|select((has_root and (.options | test(\"(^| )rootflags=subvol=${subvol_prefix}/.snapshots/$n/snapshot( |$)\")))
+			   or (.type == \"type1\" and (.id|test(\"^${entry_token}-commit_${n}[.@+]\"))))]"
 }
 
 update_entries_for_this_system()
 {
-	local root
-	root="$(all_rootfs)"
-
-	update_entries jq "[.[]|select((.options // \"\"|test(\"root=(?:$root)(?: |$)\"))
-				   or (.type == \"type1\" and (.id|startswith(\"${entry_token}-commit_\"))))]"
+	update_entries jq --arg roots "$(all_rootfs)" "$jq_has_root
+		[.[]|select(has_root
+			   or (.type == \"type1\" and (.id|startswith(\"${entry_token}-commit_\"))))]"
 }
 
 update_entries_for_extra()
