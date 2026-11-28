@@ -171,17 +171,19 @@ The copy of the ESP drops the published `pcrlock.json`, which belongs
 to the TPM2 of the machine. Then `add-all-kernels` writes the entries
 of the configuration of the test, and the newest one becomes the
 default and the only entry. sdbootutil reads the PCRs from
-`SDB_TPM_SYSFS`, and the userspace log from
-`SYSTEMD_MEASURE_LOG_USERSPACE` (the variable that systemd reads too).
-A PCR dropped from the policy fails the case.
+`SDB_TPM_SYSFS`, the userspace log from `SYSTEMD_MEASURE_LOG_USERSPACE`
+(the variable that systemd reads too), and the root file system of the
+anchor from `SDB_ROOT_MOUNT`. A PCR dropped from the policy fails the
+case.
 
 ```console
 # tests/swtpm
 ok   t_enroll
 ok   t_update
 ok   t_deadlock
+ok   t_pcr15
 
-3 cases, 0 failed
+4 cases, 0 failed
 ```
 
 - `t_enroll`: the device opens after the enrollment.
@@ -191,6 +193,10 @@ ok   t_deadlock
 - `t_deadlock`: github issue 250. After a boot that was not predicted,
   `update-predictions` without the recovery PIN fails, and says why.
   With the PIN it works.
+- `t_pcr15`: the anchor carries the root file system, and a second
+  device is opened after the initrd. The slot of the anchor opens only
+  while PCR 15 is zero. The slot of the second device opens only after
+  the anchor and the end of the initrd are measured.
 
 It needs root, `swtpm`, `libtss2-tcti-swtpm0`, `tpm2.0-tools`, loop
 devices and device-mapper. It runs on a guest, as it describes the boot

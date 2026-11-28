@@ -49,15 +49,20 @@ workdir="$(mktemp -d -p /var/tmp swtpm-test.XXXXXX)" || exit 1
 # option
 tcti="swtpm:path=$workdir/swtpm.sock"
 loop=""
+late_loop=""
+mid_loop=""
 esp_loop=""
 failed=0
 cases=0
 
 cleanup()
 {
-	umount "$workdir/esp" 2> /dev/null
+	umount "$workdir/esp" "$workdir/root" 2> /dev/null
+	[ ! -e /dev/mapper/swtpm-root ] || cryptsetup close swtpm-root
 	[ -z "$esp_loop" ] || losetup -d "$esp_loop" 2> /dev/null
 	[ -z "$loop" ] || losetup -d "$loop" 2> /dev/null
+	[ -z "$late_loop" ] || losetup -d "$late_loop" 2> /dev/null
+	[ -z "$mid_loop" ] || losetup -d "$mid_loop" 2> /dev/null
 	[ ! -e "$workdir/swtpm.pid" ] || kill "$(cat "$workdir/swtpm.pid")" 2> /dev/null
 	local key
 	for key in "${KEYS[@]}"; do
@@ -253,6 +258,11 @@ setup()
 
 	truncate -s 32M "$workdir/disk.img"
 	loop="$(losetup --show -f "$workdir/disk.img")"
+	# More devices, for the cases with more than one
+	truncate -s 32M "$workdir/late.img"
+	late_loop="$(losetup --show -f "$workdir/late.img")"
+	truncate -s 32M "$workdir/mid.img"
+	mid_loop="$(losetup --show -f "$workdir/mid.img")"
 }
 
 # A LUKS2 device "$1" with only the password
@@ -330,11 +340,38 @@ sdb()
 	return "$rc"
 }
 
-# Whether the TPM2 opens the image, as systemd-cryptsetup does at boot
+# A measurement of systemd into PCR 15: the event "$1" with the string
+# "$2" and the digest "$3".  It goes into the TPM2 and into the log, as
+# systemd does
+measure_pcr15()
+{
+	extend 15 "$3"
+	printf '\036' >> "$workdir/userspace.log"
+	jq -cn --arg type "$1" --arg string "$2" --arg digest "$3" \
+		'{pcr: 15, digests: [{hashAlg: "sha256", digest: $digest}],
+		  content: {eventType: $type, string: $string}}' >> "$workdir/userspace.log"
+}
+
+# The initrd measures the volume key of the anchor "$1".  The digest is
+# made up: sdbootutil takes it from the log, and never computes it
+measure_volume_key()
+{
+	measure_pcr15 volume-key "cryptsetup:cr_swtpm:$(cryptsetup luksUUID "$1")" \
+		"$(echo -n "volume key of $1" | sha256sum | cut -d' ' -f1)"
+}
+
+# measure-pcr-boundary.service measures the end of the initrd
+measure_leave_initrd()
+{
+	measure_pcr15 phase leave-initrd "$(echo -n leave-initrd | sha256sum | cut -d' ' -f1)"
+}
+
+# Whether the TPM2 opens the device "$1" (by default the one of the
+# test), as systemd-cryptsetup does at boot
 unseals()
 {
 	local rc=0
-	/usr/lib/systemd/systemd-cryptsetup attach swtpm-test "$loop" none \
+	/usr/lib/systemd/systemd-cryptsetup attach swtpm-test "${1:-$loop}" none \
 		"tpm2-device=$tcti,headless=1" > "$workdir/attach" 2>&1 || rc=$?
 	[ ! -e /dev/mapper/swtpm-test ] || /usr/lib/systemd/systemd-cryptsetup detach swtpm-test
 	return "$rc"
@@ -392,8 +429,72 @@ t_deadlock()
 	unseals || fail "the TPM2 does not open the device after the update with the recovery PIN: $(tail -n 2 "$workdir/attach")"
 }
 
+# PCR 15.  The anchor carries the root file system, and measures its
+# volume key in the initrd.  Its slot is bound to PCR 15 still zero.  The
+# initrd also opens a second device, so its slot is bound to PCR 15 after
+# the anchor.  A third device is opened after the initrd, so its slot is
+# also bound to PCR 15 after the end of the initrd.  So each slot opens
+# only at its own place in the boot
+t_pcr15()
+{
+	reset
+	luks_format "$mid_loop"
+	luks_format "$late_loop"
+	# Without encryption on the machine, dracut leaves out the crypttab
+	echo 'add_dracutmodules+=" crypt "' > /etc/dracut.conf.d/90-swtpm-test.conf
+	# The anchor measures already.  Adding the option changes
+	# /etc/crypttab, then sdbootutil installs all the kernels again.  With
+	# three kernels, PCR 4 has too many values (bsc#1274948)
+	echo "cr_swtpm $loop none tpm2-device=auto,tpm2-measure-pcr=yes" > /etc/crypttab
+	echo "cr_mid $mid_loop none tpm2-device=auto,x-initrd.attach" >> /etc/crypttab
+	echo "cr_late $late_loop none tpm2-device=auto" >> /etc/crypttab
+	# The root file system of the test, on the anchor
+	echo -n linux | cryptsetup open "$loop" swtpm-root -
+	mkfs.ext4 -q /dev/mapper/swtpm-root
+	udevadm settle
+	mkdir -p "$workdir/root"
+	mount /dev/mapper/swtpm-root "$workdir/root"
+
+	# This boot, up to the running system
+	start_tpm
+	# The initrd gets the crypttab with the second device
+	sdb mkinitrd || { fail "mkinitrd failed: $(tail -n 5 "$workdir/out")"; return; }
+	measure_volume_key "$loop"
+	measure_leave_initrd
+	PW=linux RECOVERY_PIN=1234 SDB_ROOT_MOUNT="$workdir/root" sdb enroll --method tpm2
+	local rc=$?
+	umount "$workdir/root"
+	cryptsetup close swtpm-root
+	[ "$rc" -eq 0 ] || { fail "enroll failed: $(tail -n 5 "$workdir/out")"; return; }
+	grep -q "^cr_swtpm .*tpm2-measure-pcr=yes" /etc/crypttab || \
+		fail "the anchor does not measure anymore: $(cat /etc/crypttab)"
+	! grep -q "^cr_\(mid\|late\) .*tpm2-measure-pcr=yes" /etc/crypttab || \
+		fail "another device also measures: $(cat /etc/crypttab)"
+	local initrd
+	initrd="$(bootctl list --json=short 2> /dev/null | jq -r 'first(.[] | select(.isDefault)) | .initrd[0]')"
+	lsinitrd -f etc/crypttab "$workdir/esp$initrd" | grep -q "^cr_mid " || \
+		fail "the initrd does not open the second device: $(lsinitrd -f etc/crypttab "$workdir/esp$initrd")"
+	! unseals "$loop" || fail "the TPM2 opens the anchor on the running system"
+	! unseals "$mid_loop" || fail "the TPM2 opens the second device on the running system"
+	unseals "$late_loop" || fail "the TPM2 does not open the third device on the running system: $(tail -n 2 "$workdir/attach")"
+
+	# The next boot, step by step
+	reboot_tpm
+	unseals "$loop" || fail "the TPM2 does not open the anchor in the initrd: $(tail -n 2 "$workdir/attach")"
+	! unseals "$mid_loop" || fail "the TPM2 opens the second device before the anchor"
+	! unseals "$late_loop" || fail "the TPM2 opens the third device before the anchor"
+	measure_volume_key "$loop"
+	! unseals "$loop" || fail "the TPM2 opens the anchor after it was measured"
+	unseals "$mid_loop" || fail "the TPM2 does not open the second device in the initrd: $(tail -n 2 "$workdir/attach")"
+	! unseals "$late_loop" || fail "the TPM2 opens the third device in the initrd"
+	measure_leave_initrd
+	! unseals "$loop" || fail "the TPM2 opens the anchor after the initrd"
+	! unseals "$mid_loop" || fail "the TPM2 opens the second device after the initrd"
+	unseals "$late_loop" || fail "the TPM2 does not open the third device after the initrd: $(tail -n 2 "$workdir/attach")"
+}
+
 setup
-[ "$#" -gt 0 ] || set -- t_enroll t_update t_deadlock
+[ "$#" -gt 0 ] || set -- t_enroll t_update t_deadlock t_pcr15
 for case in "$@"; do
 	case_failed=0
 	cases=$((cases + 1))
