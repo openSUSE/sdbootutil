@@ -1,0 +1,221 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
+#
+# Write a synthetic TCG2 firmware event log, and the list of digests to
+# extend into a software TPM so that its PCRs agree with the log.
+#
+# A real firmware log cannot be predicted, and it differs between
+# machines.  A synthetic one makes the tests repeatable, and a scenario
+# is a different list of events.  The digests of the files come from
+# systemd-pcrlock itself, from the same "lock-*" verb that sdbootutil
+# uses.  So the log matches the predictions by construction.  The
+# events whose data pcrlock checks (separators, actions, variables)
+# get the digest of their data, as the firmware does.
+#
+# Usage:
+#   tests/tcglog SCENARIO LOG REPLAY
+#
+# SCENARIO has one event per line, "#" comments allowed:
+#   PCR separator
+#   PCR action TEXT
+#   PCR variable NAME-GUID [FILE]   an EFI variable, from efivarfs or from
+#                                   FILE (without the 4 bytes of
+#                                   attributes).  A variable that is not
+#                                   set is measured with no data
+#   PCR authority NAME-GUID [FILE]  the same, as the authority of an image
+#                                   (shim measures SbatLevel this way)
+#   PCR pe FILE                     a boot application (lock-pe)
+#   - lock VERB FILE                every record of `systemd-pcrlock VERB
+#                                   FILE`, each in its own PCR (for
+#                                   example lock-uki: the UKI, the
+#                                   sections in PCR 11)
+#   PCR initrd FILE                 the initrd that the kernel measures
+#   PCR cmdline TEXT                the command line that the kernel
+#                                   measures
+#   PCR raw HEX                     any sha256 digest, as an event tag
+#
+# LOG is the binary log.  REPLAY gets one "PCR sha256-digest" per line.
+
+set -eu
+
+[ "$#" -eq 3 ] || { sed -ne '/^# Usage:/,/^$/{s/^#\( \|$\)//;p}' "$0" >&2; exit 1; }
+scenario="$1" log="$2" replay="$3"
+
+pcrlock=/usr/lib/systemd/systemd-pcrlock
+[ -x "$pcrlock" ] || pcrlock="$(command -v systemd-pcrlock)" || { echo "systemd-pcrlock is not installed" >&2; exit 1; }
+
+efivarfs=/sys/firmware/efi/efivars
+
+EV_NO_ACTION=$((0x3))
+EV_SEPARATOR=$((0x4))
+EV_EVENT_TAG=$((0x6))
+EV_EFI_VARIABLE_DRIVER_CONFIG=$((0x80000001))
+EV_EFI_BOOT_SERVICES_APPLICATION=$((0x80000003))
+EV_EFI_ACTION=$((0x80000007))
+EV_EFI_VARIABLE_AUTHORITY=$((0x800000E0))
+TPM_ALG_SHA256=$((0x000B))
+# The tags of the Linux kernel for its PCR 9 events
+LINUX_TAG_CMDLINE=$((0x8F3B22EC))
+LINUX_TAG_INITRD=$((0x8F3B22ED))
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+# Little-endian integers and raw bytes, written to stdout.  printf, as
+# echo cannot write every byte
+u8() { printf "\\x$(printf '%02x' "$1")"; }
+le16() { u8 $(($1 & 0xff)); u8 $((($1 >> 8) & 0xff)); }
+le32() { le16 $(($1 & 0xffff)); le16 $((($1 >> 16) & 0xffff)); }
+le64() { le32 $(($1 & 0xffffffff)); le32 $((($1 >> 32) & 0xffffffff)); }
+hexbytes() { printf "$(sed 's/../\\x&/g' <<<"$1")"; }
+utf16() { echo -n "$1" | iconv -f UTF-8 -t UTF-16LE; }
+
+# The GUID as the firmware stores it.  The first three fields are
+# little-endian, and the last two are bytes in order
+guid_bytes()
+{
+	local g="${1//-/}"
+	hexbytes "${g:6:2}${g:4:2}${g:2:2}${g:0:2}${g:10:2}${g:8:2}${g:14:2}${g:12:2}${g:16:16}"
+}
+
+# The sha256 digest of the one record of a pcrlock "lock-*" verb
+pcrlock_digest()
+{
+	"$pcrlock" "$@" --pcrlock=/dev/stdout |
+		jq -r '[.records[].digests[] | select(.hashAlg == "sha256") | .digest]
+		       | if length == 1 then .[0] else error("not one record") end'
+}
+
+# The first event.  It has the old SHA1 format, and says which banks
+# the next events use
+spec_id_event()
+{
+	{
+		echo -n "Spec ID Event03"
+		u8 0
+		le32 0; u8 0; u8 2; u8 0; u8 2
+		le32 1; le16 "$TPM_ALG_SHA256"; le16 32
+		u8 0
+	} > "$tmp/data"
+	le32 0; le32 "$EV_NO_ACTION"
+	head -c 20 /dev/zero
+	le32 "$(stat -c %s "$tmp/data")"
+	cat "$tmp/data"
+}
+
+# One event of PCR "$1", of type "$2", with the digest "$3".  The data
+# is in $tmp/data
+event2()
+{
+	le32 "$1"; le32 "$2"
+	le32 1; le16 "$TPM_ALG_SHA256"; hexbytes "$3"
+	le32 "$(stat -c %s "$tmp/data")"
+	cat "$tmp/data"
+}
+
+data_digest()
+{
+	local sum _
+	read -r sum _ < <(sha256sum "$tmp/data")
+	echo "$sum"
+}
+
+# UEFI_VARIABLE_DATA of the variable NAME-GUID "$1".  The content is
+# the file "$2", or comes from efivarfs
+variable_data()
+{
+	local name="${1%%-*}" guid="${1#*-}" content="$tmp/content"
+	if [ -n "${2:-}" ]; then
+		cp "$2" "$content"
+	elif [ -e "$efivarfs/$1" ]; then
+		tail -c +5 "$efivarfs/$1" > "$content"
+	else
+		: > "$content"
+	fi
+	guid_bytes "$guid"
+	le64 "${#name}"
+	le64 "$(stat -c %s "$content")"
+	utf16 "$name"
+	cat "$content"
+}
+
+# UEFI_IMAGE_LOAD_EVENT of the file "$1".  pcrlock does not check it.
+# The device path is one "file path" media node and the end node
+image_load_event()
+{
+	local name len
+	name="$(basename "$1")"
+	len=$(( (${#name} + 1) * 2 ))
+	le64 0; le64 "$(stat -L -c %s "$1")"; le64 0
+	le64 $((4 + len + 4))
+	u8 4; u8 4; le16 $((4 + len)); utf16 "$name"; le16 0
+	u8 $((0x7f)); u8 $((0xff)); le16 4
+}
+
+tagged()
+{
+	le32 "$1"; le32 "${#2}"; echo -n "$2"
+}
+
+spec_id_event > "$log"
+: > "$replay"
+
+lineno=0
+while IFS= read -r line || [ -n "$line" ]; do
+	lineno=$((lineno + 1))
+	line="${line%%#*}"
+	pcr="" kind="" args=""
+	read -r pcr kind args <<<"$line" || :
+	[ -n "$pcr" ] || continue
+	case "$kind" in
+		separator)
+			head -c 4 /dev/zero > "$tmp/data"
+			type="$EV_SEPARATOR" digest="$(data_digest)" ;;
+		action)
+			echo -n "$args" > "$tmp/data"
+			type="$EV_EFI_ACTION" digest="$(data_digest)" ;;
+		variable)
+			# shellcheck disable=SC2086  # NAME-GUID and an optional file
+			variable_data $args > "$tmp/data"
+			type="$EV_EFI_VARIABLE_DRIVER_CONFIG" digest="$(data_digest)" ;;
+		authority)
+			# shellcheck disable=SC2086  # NAME-GUID and an optional file
+			variable_data $args > "$tmp/data"
+			type="$EV_EFI_VARIABLE_AUTHORITY" digest="$(data_digest)" ;;
+		lock)
+			# shellcheck disable=SC2086  # VERB and FILE
+			set -- $args
+			while read -r pcr digest; do
+				if [ "$pcr" -eq 4 ]; then
+					image_load_event "$2" > "$tmp/data"
+					type="$EV_EFI_BOOT_SERVICES_APPLICATION"
+				else
+					tagged 0 "$1" > "$tmp/data"
+					type="$EV_EVENT_TAG"
+				fi
+				event2 "$pcr" "$type" "$digest" >> "$log"
+				echo "$pcr $digest" >> "$replay"
+			done < <("$pcrlock" "$1" "$2" --pcrlock=/dev/stdout |
+				 jq -r '.records[] | "\(.pcr) \(.digests[] | select(.hashAlg == "sha256") | .digest)"')
+			continue ;;
+		pe)
+			image_load_event "$args" > "$tmp/data"
+			type="$EV_EFI_BOOT_SERVICES_APPLICATION" digest="$(pcrlock_digest lock-pe "$args")" ;;
+		initrd)
+			tagged "$LINUX_TAG_INITRD" "Linux initrd" > "$tmp/data"
+			type="$EV_EVENT_TAG" digest="$(pcrlock_digest lock-kernel-initrd "$args")" ;;
+		cmdline)
+			tagged "$LINUX_TAG_CMDLINE" "Linux kernel command line" > "$tmp/data"
+			echo -n "$args" > "$tmp/cmdline"
+			type="$EV_EVENT_TAG" digest="$(pcrlock_digest lock-kernel-cmdline "$tmp/cmdline")" ;;
+		raw)
+			tagged 0 "raw" > "$tmp/data"
+			type="$EV_EVENT_TAG" digest="$args" ;;
+		*)
+			echo "$scenario:$lineno: unknown event \"$kind\"" >&2
+			exit 1 ;;
+	esac
+	event2 "$pcr" "$type" "$digest" >> "$log"
+	echo "$pcr $digest" >> "$replay"
+done < "$scenario"

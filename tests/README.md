@@ -141,6 +141,54 @@ ok   enrolls a recovery key when nothing was requested
 5 cases, all passed
 ```
 
+## Software TPM (`tests/swtpm`)
+
+`tests/swtpm` runs the real `sdbootutil enroll` and
+`update-predictions` against a software TPM (swtpm). Then it opens a
+LUKS2 image with `systemd-cryptsetup attach`, so the TPM2 really
+unseals the key, or refuses to.
+
+The firmware event log is synthetic. `tests/tcglog` writes it from a
+scenario file, one event per line, and writes the digests that are
+extended into the swtpm, so the PCRs agree with the log. The digests
+of the files come from `systemd-pcrlock` itself, from the same `lock-*`
+verbs that sdbootutil uses. So the log matches the predictions by
+construction, and a scenario can describe a boot that no machine
+gives: another boot loader, another Secure Boot state.
+
+Nothing of the machine is touched. The test runs in a private mount
+namespace, with tmpfs over `/var/lib/systemd`, `/var/lib/pcrlock.d`,
+`/var/lib/sdbootutil` and `/run/sdbootutil`, its own
+`/etc/crypttab` and configuration, a LUKS2 image on a loop device, and
+a copy of the ESP on a disk image with a GPT. The copy keeps only the
+default entry, and drops the published `pcrlock.json`, which belongs to
+the TPM2 of the machine. sdbootutil reads the PCRs from
+`SDB_TPM_SYSFS`, and the userspace log from
+`SYSTEMD_MEASURE_LOG_USERSPACE`, the variable that systemd reads too.
+
+```console
+# tests/swtpm
+ok   t_enroll
+ok   t_update
+ok   t_deadlock
+
+3 cases, 0 failed
+```
+
+- `t_enroll`: the device opens after the enrollment.
+- `t_update`: a new boot loader is predicted before the reboot, and the
+  next boot opens the device. A file that sdbootutil did not install
+  is refused first (github issue 465).
+- `t_deadlock`: github issue 250. After a boot that was not predicted,
+  `update-predictions` without the recovery PIN fails, and says why.
+  With the PIN it works.
+
+It needs root, `swtpm`, `libtss2-tcti-swtpm0`, `tpm2.0-tools`, loop
+devices and device-mapper. It runs on a guest, as it describes the boot
+of that guest. `SWTPM_TEST_KEEP=1` keeps the work directory, and
+`SWTPM_TEST_VERBOSE=1` and `SWTPM_TEST_SYSTEMD_LOG=debug` make the
+output of sdbootutil and systemd verbose.
+
 ## Adding a scenario
 
 A scenario is a bash script in `scenarios/`, run on the guest with

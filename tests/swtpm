@@ -1,0 +1,362 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
+#
+# Tests of the TPM2 enrollment and of the predictions, with a software
+# TPM (swtpm) and a synthetic firmware event log (see tests/tcglog).
+#
+# Each case runs the real sdbootutil, and then opens a LUKS2 image with
+# systemd-cryptsetup, so the TPM2 really unseals the key, or refuses.
+# Nothing touches the TPM2, the policy or the disks of the machine: the
+# test runs in a private mount namespace, with tmpfs over the state
+# directories, a copy of the ESP, and a LUKS2 image on a loop device.
+#
+# The log describes a boot of the boot loader and of the default entry
+# of this machine, so the predictions of sdbootutil can match it.  The
+# same events are extended into the swtpm, so its PCRs agree with the
+# log, as on a real machine.
+#
+# Usage:
+#   tests/swtpm [CASE...]
+#
+# Needs root, swtpm, libtss2-tcti-swtpm0, tpm2.0-tools and python3.
+
+set -u
+
+here="$(cd "$(dirname "$0")" && pwd)"
+top="$(dirname "$here")"
+sdbootutil="$top/sdbootutil"
+
+# Run again in a private mount namespace, once
+if [ -z "${SWTPM_TEST_NS:-}" ]; then
+	[ "$(id -u)" -eq 0 ] || { echo "tests/swtpm needs root" >&2; exit 1; }
+	exec env SWTPM_TEST_NS=1 unshare --mount --propagation private "$0" "$@"
+fi
+
+workdir="$(mktemp -d -p /var/tmp swtpm-test.XXXXXX)"
+# A unix socket: the TCTI string has no comma, so it fits in a crypttab
+# option
+tcti="swtpm:path=$workdir/swtpm.sock"
+loop=""
+esp_loop=""
+failed=0
+cases=0
+
+cleanup()
+{
+	umount "$workdir/esp" 2> /dev/null
+	[ -z "$esp_loop" ] || losetup -d "$esp_loop" 2> /dev/null
+	[ -z "$loop" ] || losetup -d "$loop" 2> /dev/null
+	[ ! -e "$workdir/swtpm.pid" ] || kill "$(cat "$workdir/swtpm.pid")" 2> /dev/null
+	# SWTPM_TEST_KEEP=1 keeps the work directory, to read the output
+	if [ -n "${SWTPM_TEST_KEEP:-}" ]; then
+		echo "kept $workdir"
+	else
+		rm -rf "$workdir"
+	fi
+}
+trap cleanup EXIT
+
+fail()
+{
+	echo "     $*"
+	case_failed=1
+}
+
+# The PCR values of the swtpm, where sdbootutil reads them
+# (SDB_TPM_SYSFS)
+sync_pcrs()
+{
+	local pcr value
+	mkdir -p "$workdir/sysfs/pcr-sha256"
+	tpm2_pcrread sha256:all 2> /dev/null | sed -n 's/^ *\([0-9]\+\) *: 0x\([0-9A-F]*\)$/\1 \2/p' |
+		while read -r pcr value; do
+			echo "$value" > "$workdir/sysfs/pcr-sha256/$pcr"
+		done
+}
+
+extend()
+{
+	tpm2_pcrextend "$1:sha256=$2" > /dev/null
+	sync_pcrs
+}
+
+# A new swtpm with the events of the scenario file "$1"
+start_tpm()
+{
+	[ ! -e "$workdir/swtpm.pid" ] || kill "$(cat "$workdir/swtpm.pid")" 2> /dev/null
+	rm -rf "$workdir/tpm"
+	mkdir -p "$workdir/tpm"
+	swtpm_setup --tpm2 --tpmstate "$workdir/tpm" --overwrite > /dev/null 2>&1
+	swtpm socket --tpm2 --tpmstate dir="$workdir/tpm" \
+		--server type=unixio,path="$workdir/swtpm.sock" \
+		--ctrl type=unixio,path="$workdir/swtpm.sock.ctrl" \
+		--flags startup-clear --daemon --pid file="$workdir/swtpm.pid"
+	sleep 1
+	# The SRK, as systemd-tpm2-setup.service makes it at boot.  Not
+	# --early: its public key goes to /var/lib/systemd, a tmpfs here.
+	# It fails later, on the EK certificate and the NvPCRs, that the
+	# tests do not need.  So check the SRK, not the exit status
+	/usr/lib/systemd/systemd-tpm2-setup --tpm2-device="$tcti" --early=no > /dev/null 2>&1 || :
+	tpm2_getcap handles-persistent | grep -q 0x81000001 || \
+		{ echo "systemd-tpm2-setup made no SRK" >&2; exit 1; }
+	"$here/tcglog" "$1" "$workdir/firmware.log" "$workdir/replay"
+	local pcr digest
+	while read -r pcr digest; do
+		tpm2_pcrextend "$pcr:sha256=$digest" > /dev/null
+	done < "$workdir/replay"
+	sync_pcrs
+}
+
+# The boot of this machine, from its ESP copy: the Secure Boot
+# variables, the separators, shim, the boot loader, and the image of
+# the default entry with its addons
+boot_scenario()
+{
+	local esp="$workdir/esp" entry image extra i
+	entry="$(SYSTEMD_ESP_PATH="$esp" bootctl list --json=short 2> /dev/null |
+		jq -r 'first(.[] | select(.isDefault)) | .path')"
+	{
+		for i in SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c \
+			 PK-8be4df61-93ca-11d2-aa0d-00e098032b8c \
+			 KEK-8be4df61-93ca-11d2-aa0d-00e098032b8c \
+			 db-d719b2cb-3d3a-4596-a3bc-dad00e67656f \
+			 dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f; do
+			echo "7 variable $i"
+		done
+		echo "7 separator"
+		echo "4 action Calling EFI Application from Boot Option"
+		for i in 0 1 2 3 4 5 6; do
+			echo "$i separator"
+		done
+		if [ -e "$esp/EFI/systemd/shim.efi" ]; then
+			echo "4 pe $esp/EFI/systemd/shim.efi"
+			# shim measures SbatLevel, from SbatLevelRT at runtime
+			local sbat=/sys/firmware/efi/efivars/SbatLevelRT-605dab50-e046-4300-abb6-3dd810dd8b23
+			if [ -e "$sbat" ]; then
+				tail -c +5 "$sbat" > "$workdir/sbatlevel"
+				echo "7 authority SbatLevel-605dab50-e046-4300-abb6-3dd810dd8b23 $workdir/sbatlevel"
+			fi
+		fi
+		echo "4 pe $(boot_loader)"
+		# systemd-stub measures the sections of a UKI into PCR 11
+		image="$(sed -n 's/^uki \+//p' "$entry")"
+		if [ -n "$image" ]; then
+			echo "- lock lock-uki $esp$image"
+		else
+			image="$(sed -n 's/^linux \+//p' "$entry")"
+			echo "4 pe $esp$image"
+		fi
+		while read -r extra; do
+			echo "4 pe $esp$extra"
+		done < <(SYSTEMD_ESP_PATH="$esp" bootctl list --json=short 2> /dev/null |
+			jq -r --arg p "$entry" 'first(.[] | select(.path == $p)) | .addons[]? | .globalAddon // .localAddon')
+	} > "$workdir/boot.scenario"
+}
+
+# The state directories of the machine become empty tmpfs, and its ESP a
+# copy.  The image is the device of the test
+setup()
+{
+	local d
+	for d in /var/lib/systemd /var/lib/pcrlock.d /var/lib/sdbootutil /run/sdbootutil; do
+		mkdir -p "$d"
+		mount -t tmpfs tmpfs "$d"
+	done
+	# A real ESP: a disk image with a GPT and one FAT partition, as
+	# sdbootutil measures the GPT of the disk of the ESP
+	local size
+	size="$(du -sm /boot/efi | cut -f1)"
+	truncate -s "$((size * 2 + 64))M" "$workdir/esp.img"
+	echo 'type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B' | sfdisk -q --label gpt "$workdir/esp.img"
+	esp_loop="$(losetup --show -f -P "$workdir/esp.img")"
+	udevadm settle
+	[ -b "${esp_loop}p1" ] || { echo "no partition on $esp_loop" >&2; exit 1; }
+	mkfs.vfat "${esp_loop}p1" > /dev/null
+	mkdir -p "$workdir/esp"
+	mount "${esp_loop}p1" "$workdir/esp"
+	cp -a /boot/efi/. "$workdir/esp/"
+	# The published policy belongs to the TPM2 of this machine.
+	# sdbootutil restores it from the ESP when /var/lib/systemd has
+	# none, and with the swtpm its objects do not authorize
+	rm -f "$workdir/esp"/EFI/*/pcrlock.json "$workdir/esp"/loader/credentials/pcrlock.*.cred
+	# Only the default entry.  With many entries PCR 4 has too many
+	# values for the PolicyOR, and it is dropped (bsc#1274948)
+	local default entry
+	default="$(SYSTEMD_ESP_PATH="$workdir/esp" bootctl list --json=short 2> /dev/null |
+		jq -r 'first(.[] | select(.isDefault)) | .path')"
+	for entry in "$workdir/esp"/loader/entries/*.conf; do
+		[ "$entry" = "$default" ] || rm -f "$entry"
+	done
+	mkdir -p "$workdir/esp.orig"
+	cp -a "$workdir/esp/." "$workdir/esp.orig/"
+
+	truncate -s 32M "$workdir/disk.img"
+	echo -n linux | cryptsetup luksFormat -q --type luks2 --pbkdf pbkdf2 \
+		--pbkdf-force-iterations 1000 "$workdir/disk.img" -
+	loop="$(losetup --show -f "$workdir/disk.img")"
+	echo "cr_swtpm $loop none tpm2-device=auto" > "$workdir/crypttab"
+	mount --bind "$workdir/crypttab" /etc/crypttab
+
+	# The configuration of the test, not the one of the machine: no
+	# UKIs, and the PCRs that the scenario has
+	echo 'LOADER_TYPE="systemd-boot"' > "$workdir/bootloader"
+	mount --bind "$workdir/bootloader" /etc/sysconfig/bootloader
+	echo 'FDE_SEAL_PCR_LIST="4,7"' > "$workdir/sdbootutil.conf"
+	touch /etc/default/sdbootutil
+	mount --bind "$workdir/sdbootutil.conf" /etc/default/sdbootutil
+
+	export TPM2TOOLS_TCTI="$tcti" SYSTEMD_TPM2_DEVICE="$tcti"
+	export SYSTEMD_MEASURE_LOG_FIRMWARE="$workdir/firmware.log"
+	export SYSTEMD_MEASURE_LOG_USERSPACE="$workdir/userspace.log"
+	export SDB_TPM_SYSFS="$workdir/sysfs"
+	export SYSTEMD_ESP_PATH="$workdir/esp"
+	: > "$workdir/userspace.log"
+
+	boot_scenario
+}
+
+# Each case starts from the same state: no policy, no components, the
+# ESP as it was copied, and a LUKS2 image with only a password
+reset()
+{
+	local d
+	for d in /var/lib/systemd /var/lib/pcrlock.d /var/lib/sdbootutil /run/sdbootutil; do
+		find "$d" -mindepth 1 -delete
+	done
+	find "$workdir/esp" -mindepth 1 -delete
+	cp -a "$workdir/esp.orig/." "$workdir/esp/"
+	echo -n linux | cryptsetup luksFormat -q --type luks2 --pbkdf pbkdf2 \
+		--pbkdf-force-iterations 1000 "$loop" -
+	: > "$workdir/userspace.log"
+	boot_scenario
+}
+
+# A reboot: the swtpm keeps its state (the NV index, the SRK), its PCRs
+# start again, and get the events of the scenario file "$1"
+reboot_tpm()
+{
+	kill "$(cat "$workdir/swtpm.pid")" 2> /dev/null
+	sleep 1
+	swtpm socket --tpm2 --tpmstate dir="$workdir/tpm" \
+		--server type=unixio,path="$workdir/swtpm.sock" \
+		--ctrl type=unixio,path="$workdir/swtpm.sock.ctrl" \
+		--flags startup-clear --daemon --pid file="$workdir/swtpm.pid"
+	sleep 1
+	"$here/tcglog" "$1" "$workdir/firmware.log" "$workdir/replay"
+	local pcr digest
+	while read -r pcr digest; do
+		tpm2_pcrextend "$pcr:sha256=$digest" > /dev/null
+	done < "$workdir/replay"
+	sync_pcrs
+}
+
+# The boot loader that shim starts, in the ESP copy
+boot_loader()
+{
+	if [ -e "$workdir/esp/EFI/systemd/grub.efi" ]; then
+		echo "$workdir/esp/EFI/systemd/grub.efi"
+	else
+		echo "$workdir/esp/EFI/systemd/systemd-bootx64.efi"
+	fi
+}
+
+# A new boot loader: another PE file in its place, as an update does
+new_boot_loader()
+{
+	local other
+	for other in "$workdir/esp"/EFI/*/MokManager.efi "$workdir/esp"/EFI/BOOT/fallback.efi; do
+		[ -e "$other" ] && ! cmp -s "$other" "$(boot_loader)" || continue
+		cp "$other" "$(boot_loader)"
+		return 0
+	done
+	echo "no other PE file in the ESP to use as a new boot loader" >&2
+	exit 1
+}
+
+sdb()
+{
+	SYSTEMD_LOG_LEVEL="${SWTPM_TEST_SYSTEMD_LOG:-info}" \
+		"$sdbootutil" ${SWTPM_TEST_VERBOSE:+-vv} --esp-path "$workdir/esp" "$@" > "$workdir/out" 2>&1
+}
+
+# Whether the TPM2 opens the image, as systemd-cryptsetup does at boot
+unseals()
+{
+	local rc=0
+	/usr/lib/systemd/systemd-cryptsetup attach swtpm-test "$loop" none \
+		"tpm2-device=$tcti,headless=1" > "$workdir/attach" 2>&1 || rc=$?
+	[ ! -e /dev/mapper/swtpm-test ] || /usr/lib/systemd/systemd-cryptsetup detach swtpm-test
+	return "$rc"
+}
+
+t_enroll()
+{
+	reset
+	start_tpm "$workdir/boot.scenario"
+	PW=linux RECOVERY_PIN=1234 sdb enroll --method tpm2 --devices "$loop" || \
+		fail "enroll failed: $(tail -n 5 "$workdir/out")"
+	unseals || fail "the TPM2 does not open the device after the enrollment: $(tail -n 2 "$workdir/attach")"
+}
+
+# A boot loader update: the predictions are updated before the reboot,
+# so the next boot opens the device, with the new boot loader.  The test
+# copies the file itself, so sdbootutil first refuses it (github issue
+# 465), and --force accepts it, as for a change that is expected
+t_update()
+{
+	reset
+	start_tpm "$workdir/boot.scenario"
+	PW=linux RECOVERY_PIN=1234 sdb enroll --method tpm2 --devices "$loop" || \
+		{ fail "enroll failed: $(tail -n 5 "$workdir/out")"; return; }
+	new_boot_loader
+	if sdb update-predictions; then
+		fail "update-predictions accepted a boot loader that sdbootutil did not install"
+	fi
+	grep -q "not installed by sdbootutil" "$workdir/out" || fail "no message about the file: $(tail -n 3 "$workdir/out")"
+	sdb --force update-predictions || fail "update-predictions --force failed: $(tail -n 5 "$workdir/out")"
+	boot_scenario
+	reboot_tpm "$workdir/boot.scenario"
+	unseals || fail "the TPM2 does not open the device with the new boot loader: $(tail -n 2 "$workdir/attach")"
+}
+
+# Github issue 250: the boot loader changes and the predictions are not
+# updated before the reboot.  The TPM2 does not open the device.
+# Without the recovery PIN, update-predictions cannot replace the policy,
+# and it must say so.  With the recovery PIN it can, and the device
+# opens again.  --force, as the test copies the boot loader itself (see
+# `t_update`)
+t_deadlock()
+{
+	reset
+	start_tpm "$workdir/boot.scenario"
+	PW=linux RECOVERY_PIN=1234 sdb enroll --method tpm2 --devices "$loop" || \
+		{ fail "enroll failed: $(tail -n 5 "$workdir/out")"; return; }
+	new_boot_loader
+	boot_scenario
+	reboot_tpm "$workdir/boot.scenario"
+	! unseals || fail "the TPM2 opens the device with a boot loader that was not predicted"
+	keyctl purge user sdbootutil-recovery-pin > /dev/null 2>&1 || :
+	if sdb --force update-predictions; then
+		fail "update-predictions worked without the recovery PIN"
+	fi
+	RECOVERY_PIN=1234 sdb --force update-predictions || fail "update-predictions with the recovery PIN failed: $(tail -n 5 "$workdir/out")"
+	unseals || fail "the TPM2 does not open the device after the update with the recovery PIN: $(tail -n 2 "$workdir/attach")"
+}
+
+setup
+[ "$#" -gt 0 ] || set -- t_enroll t_update t_deadlock
+for case in "$@"; do
+	case_failed=0
+	cases=$((cases + 1))
+	"$case"
+	if [ "$case_failed" -eq 0 ]; then
+		echo "ok   $case"
+	else
+		echo "FAIL $case"
+		failed=$((failed + 1))
+	fi
+done
+echo
+echo "$cases cases, $failed failed"
+[ "$failed" -eq 0 ]
