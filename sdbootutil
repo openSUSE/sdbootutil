@@ -173,6 +173,10 @@ warned_keyring_secret=
 
 declare -A eventlog
 
+# Where the kernel shows the PCR values of the TPM2.  The tests point
+# it at the values of a software TPM with SDB_TPM_SYSFS
+tpm_sysfs="${SDB_TPM_SYSFS:-/sys/class/tpm/tpm0}"
+
 tmpdir=$(mktemp -d -t sdbootutil.XXXXXX)
 cleanup()
 {
@@ -5539,7 +5543,7 @@ pcrlock_file()
 	local digest key bank
 
 	if [ -z "$pcrlock_cache_id" ]; then
-		for bank in /sys/class/tpm/tpm0/pcr-*; do
+		for bank in "$tpm_sysfs"/pcr-*; do
 			pcrlock_cache_id+="${bank##*/pcr-}+"
 		done
 	fi
@@ -6827,10 +6831,10 @@ policy_stale_pcrs()
 		# A PCR that the kernel does not export cannot be
 		# compared.  Assuming the worst would report a problem
 		# that may not exist
-		[ -r "/sys/class/tpm/tpm0/pcr-$bank/$i" ] || continue
+		[ -r "$tpm_sysfs/pcr-$bank/$i" ] || continue
 		# sysfs writes the values in upper case, the policy in
 		# lower case
-		current="$(tr '[:upper:]' '[:lower:]' < "/sys/class/tpm/tpm0/pcr-$bank/$i")"
+		current="$(tr '[:upper:]' '[:lower:]' < "$tpm_sysfs/pcr-$bank/$i")"
 		jq -e --arg c "$current" --argjson p "$i" \
 		   '.pcrValues[] | select(.pcr == $p) | .values | index($c)' \
 		   < /var/lib/systemd/pcrlock.json > /dev/null || \
@@ -7121,8 +7125,8 @@ get_final_pcrs()
 	# unseal after a reboot that changes nothing.  So it is reported
 	local pcr_current
 	for i in ${pcrs_policy//,/ }; do
-		[ -e "/sys/class/tpm/tpm0/pcr-sha256/$i" ] || continue
-		read -r pcr_current < "/sys/class/tpm/tpm0/pcr-sha256/$i"
+		[ -e "$tpm_sysfs/pcr-sha256/$i" ] || continue
+		read -r pcr_current < "$tpm_sysfs/pcr-sha256/$i"
 		jq -e --argjson pcr "$i" --arg value "${pcr_current,,}" \
 			'[.sha256[] | select(.pcr == $pcr) | .values[]] | index($value)' \
 			<<<"$output" > /dev/null || \
@@ -7963,7 +7967,7 @@ pcr15_bound_value()
 {
 	local anchor="${1:?}"
 	local phase="$2"
-	local log=/run/log/systemd/tpm2-measure.log
+	local log="${SYSTEMD_MEASURE_LOG_USERSPACE:-/run/log/systemd/tpm2-measure.log}"
 	local uuid digest
 
 	[ -r "$log" ] || return 1
@@ -9646,13 +9650,13 @@ status_policy()
 	while read -r i; do
 		bound+=("$i")
 		values="$(jq -r --argjson p "$i" '.pcrValues[] | select(.pcr == $p) | .values | length' < "$policy")"
-		if [ ! -r "/sys/class/tpm/tpm0/pcr-$bank/$i" ]; then
+		if [ ! -r "$tpm_sysfs/pcr-$bank/$i" ]; then
 			mark="?"
 			match="cannot be read"
 		else
 			# sysfs writes the values in upper case.  The policy has them in
 			# lower case
-			current="$(tr '[:upper:]' '[:lower:]' < "/sys/class/tpm/tpm0/pcr-$bank/$i")"
+			current="$(tr '[:upper:]' '[:lower:]' < "$tpm_sysfs/pcr-$bank/$i")"
 			if jq -e --arg c "$current" --argjson p "$i" \
 			      '.pcrValues[] | select(.pcr == $p) | .values | index($c)' \
 			      < "$policy" > /dev/null; then
@@ -9802,7 +9806,7 @@ status_pcr15()
 	# When the end of the initrd is not measured, the slots bound to the
 	# initrd also unseal on the running system (see
 	# measure-pcr-boundary.service)
-	local log=/run/log/systemd/tpm2-measure.log
+	local log="${SYSTEMD_MEASURE_LOG_USERSPACE:-/run/log/systemd/tpm2-measure.log}"
 	if [ ! -r "$log" ]; then
 		status_row "PCR 15" "cannot be told, systemd recorded no measurement"
 	elif [ -z "$(pcr15_events "$log" volume-key)" ]; then
