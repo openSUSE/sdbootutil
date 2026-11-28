@@ -159,8 +159,10 @@ gives: another boot loader, another Secure Boot state.
 Nothing of the machine is touched. The test runs in a private mount
 namespace. It has tmpfs over `/var/lib/systemd`, `/var/lib/pcrlock.d`,
 `/var/lib/sdbootutil` and `/run/sdbootutil`, and a tmpfs copy of the
-EFI variables. `/etc` is an overlay, with the configuration of the test
-(no UKIs, PCRs 4 and 7) and its own `/etc/crypttab`. The devices are
+EFI variables. `/etc` is an overlay, new for each case, with the
+configuration of the test (no UKIs, PCRs 4 and 7) and its own
+`/etc/crypttab`. The overlay hides the keys of `UKI="local"` of the
+machine. The devices are
 LUKS2 images on loop devices. The ESP is a copy on a disk image with a
 GPT. Each case empties these tmpfs, and refuses to run if one of them
 is not mounted. The keyring is not in the namespace: the test does not
@@ -182,8 +184,9 @@ ok   t_enroll
 ok   t_update
 ok   t_deadlock
 ok   t_pcr15
+ok   t_uki
 
-4 cases, 0 failed
+5 cases, 0 failed
 ```
 
 - `t_enroll`: the device opens after the enrollment.
@@ -197,6 +200,11 @@ ok   t_pcr15
   device is opened after the initrd. The slot of the anchor opens only
   while PCR 15 is zero. The slot of the second device opens only after
   the anchor and the end of the initrd are measured.
+- `t_uki`: `UKI="local"`. The enrollment makes the keys and the signed
+  UKIs. The slot of the anchor opens only in the initrd of the UKI:
+  after `enter-initrd` is measured into PCR 11, and while PCR 15 is
+  zero. Only PCR 7 is in the pcrlock policy, as three UKIs give PCR 4
+  too many values (bsc#1274948).
 
 It needs root, `swtpm`, `libtss2-tcti-swtpm0`, `tpm2.0-tools`, loop
 devices and device-mapper. It runs on a guest, as it describes the boot

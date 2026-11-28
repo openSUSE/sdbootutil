@@ -54,6 +54,7 @@ mid_loop=""
 esp_loop=""
 failed=0
 cases=0
+skipped=0
 
 cleanup()
 {
@@ -184,6 +185,32 @@ boot_scenario()
 	} > "$workdir/boot.scenario"
 }
 
+# An overlay over /etc: sdbootutil replaces /etc/crypttab, and the
+# files of the machine stay as they are.  Each case gets a new one.
+# This is because sdbootutil also writes keys and certificates there
+fresh_etc()
+{
+	# Only the overlay of the test is unmounted, lazily, as a process of
+	# the test can still have a file open.  On a transactional
+	# system, /etc is an overlay of the system too
+	[ "$(findmnt -n -o SOURCE /etc | tail -n 1)" != swtpm-etc ] || umount -l /etc || exit 1
+	rm -rf "${workdir:?}/etc" "${workdir:?}/etc.work"
+	mkdir -p "$workdir/etc" "$workdir/etc.work"
+	mount -t overlay swtpm-etc -o "lowerdir=/etc,upperdir=$workdir/etc,workdir=$workdir/etc.work" /etc || exit 1
+	# The configuration of the test, not the one of the machine: no
+	# UKIs, and the PCRs that the scenario has
+	echo 'LOADER_TYPE="systemd-boot"' > /etc/sysconfig/bootloader
+	echo 'FDE_SEAL_PCR_LIST="4,7"' > /etc/default/sdbootutil
+	# The TPM2 slots of the devices of the machine decide the UKI mode
+	# (see `settle_uki_mode`), so they must not be seen
+	: > /etc/crypttab
+	# The keys of UKI="local" of the machine.  The TPM2 of the machine
+	# encrypted them, so the swtpm cannot read them.  Removing them from
+	# the overlay hides them, the files of the machine stay
+	rm -rf /etc/credstore.encrypted /etc/kernel/secureboot-certificate.pem \
+		/etc/systemd/tpm2-pcr-initrd-public-key.pem
+}
+
 # The state directories of the machine become empty tmpfs, and its ESP,
 # /etc and EFI variables copies.  The images are the devices of the
 # test
@@ -203,17 +230,7 @@ setup()
 	mount -t tmpfs efivars /sys/firmware/efi/efivars || exit 1
 	cp -a "$workdir/efivars/." /sys/firmware/efi/efivars/
 
-	# An overlay over /etc: sdbootutil replaces /etc/crypttab, and the
-	# files of the machine stay as they are
-	mkdir -p "$workdir/etc" "$workdir/etc.work"
-	mount -t overlay overlay -o "lowerdir=/etc,upperdir=$workdir/etc,workdir=$workdir/etc.work" /etc || exit 1
-	# The configuration of the test, not the one of the machine: no
-	# UKIs, and the PCRs that the scenario has
-	echo 'LOADER_TYPE="systemd-boot"' > /etc/sysconfig/bootloader
-	echo 'FDE_SEAL_PCR_LIST="4,7"' > /etc/default/sdbootutil
-	# The TPM2 slots of the devices of the machine decide the UKI mode
-	# (see `settle_uki_mode`), so they must not be seen
-	: > /etc/crypttab
+	fresh_etc
 
 	export TPM2TOOLS_TCTI="$tcti" SYSTEMD_TPM2_DEVICE="$tcti"
 	export SYSTEMD_MEASURE_LOG_FIRMWARE="$workdir/firmware.log"
@@ -291,6 +308,7 @@ reset()
 	chattr -i /sys/firmware/efi/efivars/* 2> /dev/null
 	find /sys/firmware/efi/efivars -mindepth 1 -delete
 	cp -a "$workdir/efivars/." /sys/firmware/efi/efivars/
+	fresh_etc
 	luks_format "$loop"
 	echo "cr_swtpm $loop none tpm2-device=auto" > /etc/crypttab
 	: > "$workdir/userspace.log"
@@ -367,12 +385,12 @@ measure_leave_initrd()
 }
 
 # Whether the TPM2 opens the device "$1" (by default the one of the
-# test), as systemd-cryptsetup does at boot
+# test), as systemd-cryptsetup does at boot.  "$2" are more options
 unseals()
 {
 	local rc=0
 	/usr/lib/systemd/systemd-cryptsetup attach swtpm-test "${1:-$loop}" none \
-		"tpm2-device=$tcti,headless=1" > "$workdir/attach" 2>&1 || rc=$?
+		"tpm2-device=$tcti,headless=1${2:+,$2}" > "$workdir/attach" 2>&1 || rc=$?
 	[ ! -e /dev/mapper/swtpm-test ] || /usr/lib/systemd/systemd-cryptsetup detach swtpm-test
 	return "$rc"
 }
@@ -429,6 +447,23 @@ t_deadlock()
 	unseals || fail "the TPM2 does not open the device after the update with the recovery PIN: $(tail -n 2 "$workdir/attach")"
 }
 
+# Enroll the devices of /etc/crypttab.  The device of the test is the
+# anchor: it carries the root file system of the test (SDB_ROOT_MOUNT)
+enroll_anchor()
+{
+	local rc=0
+	echo -n linux | cryptsetup open "$loop" swtpm-root -
+	mkfs.ext4 -q /dev/mapper/swtpm-root
+	udevadm settle
+	mkdir -p "$workdir/root"
+	mount /dev/mapper/swtpm-root "$workdir/root"
+	PW=linux RECOVERY_PIN=1234 SDB_ROOT_MOUNT="$workdir/root" sdb enroll --method tpm2 || rc=$?
+	umount "$workdir/root"
+	cryptsetup close swtpm-root
+	[ "$rc" -eq 0 ] || fail "enroll failed: $(tail -n 5 "$workdir/out")"
+	return "$rc"
+}
+
 # PCR 15.  The anchor carries the root file system, and measures its
 # volume key in the initrd.  Its slot is bound to PCR 15 still zero.  The
 # initrd also opens a second device, so its slot is bound to PCR 15 after
@@ -448,24 +483,13 @@ t_pcr15()
 	echo "cr_swtpm $loop none tpm2-device=auto,tpm2-measure-pcr=yes" > /etc/crypttab
 	echo "cr_mid $mid_loop none tpm2-device=auto,x-initrd.attach" >> /etc/crypttab
 	echo "cr_late $late_loop none tpm2-device=auto" >> /etc/crypttab
-	# The root file system of the test, on the anchor
-	echo -n linux | cryptsetup open "$loop" swtpm-root -
-	mkfs.ext4 -q /dev/mapper/swtpm-root
-	udevadm settle
-	mkdir -p "$workdir/root"
-	mount /dev/mapper/swtpm-root "$workdir/root"
-
 	# This boot, up to the running system
 	start_tpm
 	# The initrd gets the crypttab with the second device
 	sdb mkinitrd || { fail "mkinitrd failed: $(tail -n 5 "$workdir/out")"; return; }
 	measure_volume_key "$loop"
 	measure_leave_initrd
-	PW=linux RECOVERY_PIN=1234 SDB_ROOT_MOUNT="$workdir/root" sdb enroll --method tpm2
-	local rc=$?
-	umount "$workdir/root"
-	cryptsetup close swtpm-root
-	[ "$rc" -eq 0 ] || { fail "enroll failed: $(tail -n 5 "$workdir/out")"; return; }
+	enroll_anchor || return
 	grep -q "^cr_swtpm .*tpm2-measure-pcr=yes" /etc/crypttab || \
 		fail "the anchor does not measure anymore: $(cat /etc/crypttab)"
 	! grep -q "^cr_\(mid\|late\) .*tpm2-measure-pcr=yes" /etc/crypttab || \
@@ -493,13 +517,56 @@ t_pcr15()
 	unseals "$late_loop" || fail "the TPM2 does not open the third device after the initrd: $(tail -n 2 "$workdir/attach")"
 }
 
+# UKI="local".  The enrollment makes the keys, and builds and signs the
+# UKIs.  The slot of the anchor has the signed PCR 11 policy of the
+# UKIs, and PCR 15 still zero.  So it opens only in the initrd of a UKI
+# signed here: after systemd-pcrphase measures enter-initrd into PCR 11,
+# and before the anchor is measured.  systemd-cryptsetup gets the
+# signature from the UKI, as the stub passes it to the initrd.  Only PCR
+# 7 is in the pcrlock policy: with three UKIs, PCR 4 has too many values
+# (bsc#1274948)
+t_uki()
+{
+	# The UKIs need systemd 263: "bootctl link" with --entry-sort-key=
+	bootctl --help | grep -q -- --entry-sort-key || { case_skipped="bootctl link has no --entry-sort-key"; return; }
+	reset
+	# Secure Boot off: with it, enroll imports the UKI certificate in MOK, and mokutil cannot write the tmpfs
+	printf '\x06\0\0\0\0' > /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
+	echo 'UKI="local"' >> /etc/sysconfig/bootloader
+	echo 'FDE_SEAL_PCR_LIST="7"' > /etc/default/sdbootutil
+	echo "cr_swtpm $loop none tpm2-device=auto,tpm2-measure-pcr=yes" > /etc/crypttab
+	start_tpm
+	enroll_anchor || return
+
+	cryptsetup luksDump --dump-json-metadata "$loop" | \
+		jq -e '.tokens[] | select(.type == "systemd-tpm2") | select(.tpm2_pubkey_pcrs == [11] and .["tpm2-pcrs"] == [15])' > /dev/null || \
+		fail "the slot has not the signed PCR 11 policy and PCR 15: $(cryptsetup luksDump --dump-json-metadata "$loop" | jq -c '.tokens')"
+	local uki
+	uki="$(bootctl list --json=short 2> /dev/null | jq -r 'first(.[] | select(.isDefault)) | .path')"
+	uki="$(sed -n 's/^uki \+//p' "$uki")"
+	[ -n "$uki" ] || { fail "the default entry is not a UKI"; return; }
+	objcopy -O binary --only-section=.pcrsig "$workdir/esp$uki" "$workdir/pcrsig.json"
+	[ -s "$workdir/pcrsig.json" ] || { fail "the UKI has no signed PCR 11 policy"; return; }
+	local sig="tpm2-signature=$workdir/pcrsig.json"
+
+	reboot_tpm
+	! unseals "$loop" "$sig" || fail "the TPM2 opens the anchor before enter-initrd"
+	extend 11 "$(echo -n enter-initrd | sha256sum | cut -d' ' -f1)"
+	unseals "$loop" "$sig" || fail "the TPM2 does not open the anchor in the initrd of the UKI: $(tail -n 2 "$workdir/attach")"
+	measure_volume_key "$loop"
+	! unseals "$loop" "$sig" || fail "the TPM2 opens the anchor after it was measured"
+}
+
 setup
-[ "$#" -gt 0 ] || set -- t_enroll t_update t_deadlock t_pcr15
+[ "$#" -gt 0 ] || set -- t_enroll t_update t_deadlock t_pcr15 t_uki
 for case in "$@"; do
-	case_failed=0
+	case_failed=0 case_skipped=
 	cases=$((cases + 1))
 	"$case"
-	if [ "$case_failed" -eq 0 ]; then
+	if [ -n "$case_skipped" ]; then
+		echo "skip $case: $case_skipped"
+		skipped=$((skipped + 1))
+	elif [ "$case_failed" -eq 0 ]; then
 		echo "ok   $case"
 	else
 		echo "FAIL $case"
@@ -507,5 +574,5 @@ for case in "$@"; do
 	fi
 done
 echo
-echo "$cases cases, $failed failed"
+echo "$cases cases, $failed failed, $skipped skipped"
 [ "$failed" -eq 0 ]
