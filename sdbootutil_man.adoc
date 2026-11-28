@@ -76,6 +76,12 @@ Add the boot entries of all the kernels of the snapshot.
 
 *mkinitrd* [_SNAPSHOT_]::
 Like *add-all-kernels*, but always build new initrds.
++
+The other commands reuse the initrd of the snapshot, or of its parent,
+when the kernel is the same and the configuration of dracut did not
+change: _/etc/crypttab_, _/etc/fstab_, _/etc/vconsole.conf_,
+_/etc/locale.conf_, _/etc/dracut.conf_, _/etc/dracut.conf.d/_ and
+_/etc/modprobe.d/_.
 
 *remove-kernel* _VERSION_ [_SNAPSHOT_]::
 Remove the boot entry of one kernel.
@@ -646,6 +652,7 @@ _<ESP>/loader/addons/<entry token>-dps.addon.efi_:: The addon shared by all the 
 _/etc/kernel/secureboot-certificate.next.pem_:: The certificate of the next key, during an *update-mok*, until MokManager enrolls it.
 _/etc/kernel/secureboot-certificate.old.pem_:: The certificate of the old key, during an *update-mok*.
 _/var/lib/sdbootutil/mok-resigned_:: The fingerprint of the key that signed the UKIs again, during an *update-mok*.
+_/var/lib/sdbootutil/initrd-inputs/_:: The hash of the configuration of dracut of each initrd and UKI that sdbootutil built.
 _/var/lib/sdbootutil/uki-etc/_:: The empty _/etc/crypttab_ that goes in the initrd of a local UKI.
 _/etc/systemd/tpm2-pcr-initrd-public-key.pem_:: The public key of the PCR 11 policy.
 _/etc/credstore.encrypted/_:: The private keys, encrypted.

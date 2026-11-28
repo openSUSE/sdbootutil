@@ -2704,14 +2704,59 @@ set_machine_id()
 	done
 }
 
+# Print the hash of the inputs of dracut that people edit by hand, in
+# the root "$1" (empty for /), for the kernel version "$2".  The
+# packages that change the initrd ask for a new one themselves (the
+# flags of regenerate-initrd-posttrans), so the files of /usr are left
+# out.  The paths are relative, so the same files in two snapshots give
+# the same hash
+initrd_inputs()
+{
+	local root="$1" kernel_version="$2" f files=()
+	for f in "$root"/etc/{crypttab,fstab,vconsole.conf,locale.conf,dracut.conf} \
+		 "$root"/etc/dracut.conf.d/*.conf "$root"/etc/modprobe.d/*.conf; do
+		[ ! -f "$f" ] || files+=("${f#"$root"/}")
+	done
+	{
+		echo "$kernel_version"
+		[ "${#files[@]}" -eq 0 ] || (cd "$root/" && sha256sum "${files[@]}")
+	} | sha256sum | cut -d' ' -f1
+}
+
+# The hash of the inputs of each initrd and UKI that sdbootutil made.
+# The name of the record is the name of the file in the ESP.  It is not
+# in the ESP, as anyone can write the ESP (github issue 465)
+initrd_inputs_dir=/var/lib/sdbootutil/initrd-inputs
+
+# Whether the file "$1" of the ESP was made from the inputs "$2".  A
+# file without a record was made before the records existed, or by
+# another tool.  It is taken as it is, as before
+inputs_match()
+{
+	local record="$initrd_inputs_dir/${1##*/}"
+	[ ! -e "$record" ] || [ "$(< "$record")" = "$2" ]
+}
+
+# Save the record that `stage_initrd` left in $tmpdir as NAME.  A copy,
+# not mv: the record gets the label of /var/lib/sdbootutil, not the one
+# of the tmpdir
+save_initrd_inputs()
+{
+	[ -e "$tmpdir/initrd-0.inputs" ] || return 0
+	mkdir -p "$initrd_inputs_dir"
+	cat "$tmpdir/initrd-0.inputs" > "$initrd_inputs_dir/$1"
+	rm "$tmpdir/initrd-0.inputs"
+}
+
 reuse_initrd()
 {
 	local snapshot="$1"
 	local subvol="$2"
 	local kernel_version="${3:?}"
-	local conf
+	local conf inputs
 
 	[ -z "$arg_no_reuse_initrd" ] || return 1
+	inputs="$(initrd_inputs "${subvol#"${subvol_prefix}"}" "$kernel_version")"
 
 	# Use the initrd of the entry of SNAPSHOT.  When there is no such
 	# entry, use the initrd of the parent.  This avoids an expensive
@@ -2733,6 +2778,13 @@ reuse_initrd()
 		while read -r v; do
 			# An entry with a missing initrd does not boot
 			[ -f "${boot_root}$v" ] || {
+				dstinitrd=()
+				break
+			}
+			# A file of the inputs changed since, for example
+			# /etc/crypttab
+			inputs_match "$v" "$inputs" || {
+				info "The configuration of the initrd $v changed, making a new one"
 				dstinitrd=()
 				break
 			}
@@ -3039,6 +3091,17 @@ bootctl_cleanup()
 	local output
 	output="$(bootctl -q cleanup 2>&1)" || \
 		warn "Failed to clean up ${boot_root}${output:+: $output}"
+
+	# Remove the records of the files that are gone (see `inputs_match`).
+	# Without the directory of the entry token, nothing is removed
+	local f
+	local -A present=()
+	if [ -d "$initrd_inputs_dir" ] && [ -d "${boot_root}/${entry_token}" ]; then
+		while IFS= read -r f; do present["${f##*/}"]=1; done < <(find "${boot_root}/${entry_token}" -type f)
+		for f in "$initrd_inputs_dir"/*; do
+			[ -n "${present["${f##*/}"]+_}" ] || rm -f "$f"
+		done
+	fi
 	return 0
 }
 
@@ -3528,12 +3591,16 @@ unlink_other_entries()
 reusable_uki()
 {
 	local snapshot="$1" subvol="$2" kernel_version="$3" cmdline="$4" linux="$5"
-	local parent_subvol parent_snapshot entry snap
+	local parent_subvol parent_snapshot entry snap inputs
+	inputs="$(initrd_inputs "${subvol#"${subvol_prefix}"}" "$kernel_version")"
 	detect_parent "$subvol"
 	for snap in "$snapshot" "$parent_snapshot"; do
 		[ -n "$snap" ] || continue
 		entry="$(entry_file "$(linked_entry_id "$kernel_version" "$snap")")" || continue
-		! uki_matches "$entry" "$cmdline" "$linux" || { echo "$entry"; return 0; }
+		inputs_match "$(entry_field "$entry" uki)" "$inputs" || continue
+		uki_matches "$entry" "$cmdline" "$linux" || continue
+		echo "$entry"
+		return 0
 	done
 	return 1
 }
@@ -3586,11 +3653,16 @@ install_local_uki()
 	local uki=""
 	[ -n "$arg_no_reuse_initrd$arg_force" ] || \
 		reused_entry="$(reusable_uki "$snapshot" "$subvol" "$kernel_version" "$boot_options" "$src")" || reused_entry=""
+	if [ -n "$reused_entry" ]; then
+		uki="$(entry_field "$reused_entry" uki)"
+		# Freeing space can remove its record.  So it is saved again after
+		# `link_uki`, under the name of the UKI linked
+		[ ! -e "$initrd_inputs_dir/${uki##*/}" ] || cp "$initrd_inputs_dir/${uki##*/}" "$tmpdir/initrd-0.inputs"
+	fi
 	if [ -n "$reused_entry" ] && uki_resign_pending; then
 		# During a rotation the UKI is signed with the new key.  It is
 		# built again from its own sections, so the kernel, the initrd and
 		# the os-release stay the same, and dracut does not run
-		uki="$(entry_field "$reused_entry" uki)"
 		info "Signing ${boot_root}$uki with the new key"
 		resign_uki "${boot_root}$uki" "$kernel_version"
 		uki="$(stage_hashed "$tmpdir/resigned/${uki##*/}" "$kernel_version" .efi)"
@@ -3598,7 +3670,6 @@ install_local_uki()
 		# Freeing space must not remove the entry and its UKI.  So "link"
 		# gets a copy.  The UKI in the ESP goes away when `link_uki`
 		# unlinks the entry of this kernel to link it again
-		uki="$(entry_field "$reused_entry" uki)"
 		info "Reusing ${boot_root}$uki"
 		cp "${boot_root}$uki" "$tmpdir/${uki##*/}"
 		uki="$tmpdir/${uki##*/}"
@@ -3611,6 +3682,7 @@ install_local_uki()
 	fi
 
 	link_uki "$snapshot" "$subvol" "$kernel_version" "$uki" "" ""
+	save_initrd_inputs "${uki##*/}"
 	unlink_other_entries "$kernel_version" "$snapshot" "$(linked_entry_id "$kernel_version" "$snapshot")"
 }
 
@@ -3812,6 +3884,9 @@ stage_initrd()
 			dracut "${dracut_args[@]}" "$tmpdir/initrd-0" "$kernel_version" \
 				|| err "Failed to generate the initrd for $kernel_version"
 		fi
+		# The caller saves it with `save_initrd_inputs`, once the name of
+		# the initrd (or of the UKI) is known
+		initrd_inputs "${subvol#"${subvol_prefix}"}" "$kernel_version" > "$tmpdir/initrd-0.inputs"
 	fi
 }
 
@@ -3930,6 +4005,7 @@ install_kernel()
 			dstinitrd+=("${dst%/*}/initrd-$chksum")
 			((++i))
 		done
+		save_initrd_inputs "${dstinitrd[0]##*/}"
 	fi
 
 	# A boot entry without an initrd will not boot.  This can only

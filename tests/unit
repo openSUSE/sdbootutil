@@ -3405,21 +3405,55 @@ t_uki_addon_cmdline()
 t_install_local_uki_kept()
 {
 	load
-	local boot_root="$workdir/esp" entry_token=t tmpdir="$workdir/tmp" arg_force='' arg_no_reuse_initrd='' t_reused
+	local boot_root="$workdir/esp" entry_token=t tmpdir="$workdir/tmp" arg_force='' arg_no_reuse_initrd='' t_reused t_resign='' t_free=''
+	local initrd_inputs_dir="$workdir/kept-inputs"
 	mkdir -p "$boot_root/t" "$boot_root/loader/entries" "$tmpdir"
 	echo "uki /t/uki.efi" > "$boot_root/loader/entries/t-commit_5.5.7.3.4-1-default.conf"
 	touch "$boot_root/t/uki.efi"
 	reusable_uki() { [ -n "$t_reused" ] && echo "$boot_root/loader/entries/t-commit_5.5.7.3.4-1-default.conf"; }
-	stage_initrd() { :; }
+	uki_resign_pending() { [ -n "$t_resign" ]; }
+	resign_uki() { :; }
+	stage_initrd() { echo inputs > "$tmpdir/initrd-0.inputs"; }
 	build_uki() { :; }
 	stage_hashed() { touch "$tmpdir/u.efi"; echo "$tmpdir/u.efi"; }
-	link_uki() { [ -e "$4" ] && echo "link $4"; }
+	# t_free: freeing space removed the records
+	link_uki() { [ -z "$t_free" ] || rm -f "$initrd_inputs_dir"/*; [ -e "$4" ] && echo "link $4"; }
 	t_reused=1
 	is "reused" "link $tmpdir/uki.efi" "$(install_local_uki 5 @/.snapshots/5/snapshot 7.3.4-1-default "$workdir/vmlinuz" 2> /dev/null)"
 	t_reused=
 	is "new" "link $tmpdir/u.efi" "$(install_local_uki 5 @/.snapshots/5/snapshot 7.3.4-1-default "$workdir/vmlinuz" 2> /dev/null)"
+	is "record of a new UKI" inputs "$(cat "$initrd_inputs_dir/u.efi")"
+	[ -e "$tmpdir/initrd-0.inputs" ] && fail "the inputs stay for the next kernel"
+	# A reused UKI, and a UKI signed again with a new name, keep the record
+	echo old > "$initrd_inputs_dir/uki.efi"
+	rm "$initrd_inputs_dir/u.efi"
+	t_reused=1 t_free=1
+	install_local_uki 5 @/.snapshots/5/snapshot 7.3.4-1-default "$workdir/vmlinuz" > /dev/null 2>&1
+	is "record of a reused UKI" old "$(cat "$initrd_inputs_dir/uki.efi" 2> /dev/null)"
+	t_resign=1
+	install_local_uki 5 @/.snapshots/5/snapshot 7.3.4-1-default "$workdir/vmlinuz" > /dev/null 2>&1
+	is "record of a UKI signed again" old "$(cat "$initrd_inputs_dir/u.efi" 2> /dev/null)"
+	t_resign='' t_free=''
 	t_reused=1 arg_force=1
 	is "forced" "link $tmpdir/u.efi" "$(install_local_uki 5 @/.snapshots/5/snapshot 7.3.4-1-default "$workdir/vmlinuz" 2> /dev/null)"
+	return 0
+}
+
+# `bootctl_cleanup` removes the records of the files that left the ESP
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_bootctl_cleanup_records()
+{
+	load
+	local boot_root="$workdir/esp" entry_token=t initrd_inputs_dir="$workdir/cleanup-inputs"
+	bootctl() { :; }
+	mkdir -p "$boot_root/t/7.3.4-1-default" "$initrd_inputs_dir"
+	touch "$boot_root/t/u.efi" "$boot_root/t/7.3.4-1-default/initrd-a"
+	touch "$initrd_inputs_dir/"{u.efi,initrd-a,initrd-gone}
+	bootctl_cleanup
+	is "records kept" "initrd-a u.efi" "$(cd "$initrd_inputs_dir" && echo *)"
+	rm -r "${boot_root:?}/t"
+	bootctl_cleanup
+	is "no ESP, records kept" "initrd-a u.efi" "$(cd "$initrd_inputs_dir" && echo *)"
 	return 0
 }
 
@@ -4861,6 +4895,58 @@ t_reuse_initrd_token()
 	return 0
 }
 
+# `initrd_inputs` hashes the files of dracut that people edit, with the
+# kernel version.  The same files in two roots give the same hash.  A
+# file that is not an input changes nothing
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_initrd_inputs()
+{
+	load
+	local a="$workdir/root-a" b="$workdir/root-b" first
+	mkdir -p "$a/etc/dracut.conf.d" "$b/etc/dracut.conf.d"
+	echo "cr_root UUID=1 none" > "$a/etc/crypttab"
+	echo "cr_root UUID=1 none" > "$b/etc/crypttab"
+	first="$(initrd_inputs "$a" 7.3.5-1-default)"
+	is "same files" "$first" "$(initrd_inputs "$b" 7.3.5-1-default)"
+	[ "$first" != "$(initrd_inputs "$a" 7.3.4-1-default)" ] || fail "another kernel gives the same hash"
+	echo "host" > "$b/etc/hostname"
+	is "not an input" "$first" "$(initrd_inputs "$b" 7.3.5-1-default)"
+	echo 'add_drivers+=" nvme "' > "$b/etc/dracut.conf.d/50-x.conf"
+	[ "$first" != "$(initrd_inputs "$b" 7.3.5-1-default)" ] || fail "a new dracut configuration gives the same hash"
+	rm "$b/etc/dracut.conf.d/50-x.conf"
+	echo "cr_root UUID=1 none tpm2-device=auto" > "$b/etc/crypttab"
+	[ "$first" != "$(initrd_inputs "$b" 7.3.5-1-default)" ] || fail "a new crypttab gives the same hash"
+	return 0
+}
+
+# `reuse_initrd` reuses an initrd only when its inputs did not change.
+# An initrd without a record (made before the records) is reused
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_reuse_initrd_inputs()
+{
+	load
+	local boot_root="$workdir/esp" entry_token=t arg_no_reuse_initrd="" dstinitrd=() reused_entry=
+	local initrd_inputs_dir="$workdir/inputs" subvol_prefix=@ root="$workdir/root-6"
+	mkdir -p "$boot_root/t" "$initrd_inputs_dir" "$root/etc"
+	touch "$boot_root/t/initrd-1"
+	echo "initrd /t/initrd-1" > "$workdir/parent.conf"
+	echo "cr_root UUID=1 none" > "$root/etc/crypttab"
+	settle_entry_token() { :; }
+	find_conf_file() { [ "$2" = 5 ] && echo "$workdir/parent.conf"; }
+	detect_parent() { parent_subvol=@/.snapshots/5/snapshot parent_snapshot=5; }
+
+	reuse_initrd 6 "@$root" 7.3.5-1-default > /dev/null || fail "an initrd without a record is not reused"
+	initrd_inputs "$root" 7.3.5-1-default > "$initrd_inputs_dir/initrd-1"
+	dstinitrd=()
+	reuse_initrd 6 "@$root" 7.3.5-1-default > /dev/null || fail "an initrd with the same inputs is not reused"
+	is "initrd" "/t/initrd-1" "${dstinitrd[*]}"
+	echo "cr_root UUID=1 none tpm2-device=auto" > "$root/etc/crypttab"
+	dstinitrd=()
+	reuse_initrd 6 "@$root" 7.3.5-1-default > /dev/null && fail "an initrd with another crypttab is reused"
+	is "no initrd" "" "${dstinitrd[*]}"
+	return 0
+}
+
 # `stage_initrd` stages the initrd of the package for every kernel.
 # This also works when the initrd of the previous kernel is still there
 # shellcheck disable=SC2034  # read by the sourced library
@@ -5173,7 +5259,8 @@ done <<-'EOF'
 	t_root_not_mounted          without a mount on /, no empty "root=" and no DPS
 	t_config_bootloader_vars    /etc/default/sdbootutil does not change the variables of /etc/sysconfig/bootloader, nor their origin in status
 	t_stage_initrd_uki          the initrd of a UKI has no crypttab nor command line of the disks
-	t_install_local_uki_kept    the UKI that reusable_uki finds is linked again, as a copy
+	t_install_local_uki_kept    the UKI that reusable_uki finds is linked again, as a copy; a UKI keeps its inputs record
+	t_bootctl_cleanup_records   bootctl_cleanup removes the records of the files that left the ESP
 	t_entries_linked            the entries of a snapshot include the ones made by bootctl link
 	t_find_conf_file            find_conf_file finds an entry by its name, with a boot counter too
 	t_update_entries_for_snapshot the entries of a snapshot, or of this system without one
@@ -5222,6 +5309,8 @@ done <<-'EOF'
 	t_unenroll_device           unenroll_device wipes the slot kind of the method
 	t_gdp_tried_once            get_device_password tries each different candidate once
 	t_reuse_initrd_token        reuse_initrd leaves the entry token of the snapshot, and needs every initrd
+	t_initrd_inputs             initrd_inputs hashes the files of dracut that people edit, with the kernel
+	t_reuse_initrd_inputs       reuse_initrd reuses an initrd only when its inputs did not change
 	t_stage_initrd_twice        stage_initrd stages the initrd of the package for every kernel
 	t_pending_initrds_size      pending_initrds_size counts the initrd behind a link, not one in the ESP
 	t_pcrlock_unlockable        pcrlock_unlockable names every category that systemd-pcrlock removes via varlink
