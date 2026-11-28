@@ -10000,6 +10000,21 @@ status_version_text()
 	esac
 }
 
+# A UKI entry boots its snapshot with its addon (the "extra" line).
+# systemd-boot does not load an addon when its signature is not
+# trusted.  The boot goes on without it: then the command line has no
+# "rootflags=", and the default subvolume of btrfs runs.  Print the
+# snapshot of the entry "$2" when its addon is missing from the command
+# line "$3".  "$1" is the list of entries of `bootctl list`
+uki_addon_missing()
+{
+	local entries="$1" booted="$2" cmdline="$3" snapshot
+	snapshot="$(jq -r --arg id "$booted" --arg snapshots "$have_snapshots" "$jq_entry_version"'
+		first(.[] | select(.id == $id and .uki != null)) | snapshot // empty' <<<"$entries")"
+	[ -n "$snapshot" ] || return 0
+	[[ " $cmdline " == *" rootflags=subvol=${subvol_prefix}/.snapshots/$snapshot/snapshot "* ]] || echo "$snapshot"
+}
+
 # The warnings of `status`, printed together at the end
 status_warnings=()
 status_warning()
@@ -10162,6 +10177,10 @@ status_boot()
 		# rewritten since
 		! status_is_dangling "$booted" || note=" -- and no longer boots"
 		status_row "Booted entry" "$booted$guess$note"
+		local missing=""
+		[ -z "$have_snapshots" ] || [ -n "$guess" ] || missing="$(uki_addon_missing "$entries" "$booted" "$(< /proc/cmdline)")"
+		[ -z "$missing" ] || \
+			status_warning "The booted entry is for snapshot $missing, but it did not load its addon: the default subvolume of btrfs runs (snapshot $running_snapshot).  With Secure Boot, systemd-boot refuses an addon whose signature it does not trust: check that the UKI certificate is enrolled in MOK"
 	else
 		status_row "Booted entry" "unknown, the boot loader reported none"
 	fi

@@ -4089,6 +4089,25 @@ t_default_entry_pattern()
 	return 0
 }
 
+# `uki_addon_missing` tells when the booted UKI entry did not load the
+# addon of its snapshot: then the command line has no "rootflags=" of
+# that snapshot.  An entry with a kernel and an initrd has no addon
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_uki_addon_missing()
+{
+	load
+	local have_snapshots=1 subvol_prefix=@ entries
+	entries='[{"id": "t-commit_5.5.6.2.1-1-default.conf", "type": "type1", "uki": "/t/a.efi"},
+		  {"id": "t-6.2.1-1-default-7.conf", "type": "type1", "linux": "/t/linux",
+		   "options": "root=/dev/vda2 rootflags=subvol=@/.snapshots/7/snapshot"}]'
+	is "addon loaded" "" "$(uki_addon_missing "$entries" t-commit_5.5.6.2.1-1-default.conf "quiet rootflags=subvol=@/.snapshots/5/snapshot root=/dev/vda2")"
+	is "addon refused" 5 "$(uki_addon_missing "$entries" t-commit_5.5.6.2.1-1-default.conf "quiet root=/dev/vda2")"
+	is "another snapshot" 5 "$(uki_addon_missing "$entries" t-commit_5.5.6.2.1-1-default.conf "rootflags=subvol=@/.snapshots/50/snapshot")"
+	is "kernel and initrd" "" "$(uki_addon_missing "$entries" t-6.2.1-1-default-7.conf "quiet")"
+	is "unknown entry" "" "$(uki_addon_missing "$entries" t-other.conf "quiet")"
+	return 0
+}
+
 # `set_default_entry` refuses an entry that is not there
 # shellcheck disable=SC2034  # read by the sourced library
 t_set_default_unknown()
@@ -5175,6 +5194,7 @@ done <<-'EOF'
 	t_resign_uki                resign_uki builds the UKI again from its own sections, once per run
 	t_entries_root_names        the root devices are compared as strings, also with "(" or "." in a label
 	t_default_entry_pattern     default_entry_snapshot takes the entry of bootctl for a glob or "@saved"
+	t_uki_addon_missing         uki_addon_missing tells when the booted UKI entry did not load its addon
 	t_set_default_unknown       set_default_entry refuses an entry that is not there
 	t_pcr_lists                 remove_pcr and policy_missing_pcrs, policy_extra_pcrs on comma lists of PCRs
 	t_pcrlock_file_cache        a cached variation is written also when its directory is gone
