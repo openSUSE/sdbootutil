@@ -157,14 +157,23 @@ construction, and a scenario can describe a boot that no machine
 gives: another boot loader, another Secure Boot state.
 
 Nothing of the machine is touched. The test runs in a private mount
-namespace, with tmpfs over `/var/lib/systemd`, `/var/lib/pcrlock.d`,
-`/var/lib/sdbootutil` and `/run/sdbootutil`, its own
-`/etc/crypttab` and configuration, a LUKS2 image on a loop device, and
-a copy of the ESP on a disk image with a GPT. The copy keeps only the
-default entry, and drops the published `pcrlock.json`, which belongs to
-the TPM2 of the machine. sdbootutil reads the PCRs from
+namespace. It has tmpfs over `/var/lib/systemd`, `/var/lib/pcrlock.d`,
+`/var/lib/sdbootutil` and `/run/sdbootutil`, and a tmpfs copy of the
+EFI variables. `/etc` is an overlay, with the configuration of the test
+(no UKIs, PCRs 4 and 7) and its own `/etc/crypttab`. The devices are
+LUKS2 images on loop devices. The ESP is a copy on a disk image with a
+GPT. Each case empties these tmpfs, and refuses to run if one of them
+is not mounted. The keyring is not in the namespace: the test does not
+start when a key of sdbootutil is there, and purges the keys at the
+end.
+
+The copy of the ESP drops the published `pcrlock.json`, which belongs
+to the TPM2 of the machine. Then `add-all-kernels` writes the entries
+of the configuration of the test, and the newest one becomes the
+default and the only entry. sdbootutil reads the PCRs from
 `SDB_TPM_SYSFS`, and the userspace log from
-`SYSTEMD_MEASURE_LOG_USERSPACE`, the variable that systemd reads too.
+`SYSTEMD_MEASURE_LOG_USERSPACE` (the variable that systemd reads too).
+A PCR dropped from the policy fails the case.
 
 ```console
 # tests/swtpm
