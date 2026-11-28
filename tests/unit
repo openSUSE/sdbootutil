@@ -2538,30 +2538,31 @@ t_p15_events()
 
 # `pcr15_bound_value` reads from the log the value of PCR 15 after the
 # anchor is measured.  It gives a value only when the log explains the
-# current PCR 15.  The current value comes from systemd-analyze, which
-# is replaced here.  Also, the record of the anchor must come before
-# the end of the initrd
+# current PCR 15.  The current value is read from a scratch directory
+# instead of /sys/class/tpm/tpm0.  The kernel writes it in upper case.
+# Also, the record of the anchor must come before the end of the initrd
 t_p15_bound()
 {
 	pcr15_setup
-	local uuid pcr15_now
+	local uuid tpm_sysfs="$workdir/sysfs"
 	uuid="$(cryptsetup luksUUID "$dev")"
-	systemd-analyze() { echo "[{\"nr\":15,\"sha256\":\"$pcr15_now\"}]"; }
+	mkdir -p "$tpm_sysfs/pcr-sha256"
+	pcr15_now() { echo "${1^^}" > "$tpm_sysfs/pcr-sha256/15"; }
 
 	pcr15_log "15:volume-key:$VK:cryptsetup:root:$uuid" "15:phase:$LEAVE:leave-initrd"
-	pcr15_now="$PCR15_VK_LEAVE"
+	pcr15_now "$PCR15_VK_LEAVE"
 	is "in the initrd" "$PCR15_VK" "$(pcr15_bound_value "$dev" "")"
 	is "after the initrd" "$PCR15_VK_LEAVE" "$(pcr15_bound_value "$dev" leave-initrd)"
 
-	pcr15_now="$PCR15_VK"
+	pcr15_now "$PCR15_VK"
 	is "a log that does not explain PCR 15" "" "$(pcr15_bound_value "$dev" "")"
 
 	pcr15_log "15:phase:$LEAVE:leave-initrd" "15:volume-key:$VK:cryptsetup:root:$uuid"
-	pcr15_now="$(printf '%s\n%s\n' "$LEAVE" "$VK" | pcr15_replay)"
+	pcr15_now "$(printf '%s\n%s\n' "$LEAVE" "$VK" | pcr15_replay)"
 	is "measured after the initrd" "" "$(pcr15_bound_value "$dev" "")"
 
 	pcr15_log "15:volume-key:$VK:cryptsetup:root:00000000-0000-0000-0000-000000000000"
-	pcr15_now="$PCR15_VK"
+	pcr15_now "$PCR15_VK"
 	is "another device" "" "$(pcr15_bound_value "$dev" "")"
 }
 

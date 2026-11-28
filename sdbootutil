@@ -7942,7 +7942,8 @@ is_tracked_device()
 measure_anchor()
 {
 	local uuid path dev fstype
-	read -r uuid < <(findmnt / -v -n -o UUID 2> /dev/null)
+	# The tests point SDB_ROOT_MOUNT at a file system on their own device
+	read -r uuid < <(findmnt "${SDB_ROOT_MOUNT:-/}" -v -n -o UUID 2> /dev/null)
 	[ -n "$uuid" ] || return 1
 	while read -r path; do
 		while read -r dev fstype; do
@@ -7968,13 +7969,13 @@ pcr15_bound_value()
 	local anchor="${1:?}"
 	local phase="$2"
 	local log="${SYSTEMD_MEASURE_LOG_USERSPACE:-/run/log/systemd/tpm2-measure.log}"
-	local uuid digest
+	local uuid digest current
 
 	[ -r "$log" ] || return 1
 	uuid="$(cryptsetup luksUUID "$anchor" 2> /dev/null)" || return 1
 
-	[ "$(pcr15_events "$log" "" | pcr15_replay)" = \
-	  "$(systemd-analyze pcrs 15 --json=short 2> /dev/null | jq -r '.[0].sha256')" ] || return 1
+	{ read -r current < "$tpm_sysfs/pcr-sha256/15"; } 2> /dev/null || return 1
+	[ "$(pcr15_events "$log" "" | pcr15_replay)" = "${current,,}" ] || return 1
 
 	# The log is RFC 7464 JSON-seq, see `pcr15_events`
 	digest="$(tr -d '\036' < "$log" | \
