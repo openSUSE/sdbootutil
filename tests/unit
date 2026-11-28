@@ -4064,6 +4064,31 @@ t_entries_root_names()
 	return 0
 }
 
+# systemd-boot also takes a glob or "@saved" as the default entry.  Then
+# `default_entry_snapshot` takes the entry that bootctl selects.  An
+# exact id that is gone still gives nothing
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_default_entry_pattern()
+{
+	load
+	local entryfile="$workdir/entries.json" entry_token=t subvol_prefix=@ all_rootfs_cache=/dev/vda2 have_snapshots=1 t_default
+	get_default_entry() { echo "$t_default"; }
+	bootctl_entries()
+	{
+		jq -n '[{id: "t-6.2.1-1-default-5.conf", options: "root=/dev/vda2 rootflags=subvol=@/.snapshots/5/snapshot"},
+			{id: "t-6.2.1-1-default-7.conf", options: "root=/dev/vda2 rootflags=subvol=@/.snapshots/7/snapshot", isDefault: true}]'
+	}
+	t_default="t-6.2.1-1-default-5.conf"
+	is "exact id" 5 "$(default_entry_snapshot)"
+	t_default="t-*"
+	is "glob" 7 "$(default_entry_snapshot)"
+	t_default="@saved"
+	is "@saved" 7 "$(default_entry_snapshot)"
+	t_default="t-6.2.1-1-default-9.conf"
+	is "an entry that is gone" "" "$(default_entry_snapshot)"
+	return 0
+}
+
 # `set_default_entry` refuses an entry that is not there
 # shellcheck disable=SC2034  # read by the sourced library
 t_set_default_unknown()
@@ -5149,6 +5174,7 @@ done <<-'EOF'
 	t_resign_all_ukis           resign_all_ukis installs only the kernels that have a UKI entry
 	t_resign_uki                resign_uki builds the UKI again from its own sections, once per run
 	t_entries_root_names        the root devices are compared as strings, also with "(" or "." in a label
+	t_default_entry_pattern     default_entry_snapshot takes the entry of bootctl for a glob or "@saved"
 	t_set_default_unknown       set_default_entry refuses an entry that is not there
 	t_pcr_lists                 remove_pcr and policy_missing_pcrs, policy_extra_pcrs on comma lists of PCRs
 	t_pcrlock_file_cache        a cached variation is written also when its directory is gone

@@ -5299,6 +5299,12 @@ default_entry_snapshot()
 	[ -n "$id" ] || return 0
 
 	update_entries_for_this_system
+	# systemd-boot also takes a glob, or "@saved" (the entry booted
+	# last time).  bootctl knows which entry that is
+	case "${id,,}" in
+		*[*?[]*|@saved) id="$(jq -r 'first(.[] | select(.isDefault)) | .id // empty' < "$entryfile")" ;;
+	esac
+	[ -n "$id" ] || return 0
 	entry_snapshot "$id" < "$entryfile"
 }
 
