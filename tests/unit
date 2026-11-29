@@ -384,6 +384,54 @@ t_erk_generated()
 	key_is sdbootutil-recovery-pin "$key"
 }
 
+# With an escrow certificate, the device gets its own random key.  It is
+# not printed and not published as the recovery PIN.  The escrow record
+# has the LUKS2 UUID and the key slot in clear, and the key only in the
+# payload, that the escrow key decrypts
+# shellcheck disable=SC2034  # read by the sourced library
+t_erk_escrow()
+{
+	CURRENT_PW="$BOOTSTRAP" load
+	scratch_dir /var/lib/systemd
+	local escrow_vendor_dir="$workdir/erk-usr" escrow_admin_dir="$workdir/erk-etc" escrow_dir="$workdir/erk-escrow"
+	local escrow_hook="$workdir/erk-no-hook" tmpdir="$workdir/tmp" record key slot
+	mkdir -p "$escrow_vendor_dir" "$tmpdir"
+	openssl req -x509 -newkey rsa:2048 -noenc -keyout "$workdir/erk.key" -out "$escrow_vendor_dir/e.pem" -subj /CN=t -days 1 2> /dev/null
+
+	out="$(enroll_recovery_key "$dev" 2>&1)" || fail "enroll_recovery_key failed: $out"
+
+	says_not "output" "$out" "Recovery key:"
+	no_key sdbootutil-recovery-pin
+	record="$(ls "$escrow_dir"/*.json 2> /dev/null | head -n 1)"
+	[ -n "$record" ] || { fail "no escrow record"; return 0; }
+	is "LUKS2 UUID" "$(cryptsetup luksUUID "$dev")" "$(jq -r '."luks-uuid"' "$record")"
+	slot="$(jq -r .keyslot "$record")"
+	is "key slot" "recovery" "$(systemd-cryptenroll "$dev" | awk -v s="$slot" '$1 == s {print $2}')"
+	key="$(jq -r .payload "$record" | base64 -d | openssl cms -decrypt -binary -inform DER -recip "$escrow_vendor_dir/e.pem" -inkey "$workdir/erk.key" | jq -r '."recovery-key"')"
+	opens "$key" "escrowed key"
+	return 0
+}
+
+# The escrow record cannot be written.  Then the new recovery key is
+# removed again: nobody could get it
+# shellcheck disable=SC2034  # read by the sourced library
+t_erk_escrow_fails()
+{
+	CURRENT_PW="$BOOTSTRAP" load
+	scratch_dir /var/lib/systemd
+	local escrow_vendor_dir="$workdir/erk2-usr" escrow_admin_dir="$workdir/erk2-etc" escrow_dir="$workdir/erk2-escrow"
+	local escrow_hook="$workdir/erk-no-hook" tmpdir="$workdir/tmp"
+	mkdir -p "$escrow_vendor_dir" "$tmpdir"
+	openssl req -x509 -newkey rsa:2048 -noenc -keyout "$workdir/erk2.key" -out "$escrow_vendor_dir/e.pem" -subj /CN=t -days 1 2> /dev/null
+	# A file where the directory of the records goes
+	touch "$escrow_dir"
+
+	out="$(enroll_recovery_key "$dev" 2>&1)" && fail "enroll_recovery_key succeeded without an escrow record"
+	says "output" "$out" "Cannot escrow the recovery key"
+	is "recovery slots" "" "$(systemd-cryptenroll "$dev" | awk '$2 == "recovery"')"
+	return 0
+}
+
 # A recovery PIN is given, and there is no recovery key yet.  So the
 # enrolled key is the PIN, and the user still has one secret.  The
 # entry that holds the PIN is not rewritten
@@ -5240,6 +5288,8 @@ done <<-'EOF'
 	t_gdp_wrong_then_valid      get_device_password skips a wrong candidate and keeps looking
 	t_erk_key_env               enroll_recovery_key enrolls KEY and publishes it as the recovery PIN
 	t_erk_generated             enroll_recovery_key prints the generated key and publishes it
+	t_erk_escrow                with an escrow certificate the key is per device, escrowed, not shown
+	t_erk_escrow_fails          a recovery key that cannot be escrowed is removed again
 	t_erk_recovery_pin_env      enroll_recovery_key enrolls the presented recovery PIN as the key
 	t_erk_diverging             enroll_recovery_key reports a key that differs from the PIN
 	t_erk_unreachable_pin       enroll_recovery_key publishes nothing when a PIN it cannot reach exists

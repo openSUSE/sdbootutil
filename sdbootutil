@@ -9034,6 +9034,21 @@ escrow_upload()
 	rm -f "$tmpdir/escrow-hook.err"
 }
 
+# Whether the secrets are escrowed: there is at least one escrow
+# certificate.  Stops when a certificate cannot be used.  The callers
+# ask before they make a secret, so no secret is made that cannot be
+# escrowed
+escrow_enabled()
+{
+	local cert problem found=
+	while read -r cert; do
+		problem="$(escrow_certificate_problem "$cert")"
+		[ -z "$problem" ] || err "Cannot escrow to $cert: $problem"
+		found=1
+	done < <(escrow_certificates)
+	[ -n "$found" ]
+}
+
 # Give to the hook the escrow records that it did not accept yet
 escrow_upload_pending()
 {
@@ -9057,6 +9072,11 @@ enroll_recovery_key()
 	# --start-trace-code"
 	local -; set +x
 
+	# With escrow, each device gets its own random key.  Nobody types or
+	# remembers it, so sharing one key between the devices brings nothing
+	local escrow=''
+	! escrow_enabled || escrow=1
+
 	# If no recovery key is provided, systemd-cryptenroll generates one
 	local key keyid keyid_key keyid_int keyid_dep
 	keyid_key="$(keyctl id %user:sdbootutil-key 2> /dev/null)" || true
@@ -9066,6 +9086,9 @@ enroll_recovery_key()
 		ask_new_password "recovery key" key
 	elif [ -n "$env_key" ]; then
 		key="$env_key"
+	elif [ -n "$escrow" ]; then
+		# A new key for this device, see above
+		:
 	elif [ -n "$keyid_key" ]; then
 		key="$(keyctl pipe "$keyid_key")"
 	elif [ -n "$env_recovery_pin" ]; then
@@ -9083,7 +9106,7 @@ enroll_recovery_key()
 	local header
 	header="$(luks_header "$dev")"
 
-	local generated_key='' old_slots=''
+	local generated_key='' old_slots='' keyslot=''
 	# This function is called for every device.  Let systemd generate a
 	# secure recovery key only the first time, and only when no recovery
 	# key or PIN is selected (%user:sdbootutil-key,
@@ -9102,7 +9125,7 @@ enroll_recovery_key()
 		#
 		# The old recovery keys are removed only once the new one opens the
 		# device, so a failure keeps them
-		local tmp_key slot type keyslot=
+		local tmp_key slot type
 		while read -r slot type; do
 			[ "$type" = "recovery" ] || continue
 			old_slots+="${old_slots:+,}$slot"
@@ -9131,7 +9154,22 @@ enroll_recovery_key()
 		return 1
 	}
 
-	if [ -n "$generated_key" ]; then
+	# With escrow, the key goes to the escrow only.  If it cannot, the new
+	# key slot is removed: a key that nobody can get is worse than none
+	if [ -n "$escrow" ]; then
+		local slot type record
+		[ -n "$keyslot" ] || while read -r slot type; do
+			[ "$type" = "recovery" ] && keyslot="$slot"
+		done < <(systemd-cryptenroll "$dev")
+		record="$(escrow_record recovery-key key "$(jq -n --arg u "$(cryptsetup luksUUID "$dev")" --argjson s "${keyslot:-null}" '{"luks-uuid": $u, keyslot: $s}')")" || {
+			systemd-cryptenroll --wipe-slot="$keyslot" "${extra_args[@]}" "$dev" &> /dev/null || :
+			warn "Cannot escrow the recovery key of $dev, so it is removed again"
+			return 1
+		}
+		escrow_upload "$record"
+	fi
+
+	if [ -n "$generated_key" ] && [ -z "$escrow" ]; then
 		echo "Recovery key: $key"
 		if command -v qrencode > /dev/null; then
 			echo "You can also scan it with your mobile phone:"
@@ -9145,6 +9183,10 @@ enroll_recovery_key()
 	if [ -z "$keyid" ] && [ -z "$unlock_method" ]; then
 		keyctl_add_with_timeout "cryptenroll" key
 	fi
+	# With escrow the keys are one per device, so none of them is the
+	# recovery PIN.  The PIN is escrowed on its own
+	[ -z "$escrow" ] || return 0
+
 	# ... and give it to --method=tpm2[+pin] via a private keyring.  This
 	# way the key enrolled here is also the recovery PIN that seals the
 	# pcrlock NVIndex, and the user has a single secret to keep.  This is
@@ -9296,6 +9338,11 @@ enroll()
 			for dev in "${tracked_devices[@]}"; do
 				add_crypttab_option "$dev" 'fido2-device=auto'
 			done
+			;;
+
+		"recovery-key")
+			# Check the escrow certificates before any key is made
+			! escrow_enabled || info "The recovery keys are escrowed, and not shown"
 			;;
 	esac
 
