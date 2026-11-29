@@ -475,6 +475,24 @@ t_status_escrow()
 	return 0
 }
 
+# `recovery_key_escrowed` tells an escrowed recovery key (made for this
+# device, never the recovery PIN) by an escrow record of its LUKS2 UUID
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_recovery_key_escrowed()
+{
+	load
+	local escrow_dir="$workdir/rke-escrow" uuid
+	uuid="$(cryptsetup luksUUID "$dev")"
+	recovery_key_escrowed "$dev" && fail "escrowed without records"
+	mkdir -p "$escrow_dir"
+	echo '{"type": "recovery-key", "luks-uuid": "other"}' > "$escrow_dir/a.json"
+	echo '{"type": "recovery-pin"}' > "$escrow_dir/b.json"
+	recovery_key_escrowed "$dev" && fail "escrowed with the record of another device"
+	jq -n --arg u "$uuid" '{type: "recovery-key", "luks-uuid": $u}' > "$escrow_dir/c.json"
+	recovery_key_escrowed "$dev" || fail "not escrowed with its record"
+	return 0
+}
+
 # A recovery PIN is given, and there is no recovery key yet.  So the
 # enrolled key is the PIN, and the user still has one secret.  The
 # entry that holds the PIN is not rewritten
@@ -5385,6 +5403,7 @@ done <<-'EOF'
 	t_erk_escrow                with an escrow certificate the key is per device, escrowed, not shown
 	t_erk_escrow_fails          a recovery key that cannot be escrowed is removed again
 	t_status_escrow             status_escrow reports the escrow and warns about what is missing
+	t_recovery_key_escrowed     recovery_key_escrowed finds the escrow record of the LUKS2 UUID
 	t_erk_recovery_pin_env      enroll_recovery_key enrolls the presented recovery PIN as the key
 	t_erk_diverging             enroll_recovery_key reports a key that differs from the PIN
 	t_erk_unreachable_pin       enroll_recovery_key publishes nothing when a PIN it cannot reach exists

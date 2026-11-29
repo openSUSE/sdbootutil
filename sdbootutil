@@ -9064,6 +9064,16 @@ escrow_enabled()
 	[ -n "$found" ]
 }
 
+# Whether the recovery key of "$1" was escrowed.  Such a key was made
+# for this device alone, so it is not the recovery PIN
+recovery_key_escrowed()
+{
+	local uuid records=("$escrow_dir"/*.json)
+	[ -e "${records[0]}" ] || return 1
+	uuid="$(cryptsetup luksUUID "$1" 2> /dev/null)" || return 1
+	jq -se --arg u "$uuid" 'any(.[]; .type == "recovery-key" and ."luks-uuid" == $u)' "${records[@]}" > /dev/null
+}
+
 # Give to the hook the escrow records that it did not accept yet
 escrow_upload_pending()
 {
@@ -9488,8 +9498,8 @@ unenroll_device()
 			# of the pcrlock NVIndex are the same secret.  Only the recovery key
 			# lives in this slot.  The PIN stays in the TPM2, and it authorizes
 			# the policy again on the next update.  So the value cannot be
-			# discarded with the slot
-			if have_slot "$dev" "tpm2"; then
+			# discarded with the slot.  An escrowed recovery key is never the PIN
+			if have_slot "$dev" "tpm2" && ! recovery_key_escrowed "$dev"; then
 				warn "The recovery PIN of the TPM2 policy is not removed with the recovery key of $dev"
 				warn "Keep the value: it is still needed to update the predictions"
 			fi
