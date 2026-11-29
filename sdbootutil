@@ -7322,18 +7322,33 @@ pcrlock_make_policy()
 }
 
 # Show the recovery PIN that `make-policy` made, if the output in the
-# variable named $1 has one.  Add it to the kernel keyring, so that
-# `sdbootutil enroll --method=recovery-key` can use it
+# variable named $1 has one.  With escrow certificates the PIN is
+# escrowed instead, and not shown.  Add it to the kernel keyring, so
+# that `sdbootutil enroll --method=recovery-key` can use it
 show_generated_recovery_pin()
 {
 	local -; set +x
 	local -n sgrp_output="$1"
-	local sgrp_split sgrp_pin
+	local sgrp_split sgrp_pin sgrp_record
 	echo "$sgrp_output" | grep -q "recovery PIN" || return 1
 	IFS=":" read -r -a sgrp_split <<<"$sgrp_output"
 	sgrp_pin="${sgrp_split[1]}"
 	sgrp_pin="${sgrp_pin## }"
 	sgrp_pin="${sgrp_pin%% }"
+
+	# The PIN already seals the NVIndex, so it cannot be made again.  If
+	# it cannot be escrowed, it is shown: without it, a policy that does
+	# not match anymore cannot be replaced (github issue 250).  This is
+	# why `escrow_enabled`, that stops the script, is not used here
+	if [ -n "$(escrow_certificates)" ]; then
+		if sgrp_record="$(escrow_record recovery-pin sgrp_pin '{}')"; then
+			escrow_upload "$sgrp_record"
+			info "The recovery PIN of the TPM2 policy is escrowed, and not shown"
+			keyctl_add_with_timeout "sdbootutil-recovery-pin" sgrp_pin
+			return 0
+		fi
+		warn "Cannot escrow the recovery PIN of the TPM2 policy, so it is shown.  Keep it"
+	fi
 
 	echo "Recovery PIN: $sgrp_pin"
 	if command -v qrencode > /dev/null; then

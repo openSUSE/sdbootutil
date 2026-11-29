@@ -2453,6 +2453,9 @@ t_tr_generated_pin()
 	load
 	# shellcheck disable=SC2034  # read by name
 	local output="o-, Selected recovery PIN is: $SECRET" out
+	# No escrow certificate, whatever the host has
+	# shellcheck disable=SC2034  # read by the sourced library
+	local escrow_vendor_dir="$workdir/none-usr" escrow_admin_dir="$workdir/none-etc"
 
 	traced show_generated_recovery_pin output > "$workdir/out"
 
@@ -2460,6 +2463,54 @@ t_tr_generated_pin()
 	says "output" "$out" "Recovery PIN: $SECRET"
 	key_is sdbootutil-recovery-pin "$SECRET"
 	not_traced "$SECRET"
+}
+
+# With an escrow certificate, the generated PIN is escrowed and not
+# printed.  It is still kept in the keyring, and never traced
+# shellcheck disable=SC2034  # read by the sourced library
+t_tr_generated_pin_escrow()
+{
+	load
+	# shellcheck disable=SC2034  # read by name
+	local output="o-, Selected recovery PIN is: $SECRET" out record
+	local escrow_vendor_dir="$workdir/pin-usr" escrow_admin_dir="$workdir/pin-etc" escrow_dir="$workdir/pin-escrow"
+	local escrow_hook="$workdir/pin-no-hook" tmpdir="$workdir/tmp"
+	mkdir -p "$escrow_vendor_dir" "$tmpdir"
+	openssl req -x509 -newkey rsa:2048 -noenc -keyout "$workdir/pin.key" -out "$escrow_vendor_dir/e.pem" -subj /CN=t -days 1 2> /dev/null
+
+	traced show_generated_recovery_pin output > "$workdir/out" 2>&1
+
+	out="$(cat "$workdir/out")"
+	says_not "output" "$out" "$SECRET"
+	key_is sdbootutil-recovery-pin "$SECRET"
+	not_traced "$SECRET"
+	record="$(ls "$escrow_dir"/*.json 2> /dev/null | head -n 1)"
+	[ -n "$record" ] || { fail "no escrow record"; return 0; }
+	is "type" "recovery-pin" "$(jq -r .type "$record")"
+	is "escrowed PIN" "$SECRET" "$(jq -r .payload "$record" | base64 -d | openssl cms -decrypt -binary -inform DER -recip "$escrow_vendor_dir/e.pem" -inkey "$workdir/pin.key" | jq -r '."recovery-pin"')"
+	return 0
+}
+
+# The generated PIN cannot be escrowed (a certificate that a TPM2
+# cannot load).  It already seals the policy, so it is printed instead
+# shellcheck disable=SC2034  # read by the sourced library
+t_tr_generated_pin_escrow_fails()
+{
+	load
+	# shellcheck disable=SC2034  # read by name
+	local output="o-, Selected recovery PIN is: $SECRET" out
+	local escrow_vendor_dir="$workdir/pin2-usr" escrow_admin_dir="$workdir/pin2-etc" escrow_dir="$workdir/pin2-escrow"
+	local escrow_hook="$workdir/pin-no-hook" tmpdir="$workdir/tmp"
+	mkdir -p "$escrow_vendor_dir" "$tmpdir"
+	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -keyout "$workdir/pin2.key" -out "$escrow_vendor_dir/e.pem" -subj /CN=t -days 1 2> /dev/null
+
+	show_generated_recovery_pin output > "$workdir/out" 2>&1
+
+	out="$(cat "$workdir/out")"
+	says "output" "$out" "Recovery PIN: $SECRET"
+	says "output" "$out" "Cannot escrow the recovery PIN"
+	key_is sdbootutil-recovery-pin "$SECRET"
+	return 0
 }
 
 # The secret reaches the environment of the command.  This also works
@@ -5381,6 +5432,8 @@ done <<-'EOF'
 	t_tr_device_password        get_device_password keeps the candidates out of the trace
 	t_tr_recovery_pin           recovery_pin_for_policy keeps RECOVERY_PIN out of the trace
 	t_tr_generated_pin          show_generated_recovery_pin prints and stores the PIN, untraced
+	t_tr_generated_pin_escrow   with escrow, the generated PIN is escrowed, not printed, untraced
+	t_tr_generated_pin_escrow_fails a generated PIN that cannot be escrowed is printed
 	t_tr_run_with_secret        run_with_secret passes the secret to a function, untraced
 	t_tr_enroll_password        enroll --method=password enrolls PW, untraced
 	t_tr_enroll_recovery_key    enroll_recovery_key enrolls KEY, untraced
