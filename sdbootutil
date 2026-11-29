@@ -8958,6 +8958,92 @@ escrow_certificate_problem()
 	esac
 }
 
+# The escrow records: one JSON file per escrowed secret, with only the
+# ciphertext.  A package can install the hook that uploads them
+escrow_dir=/var/lib/sdbootutil/escrow
+escrow_hook=/usr/lib/sdbootutil/escrow-hook
+
+# Write an escrow record of the type "$1" for the secret in the variable
+# named "$2", and print its path.  "$3" is a JSON object with the fields
+# of the type (for example the LUKS2 UUID).  They go in the record in
+# clear, and with the secret in the encrypted payload.  The secret is
+# encrypted to every escrow certificate (CMS).  It reaches openssl
+# through pipes, never a file or a command line.  Fails without a
+# certificate, or with one that cannot be used
+escrow_record()
+{
+	# pipefail: a failed jq must not give an empty secret to openssl
+	local -; set +x -o pipefail
+	local type="$1" meta="$3" cert problem id record certs=() recipients=() fingerprints=()
+	local -n er_secret="$2"
+	mapfile -t certs < <(escrow_certificates)
+	[ "${#certs[@]}" -gt 0 ] || return 1
+	for cert in "${certs[@]}"; do
+		problem="$(escrow_certificate_problem "$cert")"
+		[ -z "$problem" ] || { warn "Cannot escrow to $cert: $problem"; return 1; }
+		recipients+=(-recip "$cert")
+		# RSA keys use OAEP.  ECC keys use ECDH, and need no option
+		[[ "$(openssl x509 -in "$cert" -noout -text)" != *rsaEncryption* ]] || recipients+=(-keyopt rsa_padding_mode:oaep)
+		fingerprints+=("$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2)")
+	done
+
+	echo -n "$er_secret" | jq -Rs --argjson meta "$meta" --arg type "$type" '{version: 1} + $meta + {($type): .}' | \
+		openssl cms -encrypt -binary -aes256 -outform DER "${recipients[@]}" -out "$tmpdir/escrow.p7m" || return 1
+
+	# The callers run this in `record="$(...)" || ...`, where `set -e` does
+	# not apply.  So each step returns its failure itself
+	id="$(tr -d - < /proc/sys/kernel/random/uuid)"
+	record="$escrow_dir/$id.json"
+	mkdir -p "$escrow_dir" && chmod 700 "$escrow_dir" || return 1
+	(
+		umask 077
+		jq -n --arg id "$id" --arg type "$type" --argjson meta "$meta" \
+		   --arg created "$(date -u +%FT%TZ)" --arg machine "$(cat /etc/machine-id 2> /dev/null)" \
+		   --arg host "$(uname -n)" --rawfile payload <(base64 -w0 "$tmpdir/escrow.p7m") \
+		   '{version: 1, id: $id, type: $type, created: $created, "machine-id": $machine, hostname: $host}
+		    + $meta + {"escrow-certificates": $ARGS.positional, payload: $payload}' \
+		   --args "${fingerprints[@]}" > "$record"
+	) || { rm -f "$record" "$tmpdir/escrow.p7m"; return 1; }
+	rm -f "$tmpdir/escrow.p7m"
+	echo "$record"
+}
+
+# Give the escrow record "$1" to the hook.  The hook prints a receipt on
+# success.  Then the payload is removed: the record keeps only the
+# fields in clear and the receipt.  On a failure the record keeps the
+# payload and the error, and `escrow_upload_pending` tries again.
+# Without a hook the record stays as it is.  It never fails
+escrow_upload()
+{
+	local record="$1" receipt error rc=0 now
+	[ -x "$escrow_hook" ] || return 0
+	now="$(date -u +%FT%TZ)"
+	receipt="$(timeout 120 "$escrow_hook" "$record" 2> "$tmpdir/escrow-hook.err")" || rc=$?
+	if [ "$rc" -eq 0 ] && [ -n "$receipt" ] && [[ "$receipt" != *$'\n'* ]] && [ "${#receipt}" -le 128 ]; then
+		(umask 077; jq --arg r "$receipt" --arg t "$now" 'del(.payload, ."last-error") + {receipt: $r, uploaded: $t}' "$record" > "$record.new")
+		mv "$record.new" "$record"
+		info "Escrowed the $(jq -r .type "$record"), receipt $receipt"
+	else
+		error="$(head -n 1 "$tmpdir/escrow-hook.err")"
+		[ "$rc" -ne 0 ] || error="no valid receipt"
+		[ -n "$error" ] || error="exit status $rc"
+		(umask 077; jq --arg e "$error" --arg t "$now" '. + {"last-error": $e, "last-attempt": $t}' "$record" > "$record.new")
+		mv "$record.new" "$record"
+		warn "The escrow hook failed ($error).  The record stays in $escrow_dir, and the next 'sdbootutil update-predictions' tries again"
+	fi
+	rm -f "$tmpdir/escrow-hook.err"
+}
+
+# Give to the hook the escrow records that it did not accept yet
+escrow_upload_pending()
+{
+	local record
+	for record in "$escrow_dir"/*.json; do
+		[ -e "$record" ] || continue
+		! jq -e 'has("payload")' "$record" > /dev/null || escrow_upload "$record"
+	done
+}
+
 enroll_recovery_key()
 {
 	local dev="$1"
@@ -10955,6 +11041,7 @@ case "$1" in
 	unenroll)
 		unenroll ;;
 	update-predictions)
+		escrow_upload_pending
 		update_predictions=1 ;;
 	sync-pcrlock-policy)
 		sync_pcrlock_policy ;;

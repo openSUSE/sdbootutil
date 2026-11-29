@@ -4181,6 +4181,72 @@ t_escrow_certificate_problem()
 	return 0
 }
 
+# `escrow_record` encrypts the secret to every escrow certificate (RSA
+# with OAEP, and ECC).  The record has the fields in clear, and the
+# secret only in the payload.  Each private key decrypts it.  Without a
+# certificate there is no record
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_escrow_record()
+{
+	load
+	local escrow_vendor_dir="$workdir/esc-usr" escrow_admin_dir="$workdir/esc-etc" escrow_dir="$workdir/escrow"
+	local tmpdir="$workdir/tmp" secret="s3cret-$RANDOM" record
+	mkdir -p "$escrow_vendor_dir" "$tmpdir" "$workdir/keys"
+	escrow_record recovery-key secret '{}' > /dev/null 2>&1 && fail "a record without a certificate"
+	openssl req -x509 -newkey rsa:2048 -noenc -keyout "$workdir/keys/rsa.key" -out "$escrow_vendor_dir/a-rsa.pem" -subj /CN=t -days 1 2> /dev/null
+	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout "$workdir/keys/ec.key" -out "$escrow_vendor_dir/b-ec.pem" -subj /CN=t -days 1 2> /dev/null
+	record="$(escrow_record recovery-key secret '{"luks-uuid": "u1", "keyslot": 2}')" || fail "no record"
+	[ -f "$record" ] || { fail "no record file"; return 0; }
+	is "mode of the record" 600 "$(stat -c %a "$record")"
+	is "mode of the directory" 700 "$(stat -c %a "$escrow_dir")"
+	grep -q "$secret" "$record" && fail "the secret is in clear in the record"
+	is "fields in clear" "recovery-key u1 2 2" "$(jq -r '[.type, ."luks-uuid", .keyslot, (."escrow-certificates" | length)] | join(" ")' "$record")"
+	jq -r .payload "$record" | base64 -d > "$workdir/p7m"
+	is "RSA key" "$secret u1" "$(openssl cms -decrypt -binary -inform DER -in "$workdir/p7m" -recip "$escrow_vendor_dir/a-rsa.pem" -inkey "$workdir/keys/rsa.key" | jq -r '[."recovery-key", ."luks-uuid"] | join(" ")')"
+	is "ECC key" "$secret" "$(openssl cms -decrypt -binary -inform DER -in "$workdir/p7m" -recip "$escrow_vendor_dir/b-ec.pem" -inkey "$workdir/keys/ec.key" | jq -r '."recovery-key"')"
+	openssl cms -cmsout -print -inform DER -in "$workdir/p7m" | grep -q rsaesOaep || fail "the RSA recipient does not use OAEP"
+	return 0
+}
+
+# `escrow_upload` keeps the receipt of the hook and removes the payload.
+# A failed hook, or one without a valid receipt, leaves the payload and
+# the error.  Without a hook nothing changes.  `escrow_upload_pending`
+# only gives the records with a payload to the hook
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_escrow_upload()
+{
+	load
+	local escrow_dir="$workdir/escrow-upload" tmpdir="$workdir/tmp" escrow_hook="$workdir/hook" r="$workdir/escrow-upload/r.json"
+	mkdir -p "$escrow_dir" "$tmpdir"
+	new_record() { echo '{"id": "r", "type": "recovery-key", "payload": "AAAA"}' > "$r"; }
+
+	new_record
+	escrow_upload "$r" 2> /dev/null
+	is "no hook" "AAAA" "$(jq -r .payload "$r")"
+
+	printf '#!/bin/sh\necho "$1" >> %s/hook.log\necho R-1\n' "$workdir" > "$escrow_hook"
+	chmod +x "$escrow_hook"
+	escrow_upload "$r" > /dev/null 2>&1
+	is "receipt" "R-1 false" "$(jq -r '[.receipt, has("payload")] | join(" ")' "$r")"
+
+	printf '#!/bin/sh\necho "network down" >&2\nexit 75\n' > "$escrow_hook"
+	new_record
+	escrow_upload "$r" > /dev/null 2>&1
+	is "failed hook" "network down AAAA" "$(jq -r '[."last-error", .payload] | join(" ")' "$r")"
+
+	printf '#!/bin/sh\necho one\necho two\n' > "$escrow_hook"
+	escrow_upload "$r" > /dev/null 2>&1
+	is "two lines" "no valid receipt" "$(jq -r '."last-error"' "$r")"
+
+	printf '#!/bin/sh\necho "$1" >> %s/hook.log\necho R-2\n' "$workdir" > "$escrow_hook"
+	echo '{"id": "s", "type": "recovery-pin", "receipt": "R-0"}' > "$escrow_dir/s.json"
+	: > "$workdir/hook.log"
+	escrow_upload_pending > /dev/null 2>&1
+	is "pending only" "$r" "$(cat "$workdir/hook.log")"
+	is "retried" "R-2 false" "$(jq -r '[.receipt, has("last-error")] | join(" ")' "$r")"
+	return 0
+}
+
 # `set_default_entry` refuses an entry that is not there
 # shellcheck disable=SC2034  # read by the sourced library
 t_set_default_unknown()
@@ -5323,6 +5389,8 @@ done <<-'EOF'
 	t_uki_addon_missing         uki_addon_missing tells when the booted UKI entry did not load its addon
 	t_escrow_certificates       escrow_certificates merges /usr and /etc by name: replace, mask, add
 	t_escrow_certificate_problem escrow_certificate_problem accepts RSA 2048 and ECC P-256 only
+	t_escrow_record             escrow_record encrypts to every certificate; the secret is only in the payload
+	t_escrow_upload             escrow_upload keeps the receipt and drops the payload; failures are retried
 	t_set_default_unknown       set_default_entry refuses an entry that is not there
 	t_pcr_lists                 remove_pcr and policy_missing_pcrs, policy_extra_pcrs on comma lists of PCRs
 	t_pcrlock_file_cache        a cached variation is written also when its directory is gone
