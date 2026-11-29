@@ -285,7 +285,57 @@ measurements do not match any more.  It is set by the first
 enrollment and cannot be changed.  If you do not give the recovery key
 or the recovery PIN, sdbootutil makes them and prints them once.  It
 is better to choose the recovery PIN yourself with *--ask-recovery-pin*
-(see *Troubleshooting*).  Keep it in a safe place.
+(see *Troubleshooting*).  Keep it in a safe place.  With escrow
+certificates, the secrets that sdbootutil makes are escrowed instead,
+and not shown (see *Escrow*).
+
+== Escrow
+
+sdbootutil can escrow the secrets that it makes.  They are encrypted
+to the public key of an escrow service, whose private key stays there
+(for example in an HSM), and nobody sees them.  The escrow
+certificates turn this on:
+
+_/usr/lib/sdbootutil/escrow.d/*.pem_:: The certificates of a package.
+_/etc/sdbootutil/escrow.d/*.pem_:: The certificates of the administrator.  A file replaces the one with the same name in _/usr_, and a link to _/dev/null_ removes it.
+
+Each certificate is a recipient.  Its key must be RSA 2048 or ECC
+P-256.  With escrow certificates:
+
+* *enroll --method recovery-key* makes one random recovery key for
+  each device.  The key is escrowed and not shown.  If it cannot be
+  escrowed, it is removed again.
+* The recovery PIN of the TPM2 policy, when sdbootutil makes it, is
+  escrowed and not shown.  If it cannot be escrowed, it is shown.  A
+  recovery PIN that you give is not escrowed.
+
+Each escrowed secret is a record in _/var/lib/sdbootutil/escrow/_: a
+JSON file with the machine and the device in clear, and the secret in
+*payload* (CMS, in base64).  A package can install the hook
+_/usr/lib/sdbootutil/escrow-hook_ to upload the records.  sdbootutil
+runs it as *escrow-hook* _RECORD_, as root, for at most 120 seconds.
+On success the hook prints one line, the receipt, and the payload is
+removed from the record.  On a failure it exits with another status,
+and the next *update-predictions* tries again.  *status* shows the
+escrow, and warns when something is not escrowed.
+
+A toy hook, for an escrow service with a web API:
+
+----
+#!/bin/bash
+set -euo pipefail
+answer="$(curl --fail --silent --show-error --max-time 60 \
+	-H 'Content-Type: application/json' --data-binary @"$1" \
+	https://escrow.example.com/v1/records)"
+jq -er '.receipt' <<<"$answer"
+----
+
+The escrow service reads a record with its private key:
+
+----
+jq -r .payload RECORD | base64 -d |
+	openssl cms -decrypt -binary -inform DER -recip escrow.pem -inkey escrow-key.pem
+----
 
 The MOK password is typed in MokManager, to enroll or to delete a
 certificate (see *Secure Boot commands*).  Without it, MokManager asks
@@ -652,6 +702,9 @@ _<ESP>/loader/addons/<entry token>-dps.addon.efi_:: The addon shared by all the 
 _/etc/kernel/secureboot-certificate.next.pem_:: The certificate of the next key, during an *update-mok*, until MokManager enrolls it.
 _/etc/kernel/secureboot-certificate.old.pem_:: The certificate of the old key, during an *update-mok*.
 _/var/lib/sdbootutil/mok-resigned_:: The fingerprint of the key that signed the UKIs again, during an *update-mok*.
+_/usr/lib/sdbootutil/escrow.d/_, _/etc/sdbootutil/escrow.d/_:: The escrow certificates (see *Escrow*).
+_/usr/lib/sdbootutil/escrow-hook_:: The program that uploads the escrow records, installed by a package.
+_/var/lib/sdbootutil/escrow/_:: The escrow records.
 _/var/lib/sdbootutil/initrd-inputs/_:: The hash of the configuration of dracut of each initrd and UKI that sdbootutil built.
 _/var/lib/sdbootutil/uki-etc/_:: The empty _/etc/crypttab_ that goes in the initrd of a local UKI.
 _/etc/systemd/tpm2-pcr-initrd-public-key.pem_:: The public key of the PCR 11 policy.
