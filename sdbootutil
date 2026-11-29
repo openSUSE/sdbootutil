@@ -10116,6 +10116,88 @@ status_recovery_pin()
 	fi
 }
 
+# The escrow: the certificates, and what is escrowed.  Only shown when
+# there are escrow certificates or records
+status_escrow()
+{
+	local certs=() records=() cert problem name fingerprint names=() fingerprints=()
+	mapfile -t certs < <(escrow_certificates)
+	records=("$escrow_dir"/*.json)
+	[ -e "${records[0]}" ] || records=()
+	[ "${#certs[@]}" -gt 0 ] || [ "${#records[@]}" -gt 0 ] || return 0
+
+	echo
+	echo "Escrow"
+	for cert in "${certs[@]}"; do
+		problem="$(escrow_certificate_problem "$cert")"
+		[ -z "$problem" ] || status_warning "The escrow certificate $cert cannot be used: $problem"
+		name="$(openssl x509 -in "$cert" -noout -subject -nameopt RFC2253 2> /dev/null | sed -n 's/^subject=.*CN=\([^,]*\).*/\1/p')"
+		[ -n "$name" ] || name="${cert##*/}"
+		fingerprint="$(openssl x509 -in "$cert" -noout -fingerprint -sha256 2> /dev/null | cut -d= -f2)"
+		fingerprints+=("$fingerprint")
+		if [[ "$cert" == "$escrow_admin_dir"/* ]]; then
+			names+=("$name (/etc)")
+		else
+			names+=("$name (/usr)")
+		fi
+	done
+	if [ "${#names[@]}" -eq 0 ]; then
+		status_row "Certificates" "none, nothing new is escrowed"
+	else
+		status_row "Certificates" "$(status_join "${names[@]}")"
+		if [ -n "$arg_full" ]; then
+			local i
+			for i in "${!certs[@]}"; do
+				status_subrow "Certificate" "${names[$i]}: ${certs[$i]}, SHA256 ${fingerprints[$i]}"
+			done
+		fi
+	fi
+
+	local records_json='[]'
+	[ "${#records[@]}" -eq 0 ] || records_json="$(jq -s '.' "${records[@]}")"
+
+	# The recovery key of each device is escrowed when a record names its
+	# LUKS2 UUID and its key slot
+	local tracked_devices=() dev uuid slot type record total=0 escrowed=0
+	detect_tracked_devices 2> /dev/null || :
+	for dev in "${tracked_devices[@]}"; do
+		uuid="$(cryptsetup luksUUID "$dev" 2> /dev/null)" || continue
+		while read -r slot type; do
+			[ "$type" = "recovery" ] || continue
+			total=$((total + 1))
+			record="$(jq -c --arg u "$uuid" --arg s "$slot" \
+				'[.[] | select(.type == "recovery-key" and ."luks-uuid" == $u and (.keyslot | tostring) == $s)]
+				 | sort_by(.created) | last // empty' <<<"$records_json")"
+			if [ -z "$record" ]; then
+				[ "${#certs[@]}" -eq 0 ] || \
+					status_warning "The recovery key of $dev is not escrowed: run 'sdbootutil enroll --method recovery-key --devices $dev'"
+				continue
+			fi
+			escrowed=$((escrowed + 1))
+			# At least one of its certificates is still there
+			jq -e '[."escrow-certificates"[] | select(IN($ARGS.positional[]))] | length > 0' \
+			   --args "${fingerprints[@]}" <<<"$record" > /dev/null || [ "${#certs[@]}" -eq 0 ] || \
+				status_warning "The recovery key of $dev is escrowed only to certificates that are gone: run 'sdbootutil enroll --method recovery-key --devices $dev' to escrow a new one"
+		done < <(systemd-cryptenroll "$dev" 2> /dev/null)
+	done
+	[ "$total" -eq 0 ] || status_row "Recovery keys" "escrowed for $escrowed of $total recovery keys"
+
+	local pin
+	pin="$(jq -r '[.[] | select(.type == "recovery-pin")] | sort_by(.created) | last
+		      | if . == null then empty
+			elif .receipt then "escrowed \(.uploaded[0:10]) (receipt \(.receipt))"
+			else "escrowed \(.created[0:10]), not uploaded yet" end' <<<"$records_json")"
+	[ -z "$pin" ] || status_row "Recovery PIN" "$pin"
+
+	[ -x "$escrow_hook" ] || status_row "Upload" "no escrow hook, the records stay in $escrow_dir"
+
+	local line
+	while IFS= read -r line; do
+		status_warning "$line"
+	done < <(jq -r '.[] | select(has("payload") and has("last-error"))
+		       | "The escrow upload of the \(.type)\(if ."luks-uuid" then " of LUKS2 \(."luks-uuid")" else "" end) failed on \(."last-attempt"[0:10]) (\(."last-error")): the next '"'sdbootutil update-predictions'"' tries again"' <<<"$records_json")
+}
+
 status_service()
 {
 	local unit="${1:?}"
@@ -10552,6 +10634,7 @@ fde_status()
 	status_pcr15
 	status_recovery_pin
 	status_service sdbootutil-update-predictions.service
+	status_escrow
 
 	# An entry that names a file that the ESP does not have is hidden
 	# everywhere else.  `bootctl list` prints it, and the boot loader offers

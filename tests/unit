@@ -432,6 +432,49 @@ t_erk_escrow_fails()
 	return 0
 }
 
+# `status_escrow` reports the certificates and what is escrowed, and
+# warns about a recovery key without a record, a key escrowed only to
+# certificates that are gone, and a failed upload
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_status_escrow()
+{
+	CURRENT_PW="$BOOTSTRAP" load
+	scratch_dir /var/lib/systemd
+	local escrow_vendor_dir="$workdir/st-usr" escrow_admin_dir="$workdir/st-etc" escrow_dir="$workdir/st-escrow"
+	local escrow_hook="$workdir/st-no-hook" tmpdir="$workdir/tmp" out record arg_full=
+	local -a status_warnings=()
+	mkdir -p "$escrow_vendor_dir" "$escrow_admin_dir" "$tmpdir"
+	openssl req -x509 -newkey rsa:2048 -noenc -keyout "$workdir/st.key" -out "$escrow_vendor_dir/a.pem" -subj "/CN=Escrow A" -days 1 2> /dev/null
+	# status_escrow has its own "dev", so the stub keeps the device apart
+	local t_dev="$dev"
+	detect_tracked_devices() { tracked_devices=("$t_dev"); }
+	enroll_recovery_key "$dev" > /dev/null 2>&1 || fail "enroll_recovery_key failed"
+	record="$(ls "$escrow_dir"/*.json | head -n 1)"
+
+	out="$(status_escrow; printf 'W: %s\n' "${status_warnings[@]}")"
+	says "certificates" "$out" "Certificates:    Escrow A (/usr)"
+	says "keys" "$out" "escrowed for 1 of 1 recovery keys"
+	says "no hook" "$out" "no escrow hook"
+	says_not "warnings" "$out" "W: The"
+
+	# The certificate is replaced: the key is escrowed to one that is gone
+	ln -s /dev/null "$escrow_admin_dir/a.pem"
+	openssl req -x509 -newkey rsa:2048 -noenc -keyout "$workdir/st2.key" -out "$escrow_admin_dir/b.pem" -subj "/CN=Escrow B" -days 1 2> /dev/null
+	status_warnings=()
+	out="$(status_escrow; printf 'W: %s\n' "${status_warnings[@]}")"
+	says "replaced" "$out" "Escrow B (/etc)"
+	says "gone" "$out" "escrowed only to certificates that are gone"
+
+	# No record for the key, and a failed upload of another record
+	jq '. + {"last-error": "network down", "last-attempt": "2026-11-28T10:00:00Z", payload: "AAAA"} | .["luks-uuid"] = "other"' "$record" > "$escrow_dir/failed.json"
+	rm "$record"
+	status_warnings=()
+	out="$(status_escrow; printf 'W: %s\n' "${status_warnings[@]}")"
+	says "not escrowed" "$out" "The recovery key of $dev is not escrowed"
+	says "failed upload" "$out" "failed on 2026-11-28 (network down)"
+	return 0
+}
+
 # A recovery PIN is given, and there is no recovery key yet.  So the
 # enrolled key is the PIN, and the user still has one secret.  The
 # entry that holds the PIN is not rewritten
@@ -5341,6 +5384,7 @@ done <<-'EOF'
 	t_erk_generated             enroll_recovery_key prints the generated key and publishes it
 	t_erk_escrow                with an escrow certificate the key is per device, escrowed, not shown
 	t_erk_escrow_fails          a recovery key that cannot be escrowed is removed again
+	t_status_escrow             status_escrow reports the escrow and warns about what is missing
 	t_erk_recovery_pin_env      enroll_recovery_key enrolls the presented recovery PIN as the key
 	t_erk_diverging             enroll_recovery_key reports a key that differs from the PIN
 	t_erk_unreachable_pin       enroll_recovery_key publishes nothing when a PIN it cannot reach exists
