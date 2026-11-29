@@ -8919,6 +8919,45 @@ enroll_password()
 	check_enrolled "$dev" "password" "$header" || return 1
 }
 
+# The escrow certificates.  When there is at least one, every secret
+# that can be escrowed is encrypted to each of them.  A package puts
+# them in the first directory, the administrator in the second one
+escrow_vendor_dir=/usr/lib/sdbootutil/escrow.d
+escrow_admin_dir=/etc/sdbootutil/escrow.d
+
+# Print the escrow certificates, one path per line, sorted by name.  The
+# two directories are merged by file name, as the configuration of
+# systemd.  A file in $escrow_admin_dir replaces the file with the same
+# name in $escrow_vendor_dir.  A link to /dev/null removes it
+escrow_certificates()
+{
+	local f name
+	local -A seen=()
+	for f in "$escrow_admin_dir"/*.pem "$escrow_vendor_dir"/*.pem; do
+		[ -e "$f" ] || [ -L "$f" ] || continue
+		name="${f##*/}"
+		[ -z "${seen["$name"]:-}" ] || continue
+		seen["$name"]=1
+		[ "$(readlink "$f")" != /dev/null ] || continue
+		echo "$name"$'\t'"$f"
+	done | LC_ALL=C sort | cut -f2
+}
+
+# Print why the escrow certificate "$1" cannot be used, or nothing.  The
+# escrow key also wraps the copy of the TPM2 recovery key, so a TPM2
+# must be able to load it.  That means RSA 2048 or ECC P-256
+escrow_certificate_problem()
+{
+	local text
+	text="$(openssl x509 -in "$1" -noout -pubkey 2> /dev/null | openssl pkey -pubin -noout -text 2> /dev/null)" || text=
+	case "$text" in
+		"") echo "it is not a PEM certificate" ;;
+		"Public-Key: (2048 bit)"*Modulus*) ;;
+		"Public-Key: (256 bit)"*"ASN1 OID: prime256v1"*) ;;
+		*) echo "its key is not RSA 2048 or ECC P-256" ;;
+	esac
+}
+
 enroll_recovery_key()
 {
 	local dev="$1"

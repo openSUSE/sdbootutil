@@ -4142,6 +4142,45 @@ t_uki_addon_missing()
 	return 0
 }
 
+# `escrow_certificates` merges the certificates of the package and of
+# the administrator by file name.  The administrator replaces one, masks
+# one with a link to /dev/null, and adds one.  Only *.pem files count
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_escrow_certificates()
+{
+	load
+	local escrow_vendor_dir="$workdir/usr-escrow" escrow_admin_dir="$workdir/etc-escrow"
+	is "no directories" "" "$(escrow_certificates)"
+	mkdir -p "$escrow_vendor_dir" "$escrow_admin_dir"
+	touch "$escrow_vendor_dir"/{a,b,c}.pem "$escrow_vendor_dir/README"
+	touch "$escrow_admin_dir/b.pem" "$escrow_admin_dir/d.pem"
+	ln -s /dev/null "$escrow_admin_dir/c.pem"
+	is "merged" "$escrow_vendor_dir/a.pem $escrow_admin_dir/b.pem $escrow_admin_dir/d.pem" \
+	   "$(escrow_certificates | paste -sd ' ')"
+	return 0
+}
+
+# `escrow_certificate_problem` accepts the keys that a TPM2 can load as
+# the parent of a duplicate: RSA 2048 and ECC P-256
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_escrow_certificate_problem()
+{
+	load
+	local d="$workdir/certs"
+	mkdir -p "$d"
+	openssl req -x509 -newkey rsa:2048 -noenc -keyout "$d/k1" -out "$d/rsa2048.pem" -subj /CN=t -days 1 2> /dev/null
+	openssl req -x509 -newkey rsa:3072 -noenc -keyout "$d/k2" -out "$d/rsa3072.pem" -subj /CN=t -days 1 2> /dev/null
+	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout "$d/k3" -out "$d/p256.pem" -subj /CN=t -days 1 2> /dev/null
+	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -keyout "$d/k4" -out "$d/p384.pem" -subj /CN=t -days 1 2> /dev/null
+	echo "not a certificate" > "$d/bad.pem"
+	is "RSA 2048" "" "$(escrow_certificate_problem "$d/rsa2048.pem")"
+	is "ECC P-256" "" "$(escrow_certificate_problem "$d/p256.pem")"
+	is "RSA 3072" "its key is not RSA 2048 or ECC P-256" "$(escrow_certificate_problem "$d/rsa3072.pem")"
+	is "ECC P-384" "its key is not RSA 2048 or ECC P-256" "$(escrow_certificate_problem "$d/p384.pem")"
+	is "not a certificate" "it is not a PEM certificate" "$(escrow_certificate_problem "$d/bad.pem")"
+	return 0
+}
+
 # `set_default_entry` refuses an entry that is not there
 # shellcheck disable=SC2034  # read by the sourced library
 t_set_default_unknown()
@@ -5282,6 +5321,8 @@ done <<-'EOF'
 	t_entries_root_names        the root devices are compared as strings, also with "(" or "." in a label
 	t_default_entry_pattern     default_entry_snapshot takes the entry of bootctl for a glob or "@saved"
 	t_uki_addon_missing         uki_addon_missing tells when the booted UKI entry did not load its addon
+	t_escrow_certificates       escrow_certificates merges /usr and /etc by name: replace, mask, add
+	t_escrow_certificate_problem escrow_certificate_problem accepts RSA 2048 and ECC P-256 only
 	t_set_default_unknown       set_default_entry refuses an entry that is not there
 	t_pcr_lists                 remove_pcr and policy_missing_pcrs, policy_extra_pcrs on comma lists of PCRs
 	t_pcrlock_file_cache        a cached variation is written also when its directory is gone
