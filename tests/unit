@@ -1191,6 +1191,64 @@ t_kcf_prefix()
 	is "files" "S/etc/kernel/cmdline" "$(cmdline_files "@root$root")"
 }
 
+# A drop-in only extends a command line.  So drop-ins without a base
+# file are not a configured command line.  They are still listed
+# (github issue 489)
+t_kcf_dropins_only()
+{
+	cmdline_setup
+	# The installer: a chroot, so "/proc/cmdline" is not used
+	# shellcheck disable=SC2329  # called by the sourced library
+	foreign_system() { return 0; }
+	echo "a=1" > /usr/lib/kernel/cmdline.d/10-a.conf
+
+	is "files" "/usr/lib/kernel/cmdline.d/10-a.conf" "$(cmdline_files "")"
+	strict kernel_cmdline_files "" > /dev/null && fail "a drop-in alone is not configured"
+
+	# The same for a snapshot.  The base file of the running system
+	# does not help, because the snapshot keeps its own drop-ins
+	echo "b=1" > "$root/etc/kernel/cmdline.d/20-b.conf"
+	echo "quiet" > /etc/kernel/cmdline
+	strict kernel_cmdline_files "@$root" > /dev/null && fail "a snapshot with drop-ins alone is not configured"
+
+	strict kernel_cmdline_files "" > /dev/null || fail "the base file configures the command line"
+	# An empty base file is a configured command line made only of
+	# the drop-ins
+	: > /etc/kernel/cmdline
+	strict kernel_cmdline_files "" > /dev/null || fail "an empty base file configures the command line"
+}
+
+# `install_kernel` skips the kernel while the system is not configured
+# yet.  A vendor drop-in does not make it configured (github issue
+# 489).  "TRANSACTIONAL_UPDATE" stops `install_kernel` just after this
+# check, so nothing is installed in either case
+t_ik_dropins_only()
+{
+	load
+	[ -d /.snapshots ] || skip "/.snapshots is needed as a mount point"
+	scratch_dir /.snapshots
+
+	root=/.snapshots/1/snapshot
+	mkdir -p "$root/lib/modules/6.0-default" "$root/etc/kernel" "$root/usr/lib/kernel/cmdline.d"
+	echo "linux" > "$root/lib/modules/6.0-default/vmlinuz"
+	echo "a=1" > "$root/usr/lib/kernel/cmdline.d/10-a.conf"
+	mkdir -p "$workdir/esp-ik/loader/entries"
+
+	# shellcheck disable=SC2034  # read by the sourced library
+	have_snapshots=1 subvol_prefix="@" image=vmlinuz boot_root="$workdir/esp-ik" TRANSACTIONAL_UPDATE=1
+	strict_vars="have_snapshots subvol_prefix image boot_root TRANSACTIONAL_UPDATE"
+	# shellcheck disable=SC2329  # called by the sourced library
+	foreign_system() { return 0; }
+
+	local out
+	out="$(strict install_kernel 1 6.0-default 2>&1)"
+	[[ "$out" == *"will not be installed"* ]] || fail "a drop-in alone installed the kernel: $out"
+
+	echo "quiet" > "$root/etc/kernel/cmdline"
+	out="$(strict install_kernel 1 6.0-default 2>&1)"
+	[[ "$out" == *"Inside transactional-update"* ]] || fail "the base file did not install the kernel: $out"
+}
+
 # Every line counts.  This includes the last line when it does not end
 # in a newline
 t_cbo_newline()
@@ -3601,6 +3659,8 @@ done <<-'EOF'
 	t_kcf_proc                  kernel_cmdline_files takes /proc/cmdline as the last resort of the running system
 	t_kcf_running               kernel_cmdline_files reads the running snapshot once
 	t_kcf_prefix                kernel_cmdline_files strips a subvolume prefix of any length
+	t_kcf_dropins_only          kernel_cmdline_files does not take drop-ins alone as a configured command line
+	t_ik_dropins_only           install_kernel skips the kernel when only drop-ins configure the command line
 	t_cbo_newline               create_boot_options reads a last line without a newline
 	t_cbo_comments              create_boot_options drops comments, blank lines and spaces
 	t_cbo_snapshot              create_boot_options boots the subvolume of the snapshot
