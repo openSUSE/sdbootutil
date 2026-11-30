@@ -2678,8 +2678,10 @@ kernel_cmdline_base()
 
 # List every file that adds to the kernel command line of the entry of
 # "subvol", in the order in which they are joined.  First the base
-# file, then the drop-ins that extend it.  Fails when none of them
-# configures a command line
+# file, then the drop-ins that extend it.  Fails when there is no base.
+# A drop-in only extends a command line.  It does not configure one.
+# In the installer, a package can ship a drop-in before the installer
+# writes "/etc/kernel/cmdline" (github issue 489)
 #
 # All the files come from one system.  This is the snapshot of the
 # entry.  When the snapshot configures nothing, it is the running
@@ -2719,21 +2721,18 @@ kernel_cmdline_files()
 		base=/proc/cmdline
 	fi
 
-	# A masked base file counts as a configured command line, and it
-	# is empty.  The check is not "-s", because the size of
-	# "/proc/cmdline" is not always known
-	local found=
-	[ -z "$base" ] || found=1
 	[ ! -f "$base" ] || echo "$base"
 
 	local i
 	for i in "${dropins[@]}"; do
 		[ -f "$i" ] && [ -s "$i" ] || continue
 		echo "$i"
-		found=1
 	done
 
-	[ -n "$found" ]
+	# A masked base file is empty.  It still counts as a configured
+	# command line.  The check is not "-s", because the size of
+	# "/proc/cmdline" is not always known
+	[ -n "$base" ]
 }
 
 # The parameters of a command line, one per line.  A value in double
