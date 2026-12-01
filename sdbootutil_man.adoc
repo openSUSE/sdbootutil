@@ -249,6 +249,11 @@ _/usr/lib/sdbootutil/entries.d/_, _/etc/sdbootutil/entries.d/_::
 Extra boot entries from other packages.  A file in _/etc_ replaces the
 one with the same name in _/usr/lib_, and an empty one disables it.
 
+_/usr/lib/kernel/install.conf.d/50-sdbootutil.conf_::
+Sets the layout of *kernel-install*(8) to *other*.  So *kernel-install*
+does not change the boot entries.  A file with the same name in
+_/etc/kernel/install.conf.d/_ replaces it.
+
 == Environment
 
 *SYSTEMD_COLORS*:: Set to *0* to print without colors.

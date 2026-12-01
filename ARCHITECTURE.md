@@ -193,6 +193,10 @@ which was unreliable with zypper and could not make an rpm transaction
 fail (https://github.com/rpm-software-management/rpm/issues/2581). That
 file is still in the tree but is no longer installed by the spec.
 
+`kernel-install` is not used.  sdbootutil sets its layout to `other`
+in `/usr/lib/kernel/install.conf.d/50-sdbootutil.conf`.  So
+`kernel-install remove` does not delete the entries of the snapshots.
+
 Secure boot support
 ------------------------
 
