@@ -57,6 +57,8 @@ Unlike standard systemd-boot which assumes one OS instance per kernel version, s
 
 **Kernel package install/remove** (the kernel scriptlets of suse-module-tools):
 - Call `sdbootutil add-kernel` / `remove-kernel` directly
+- Only when `sdbootutil is-installed` succeeds, and never inside
+  `transactional-update`: there the snapper plugin adds the entries
 - This replaced an rpm file trigger: file triggers were unreliable with zypper
   and cannot make an rpm transaction fail
 
