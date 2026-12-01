@@ -205,6 +205,9 @@ install -D -m 755 measure-pcr-generator.sh %{buildroot}%{_prefix}/lib/dracut/mod
 install -D -m 644 measure-pcr-boundary.service %{buildroot}/%{_prefix}/lib/dracut/modules.d/50measure-pcr/measure-pcr-boundary.service
 install -D -m 644 measure-pcr-pcrextend.conf %{buildroot}/%{_prefix}/lib/dracut/modules.d/50measure-pcr/measure-pcr-pcrextend.conf
 
+# kernel-install must not touch the entries of sdbootutil
+install -D -m 644 kernel-install.conf %{buildroot}%{_prefix}/lib/kernel/install.conf.d/50-%{name}.conf
+
 # tmpfiles
 install -Dpm 0644 %{name}.conf %{buildroot}%{_tmpfilesdir}/%{name}.conf
 
@@ -280,6 +283,9 @@ install -d -m 755 %{buildroot}%{_prefix}/lib/%{name}/entries.d
 %dir %{_sharedstatedir}/%{name}
 %ghost %attr(0700,root,root) %dir %{_rundir}/%{name}
 %{_tmpfilesdir}/%{name}.conf
+%dir %{_prefix}/lib/kernel
+%dir %{_prefix}/lib/kernel/install.conf.d
+%{_prefix}/lib/kernel/install.conf.d/50-%{name}.conf
 %dir %{_prefix}/lib/%{name}
 %dir %{_prefix}/lib/%{name}/entries.d
 

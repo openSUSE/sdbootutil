@@ -62,6 +62,11 @@ Unlike standard systemd-boot which assumes one OS instance per kernel version, s
 - This replaced an rpm file trigger: file triggers were unreliable with zypper
   and cannot make an rpm transaction fail
 
+**`kernel-install`** is not used.  `kernel-install.conf` (installed as
+`/usr/lib/kernel/install.conf.d/50-sdbootutil.conf`) sets `layout=other`.
+With the layout `bls`, `kernel-install remove` deletes the entries of every
+snapshot for that kernel, and the directory they share.
+
 **`kernelhooks.lua`** - the old rpm file trigger. Still in the tree, but **not
 shipped**: the spec stopped installing it in `70013d1` (2023-07-26) and nothing
 references it. Kept for future work; it is not part of any current code path.
