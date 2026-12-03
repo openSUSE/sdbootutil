@@ -9636,8 +9636,11 @@ eval_bootctl()
 	# XXX: bootctl should have json output for that too
 	# shellcheck disable=SC2016
 	eval "$(bootctl 2> /dev/null | sed -ne 's/Firmware Arch: *\(\w\+\)/firmware_arch="\1"/p;s/ *token: *\(\w\+\)/entry_token="\1"/p')"
-	esp_root="$(bootctl --print-esp-path)"
-	boot_root="$(bootctl --print-boot-path)"
+	# bootctl fails when it finds no ESP.  The main code decides if
+	# that is an error, and shows the message of bootctl only then.
+	# The second call repeats the error of the first one
+	esp_root="$(bootctl --print-esp-path 2> "$tmpdir/bootctl.err")" || esp_root=
+	boot_root="$(bootctl --print-boot-path 2> /dev/null)" || boot_root=
 }
 
 bootloader_name()
@@ -9920,12 +9923,34 @@ elif [ -n "$in_buildroot" ]; then
 	root_snapshot="1"
 fi
 
+if [ -z "$esp_root" ]; then
+	# is-installed is a question.  Without an ESP, the answer is "no".
+	# The kernel scriptlets and weak-modules2 ask it on every kernel
+	# update, so an error here is only noise
+	if [ "$1" = "is-installed" ]; then
+		info "No ESP detected"
+		exit 1
+	fi
+	# transactional-update mounts /boot/efi in the transaction.  It does
+	# not mount /boot nor /efi.  If the ESP is one of them, it is not
+	# visible here.  These commands do nothing in a transaction anyway.
+	# The kernel scriptlets call add-kernel via perl-bootloader, and a
+	# failure here breaks the kernel package (bsc#1291605)
+	if [ -n "$TRANSACTIONAL_UPDATE" ] && [ -z "$arg_force" ]; then
+		case "$1" in
+			install|update|force-update|add-kernel|add-all-kernels|mkinitrd|remove-kernel|remove-all-kernels|cleanup|set-default-snapshot|update-entry|update-all-entries|set-default|update-predictions)
+				warn "Inside transactional-update, and no ESP is mounted. Command $1 must be done outside the transaction"
+				exit 0 ;;
+		esac
+	fi
+	err "No ESP detected. Legacy system?${nl}$(cat "$tmpdir/bootctl.err")"
+fi
+
 if [ -n "$arg_esp_path" ] && [ "$esp_root" != "$arg_esp_path" ]; then
 	err "Mismatch of ESP path"
 fi
 [ -n "$arg_arch" ] && firmware_arch="$arg_arch"
 
-[ -n "$esp_root" ] || err "No ESP detected. Legacy system?"
 [ -n "$root_subvol" ] || [ -z "$is_btrfs_snapshots" ] || \
 	err "Can't determine root subvolume${root_subvol_err:+: $root_subvol_err}"
 [ -n "$firmware_arch" ] || err "Can't determine firmware arch"

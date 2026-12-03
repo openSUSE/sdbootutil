@@ -1,0 +1,57 @@
+#!/bin/bash
+# scenario: no-esp-transaction
+# Inside transactional-update, with no ESP mounted, add-kernel does nothing
+#
+# transactional-update mounts /boot/efi in the transaction.  It does not
+# mount /boot nor /efi.  When the ESP is one of them, sdbootutil finds
+# no ESP there.  The kernel scriptlets still call add-kernel, through
+# perl-bootloader.  sdbootutil must not fail: a failure breaks the
+# kernel package (bsc#1291605).  The snapper plugin adds the entries
+# later, outside the transaction.
+#
+# The ESP is unmounted in a private mount namespace.  The XBOOTLDR is
+# unmounted too, when there is one: with an XBOOTLDR on /boot, the
+# transaction has neither of them.  The real mounts are untouched.
+# SYSTEMD_ESP_PATH is dropped: with it, bootctl does not search for the
+# ESP, and the search is what fails.
+
+# expect STATUS CMD...: run CMD and compare its exit status
+expect()
+{
+	local want="$1" got
+	shift
+	"$@" > /dev/null 2>&1
+	got=$?
+	if [ "$got" != "$want" ]; then
+		echo "FAIL: '$*' exited $got, expected $want"
+		return 1
+	fi
+	echo "ok: '$*' exited $got"
+}
+
+esp="$(env -u SYSTEMD_ESP_PATH bootctl --print-esp-path)"
+# Without an XBOOTLDR, this is the ESP again
+boot="$(env -u SYSTEMD_ESP_PATH bootctl --print-boot-path)"
+kernel="$(uname -r)"
+
+export -f expect
+export esp boot kernel SDBOOTUTIL
+unshare -m --propagation private bash -c '
+	unset SYSTEMD_ESP_PATH
+	umount "$esp" || exit 77
+	# The ESP can be on /boot/efi, inside the XBOOTLDR.  So it goes first
+	if [ "$boot" != "$esp" ]; then
+		umount "$boot" || exit 77
+	fi
+	rc=0
+	TRANSACTIONAL_UPDATE=true expect 0 "$SDBOOTUTIL" add-kernel "$kernel" || rc=1
+	TRANSACTIONAL_UPDATE=true expect 0 "$SDBOOTUTIL" remove-kernel "$kernel" || rc=1
+	# Without an ESP, the bootloader is not installed
+	TRANSACTIONAL_UPDATE=true expect 1 "$SDBOOTUTIL" is-installed || rc=1
+	# --force asks to do the work inside the transaction.  It cannot be
+	# done without an ESP
+	TRANSACTIONAL_UPDATE=true expect 1 "$SDBOOTUTIL" --force add-kernel "$kernel" || rc=1
+	# Outside a transaction, a missing ESP is an error
+	expect 1 "$SDBOOTUTIL" add-kernel "$kernel" || rc=1
+	exit $rc
+'

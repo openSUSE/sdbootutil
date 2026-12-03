@@ -63,6 +63,7 @@ The scenarios, roughly in order of how much of the tool they touch:
 | `repair-entry` | `cleanup --repair` restores the file and keeps a hand-edited command line |
 | `set-default` | the default entry is written where the same loader reads it back |
 | `tight-esp` | on a nearly full ESP, reinstalling a kernel that is already there evicts nothing |
+| `no-esp-transaction` | inside transactional-update with no ESP mounted, add-kernel and remove-kernel do nothing and exit 0 |
 
 ### What it reports today
 
