@@ -46,7 +46,7 @@ BOOTSTRAP="bootstrap-password"
 # between cases, so that a case does not inherit what the case before
 # it left
 KEYS=(cryptenroll sdbootutil sdbootutil-key sdbootutil-pw sdbootutil-pin
-      sdbootutil-recovery-pin sdbootutil-tpm2-pin)
+      sdbootutil-recovery-pin sdbootutil-tpm2-pin sdbootutil-mok-pw)
 
 # A boot entry ID as `bootctl` reports it, for the entry_key cases
 ENTRY="opensuse-microos-7.2.3-1-default-10"
@@ -2402,7 +2402,8 @@ t_uki_keys()
 
 # `mok_enroll` imports a missing certificate once.  It waits while the
 # import is pending.  It imports the certificate again when a boot did
-# not enroll it
+# not enroll it.  The password is the MOK password, the root password,
+# or a one-time password, only when a person runs the command
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_mok()
 {
@@ -2426,29 +2427,60 @@ t_mok()
 					pending) echo "x is already in the enrollment request" ;;
 					*) echo "x is not enrolled" ;;
 				esac ;;
-			--generate-hash=*) echo "hash" ;;
-			--import) imports=$((imports + 1)); state=pending; echo "$*" > "$workdir/import" ;;
+			--import)
+				imports=$((imports + 1)); state=pending; echo "$*" > "$workdir/import"
+				[ "${3:-}" != "--hash-file" ] || cat "$4" > "$workdir/hash" ;;
 		esac
 	}
 	rm -f /var/lib/sdbootutil/mok-import
 
-	# root has no password, so a one-time password is used
+	# root has no password.  A kernel update does not ask MOK, as
+	# nobody would read the one-time password
 	mok_enroll > "$workdir/out" 2>&1
+	is "not imported without a person" "0" "$imports"
+	says "told to run install-mok" "$(cat "$workdir/out")" "Run 'sdbootutil install-mok'"
+	grep -q "MOK password" "$workdir/out" && fail "a password was printed without a person"
+
+	# install-mok prints a one-time password
+	mok_enroll one-time > "$workdir/out" 2>&1
 	says "password" "$(cat "$workdir/out")" "MOK password: "
 	says "hash file" "$(cat "$workdir/import")" "--hash-file"
+	local otp
+	otp="$(sed -n 's/^MOK password: //p' "$workdir/out")"
+	is "the hash is of the password" "$(cat "$workdir/hash")" \
+		"$(printf '%s' "$otp" | openssl passwd -6 -salt "$(cut -d'$' -f3 "$workdir/hash")" -stdin)"
 	is "pending" "pending" "$(mok_state)"
 	mok_enroll > /dev/null 2>&1
 	is "imported once" "1" "$imports"
 
-	# A boot did not enroll the certificate, and root has a password
-	# now
+	# A boot did not enroll the certificate.  A MOK password is given,
+	# so also a kernel update imports it again, and prints nothing
+	local env_mok_pw="mok secret"
+	state=missing
+	mok_enroll > "$workdir/out" 2>&1
+	says "retry" "$(cat "$workdir/out")" "not enrolled in MOK at the last boot"
+	says "MOK password" "$(cat "$workdir/out")" "Type the MOK password"
+	grep -q "mok secret" "$workdir/out" "$workdir/import" && fail "the MOK password was printed"
+	is "the hash is of the MOK password" "$(cat "$workdir/hash")" \
+		"$(printf '%s' "mok secret" | openssl passwd -6 -salt "$(cut -d'$' -f3 "$workdir/hash")" -stdin)"
+	is "imported again" "2" "$imports"
+	env_mok_pw=""
+
+	# The same from the keyring
+	state=missing
+	printf '%s' "keyring secret" | keyctl padd user sdbootutil-mok-pw @u > /dev/null
+	mok_enroll > /dev/null 2>&1
+	is "the hash is of the keyring entry" "$(cat "$workdir/hash")" \
+		"$(printf '%s' "keyring secret" | openssl passwd -6 -salt "$(cut -d'$' -f3 "$workdir/hash")" -stdin)"
+	keyctl purge user sdbootutil-mok-pw > /dev/null
+
+	# root has a password now
 	# shellcheck disable=SC2016  # a literal hash
 	state=missing shadow='$6$salt$hash'
 	mok_enroll > "$workdir/out" 2>&1
-	says "retry" "$(cat "$workdir/out")" "not enrolled in MOK at the last boot"
 	says "root password" "$(cat "$workdir/import")" "--root-pw"
 	grep -q "MOK password" "$workdir/out" && fail "a password was printed with --root-pw"
-	is "imported again" "2" "$imports"
+	is "imported with the root password" "4" "$imports"
 
 	state=enrolled
 	mok_enroll > /dev/null 2>&1
@@ -4060,7 +4092,7 @@ done <<-'EOF'
 	t_uki_status                uki_mode_text and uki_missing_kernels report the UKI mode and the kernels without a UKI
 	t_uki_cmdline_text          the status of UKI_CMDLINE, with the options that the UKIs do not use
 	t_uki_keys                  uki_keys makes the keys of UKI=local, stored only encrypted
-	t_mok                       mok_enroll imports the UKI certificate once, and again after a failed boot
+	t_mok                       mok_enroll imports the UKI certificate once, again after a failed boot, with the MOK, root or one-time password
 	t_addon                     build_addon makes a signed addon with the exact command line, and the initrd when given
 	t_dracut_crypttab           the lines of /etc/crypttab that dracut puts in a host-only initrd
 	t_crypttab_cpio             the same crypttab gives the same cpio archive

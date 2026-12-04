@@ -73,6 +73,9 @@ Use 'jeos-config secureboot' to try again." 0 0
 	password="$(sed -n 's/^MOK password: //p' <<<"$out")"
 	if [ -n "$password" ]; then
 		secureboot_show_steps "$(secureboot_steps "$(printf $"the password %s" "$password")")"
+	elif [ -n "${MOK_PW:-}" ] || keyctl id %user:sdbootutil-mok-pw &> /dev/null; then
+		# The same sources as mok_password in sdbootutil
+		secureboot_show_steps "$(secureboot_steps $"the MOK password")"
 	else
 		secureboot_show_steps "$(secureboot_steps $"the root password")"
 	fi

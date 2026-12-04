@@ -28,7 +28,8 @@ env_key="$KEY"
 env_pw="$PW"
 env_pin="$PIN"
 env_recovery_pin="$RECOVERY_PIN"
-unset CURRENT_PW KEY PW PIN RECOVERY_PIN
+env_mok_pw="$MOK_PW"
+unset CURRENT_PW KEY PW PIN RECOVERY_PIN MOK_PW
 
 DEBUG_LOG="/var/log/sdbootutil.log"
 verbose=
@@ -85,6 +86,7 @@ arg_ask_pin=
 arg_ask_recovery_pin=
 arg_ask_pw=
 arg_ask_current_pw=
+arg_ask_mok_pw=
 arg_method=
 arg_no_measure_pcr=
 arg_pcr=
@@ -268,6 +270,7 @@ helpandquit()
 		  --ask-recovery-pin	Ask only the recovery PIN
 		  --ask-pw		Ask the new password
 		  --ask-current-pw	Ask the password that already opens the devices
+		  --ask-mok-pw		Ask the password to type in MokManager
 		  --method		"tpm2", "tpm2+pin", "fido2", "password", "recovery-key"
 		  --no-measure-pcr	Do not bind the TPM2 slots to the initrd (PCR 15); they
 		                        also unseal on the running system
@@ -463,6 +466,10 @@ helpandquit()
 		Password          --ask-pw           PW            sdbootutil-pw
 		TPM2 PIN          --ask-pin          PIN           sdbootutil-tpm2-pin
 
+		Typed in MokManager, to enroll or delete a certificate:
+
+		MOK password      --ask-mok-pw       MOK_PW        sdbootutil-mok-pw
+
 		The TPM2 PIN is typed at every boot; the recovery PIN
 		re-authorizes the pcrlock NVIndex, and PIN also names it when
 		there is no TPM2 PIN (--method=tpm2, update-predictions).
@@ -474,13 +481,18 @@ helpandquit()
 		there is a single secret to keep, and only presented after
 		that.  With no source both are generated and printed.
 
+		Without a MOK password, MokManager asks for the root
+		password.  When root has none that MokManager can check,
+		install-mok, update-mok and remove-mok print a one-time
+		password.
+
 		Prefer the keyring, it expires and the environment does not.
 		%u:sdbootutil (any secret, read last) and %u:sdbootutil-pin
 		(now -recovery-pin) are deprecated.
 
 		Variables:
 		SYSTEMD_COLORS	Set 0 to disable colored output
-		CURRENT_PW, KEY, PW, PIN and RECOVERY_PIN are in Secrets:
+		CURRENT_PW, KEY, PW, PIN, RECOVERY_PIN and MOK_PW are in Secrets:
 
 		Misc:
 		Ignoring Devices	A LUKS2 device can be un-tracked (ignored)
@@ -1144,13 +1156,14 @@ mok_state()
 
 # With Secure Boot, systemd-boot starts the UKIs, and shim verifies them
 # with the certificates in MOK.  So a missing certificate is imported.
-# The user confirms it in MokManager at the next boot.  The password is
-# the root password.  When root has no password, or one that MokManager
-# cannot check, a one-time password is used.  If that boot did not
-# enroll it (skipped, wrong password), the next run imports it again
+# The user confirms it in MokManager at the next boot, with a password
+# (see `mok_request`).  With "$1", a person runs the command, so a
+# one-time password can be printed.  If that boot did not enroll it
+# (skipped, wrong password), the next run imports it again
 mok_enroll()
 {
 	local -; set +x
+	local one_time="${1:-}"
 	is_secure_boot || return 0
 	[ -e "$secureboot_certificate" ] || return 0
 	is_shim_installed || {
@@ -1174,8 +1187,14 @@ mok_enroll()
 
 	[ ! -e "$marker" ] || warn "The UKI certificate was not enrolled in MOK at the last boot, importing it again"
 
-	warn "The UKIs are signed with a new key.  At the next boot, MokManager asks to enroll it:"
-	mok_request --import "$tmpdir/secureboot-certificate.der" || err "Cannot import the UKI certificate in MOK"
+	local r=0
+	mok_request --import "$tmpdir/secureboot-certificate.der" \
+		"The UKIs are signed with a new key.  At the next boot, MokManager asks to enroll it:" "$one_time" || r=$?
+	if [ "$r" = 2 ]; then
+		warn "The UKI certificate is not enrolled in MOK.  Run 'sdbootutil install-mok' to import it"
+		return 0
+	fi
+	[ "$r" = 0 ] || err "Cannot import the UKI certificate in MOK"
 	touch "$marker"
 	# The next boot goes on after MokManager (see `uki_key_sync`)
 	systemctl --quiet enable sdbootutil-sync-mok.service 2> /dev/null || :
@@ -1186,30 +1205,63 @@ mok_enroll()
 	fi
 }
 
+# The MOK password given by the user, in the variable named $1:
+# --ask-mok-pw, MOK_PW or %user:sdbootutil-mok-pw.  Empty when there
+# is none
+# shellcheck disable=SC2034  # the nameref is written for the caller
+mok_password()
+{
+	local -; set +x
+	local -n mp_pw="$1"
+	local keyid
+	if [ -n "$arg_ask_mok_pw" ]; then
+		ask_new_password "MOK password" "$1"
+	elif [ -n "$env_mok_pw" ]; then
+		mp_pw="$env_mok_pw"
+	elif keyid="$(keyctl id %user:sdbootutil-mok-pw 2> /dev/null)"; then
+		mp_pw="$(keyctl pipe "$keyid")"
+	fi
+}
+
 # Ask MOK to import or to delete ("$1": --import or --delete) the DER
-# certificate "$2", and print what to do in MokManager at the next
-# boot.  MokManager asks for the root password.  When root has no
-# password that MokManager can check, it asks for a one-time password,
-# printed on stdout
+# certificate "$2".  Then print the line "$3" and what to do in
+# MokManager at the next boot.  MokManager asks for a password:
+# - the MOK password, when the user gives one (see `mok_password`);
+# - else the root password, when MokManager can check its hash;
+# - else a one-time password, printed on stdout.  Only with "$4": a
+#   person runs the command and reads it.  Without "$4" it returns 2,
+#   and nothing is asked.  This is because the output of a snapper hook
+#   or a kernel scriptlet goes to a log, or nowhere.
+# The password is hashed from stdin, so it is not in any command line
 mok_request()
 {
 	local -; set +x
-	local action="$1" der="$2" password="" which="the root password" verb="Enroll MOK"
+	local action="$1" der="$2" header="$3" one_time="${4:-}" password="" which="the MOK password" show="" verb="Enroll MOK"
 	[ "$action" != "--delete" ] || verb="Delete MOK"
-	case "$(getent shadow root | cut -d: -f2)" in
-		\$1\$*|\$5\$*|\$6\$*|\$2[aby]\$*)
-			mokutil "$action" "$der" --root-pw || return 1
-			;;
-		*)
-			which="the password shown below"
-			password="$(tr -dc 0-9 < /dev/urandom | head -c 8)"
-			mokutil "$action" "$der" --hash-file <(mokutil --generate-hash="$password") || return 1
-			;;
-	esac
+	mok_password password
+	if [ -z "$password" ]; then
+		case "$(getent shadow root | cut -d: -f2)" in
+			\$1\$*|\$5\$*|\$6\$*|\$2[aby]\$*)
+				which="the root password"
+				;;
+			*)
+				[ -n "$one_time" ] || return 2
+				which="the password shown below"
+				password="$(tr -dc 0-9 < /dev/urandom | head -c 8)"
+				show=1
+				;;
+		esac
+	fi
+	if [ -n "$password" ]; then
+		mokutil "$action" "$der" --hash-file <(printf '%s' "$password" | openssl passwd -6 -stdin) || return 1
+	else
+		mokutil "$action" "$der" --root-pw || return 1
+	fi
+	warn "$header"
 	warn "  1. Press a key, and select \"$verb\", \"Continue\" and \"Yes\""
 	warn "  2. Type $which (MokManager uses a US keyboard)"
 	warn "  3. Select \"Reboot\""
-	[ -z "$password" ] || echo "MOK password: $password"
+	[ -z "$show" ] || echo "MOK password: $password"
 }
 
 # The SHA256 fingerprint of the certificate "$1", in the form "$2"
@@ -1241,7 +1293,7 @@ install_mok()
 	if [ "$(mok_state)" = "enrolled" ]; then
 		echo "The certificate of the UKIs is already enrolled in MOK" >&2
 	else
-		mok_enroll
+		mok_enroll one-time
 	fi
 }
 
@@ -1367,7 +1419,7 @@ update_mok()
 	mv "$secureboot_certificate" "$secureboot_certificate_old"
 	rm -f "$credstore/secureboot-private-key.pem" "$mok_resigned" /var/lib/sdbootutil/mok-import
 	uki_keys
-	mok_enroll
+	mok_enroll one-time
 	echo "Then run 'sdbootutil remove-mok' to delete the old certificate" >&2
 }
 
@@ -1395,8 +1447,8 @@ remove_mok()
 	fi
 	der="$tmpdir/remove-mok.der"
 	openssl x509 -in "$cert" -outform DER -out "$der"
-	warn "At the next boot, MokManager asks to delete the certificate \"$name\":"
-	mok_request --delete "$der" || err "Cannot ask MOK to delete the certificate \"$name\""
+	mok_request --delete "$der" "At the next boot, MokManager asks to delete the certificate \"$name\":" one-time || \
+		err "Cannot ask MOK to delete the certificate \"$name\""
 }
 
 # Bring the key that signs the UKIs and MOK in line, at boot: go on with
@@ -10067,6 +10119,7 @@ define_options() {
 		[ask-recovery-pin]=""
 		[ask-pw]=""
 		[ask-current-pw]=""
+		[ask-mok-pw]=""
 		[method]="_method"
 		[no-measure-pcr]=""
 		[pcr]="_none"
@@ -10150,6 +10203,7 @@ while true ; do
 		--ask-recovery-pin) arg_ask_recovery_pin=1; shift ;;
 		--ask-pw) arg_ask_pw=1; shift ;;
 		--ask-current-pw) arg_ask_current_pw=1; shift ;;
+		--ask-mok-pw) arg_ask_mok_pw=1; shift ;;
 		--method) arg_method="$2"; shift 2 ;;
 		--no-measure-pcr) arg_no_measure_pcr=1; shift ;;
 		--pcr) arg_pcr="$2"; shift 2 ;;

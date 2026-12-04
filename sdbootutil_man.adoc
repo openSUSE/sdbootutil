@@ -149,16 +149,16 @@ These commands are for the key that signs the UKIs and their addons
 *install-mok*::
 Make the key if it is missing, and import its certificate in MOK.
 MokManager asks to enroll it at the next boot: sdbootutil prints the
-steps, and the one-time password when root has no password that
-MokManager can check.  Nothing is done when the certificate is already
-enrolled, or when Secure Boot is disabled.  MokManager waits 10
-seconds for a key, then boots and drops the request.  If the
-certificate was not enrolled (skipped, timed out, wrong password), run
-*install-mok* again to import it again, also during an *update-mok*.
-At first boot, the
-jeos-firstboot module *secureboot* (package
-sdbootutil-jeos-firstboot-secureboot) runs it, and explains the
-reboots.  Later, *jeos-config secureboot* does the same.
+steps.  The password is the MOK password, the root password, or a
+one-time password that sdbootutil prints (see *Secrets*).  Nothing is
+done when the certificate is already enrolled, or when Secure Boot is
+disabled.  MokManager waits 10 seconds for a key, then boots and
+drops the request.  If the certificate was not enrolled (skipped,
+timed out, wrong password), run *install-mok* again to import it
+again, also during an *update-mok*.  At first boot, the jeos-firstboot
+module *secureboot* (package sdbootutil-jeos-firstboot-secureboot)
+runs it, and explains the reboots.  Later, *jeos-config secureboot*
+does the same.
 
 *list-mok*::
 List the certificate of the key and its state in MOK: enrolled, waits
@@ -219,7 +219,7 @@ a bug report.  With *--full*, show every detail.
 *--pcr* _PCRS_:: Comma separated list of PCRs for the TPM2 policy.  PCRs that cannot be predicted are left out.
 *--strict*:: Use all the PCRs of *--pcr*, or nothing.
 *--no-measure-pcr*:: Do not bind the TPM2 slots to the initrd (PCR 15).  Then the TPM2 can also open the disks after boot.
-*--ask-key*, *--ask-pin*, *--ask-recovery-pin*, *--ask-pw*, *--ask-current-pw*:: Ask for a secret.  See *Secrets*.
+*--ask-key*, *--ask-pin*, *--ask-recovery-pin*, *--ask-pw*, *--ask-current-pw*, *--ask-mok-pw*:: Ask for a secret.  See *Secrets*.
 *--rootfs* _KIND_:: With *install*, how the command line names the root: *uuid*, *partuuid*, *label*, *partlabel* or *device*.
 *--rootfs-data* _DATA_:: Extra value for *--rootfs*.
 *--esp-free-space* _PERCENT_:: Free space to keep in the ESP.
@@ -248,6 +248,7 @@ entries expire.
 | Recovery key | --ask-key | KEY | sdbootutil-key
 | Password | --ask-pw | PW | sdbootutil-pw
 | TPM2 PIN | --ask-pin | PIN | sdbootutil-tpm2-pin
+| MOK password | --ask-mok-pw | MOK_PW | sdbootutil-mok-pw
 |===
 
 The recovery PIN lets sdbootutil update the TPM2 policy when the
@@ -256,6 +257,13 @@ enrollment and cannot be changed.  If you do not give the recovery key
 or the recovery PIN, sdbootutil makes them and prints them once.  It
 is better to choose the recovery PIN yourself with *--ask-recovery-pin*
 (see *Troubleshooting*).  Keep it in a safe place.
+
+The MOK password is typed in MokManager, to enroll or to delete a
+certificate (see *Secure Boot commands*).  Without it, MokManager asks
+for the root password.  When root has no password that MokManager can
+check, *install-mok*, *update-mok* and *remove-mok* print a one-time
+password.  Other commands, like a kernel update, do not ask MOK then:
+run *install-mok*.  MokManager uses a US keyboard.
 
 == Configuration
 
@@ -308,7 +316,7 @@ _/etc/kernel/install.conf.d/_ replaces it.
 
 *SYSTEMD_COLORS*:: Set to *0* to print without colors.
 *SYSTEMD_ESP_PATH*:: The path of the ESP, like *--esp-path*.
-*CURRENT_PW*, *KEY*, *PW*, *PIN*, *RECOVERY_PIN*:: Secrets, see *Secrets*.
+*CURRENT_PW*, *KEY*, *PW*, *PIN*, *RECOVERY_PIN*, *MOK_PW*:: Secrets, see *Secrets*.
 
 == Who calls sdbootutil
 
@@ -518,9 +526,10 @@ sdbootutil enroll --method tpm2 --ask-recovery-pin
 
 With Secure Boot and *UKI=local*, shim checks the UKIs with the
 certificates in MOK.  sdbootutil imports its certificate, and at the
-next boot MokManager asks for the root password (or for a one-time
-password that sdbootutil prints, if root has none).  *list-mok* and
-*status* show whether it is enrolled.  If it is not, import it again:
+next boot MokManager asks for a password: the MOK password, the root
+password, or a one-time password that sdbootutil prints (see
+*Secrets*).  *list-mok* and *status* show whether it is enrolled.  If
+it is not, import it again:
 
 ----
 sdbootutil install-mok
