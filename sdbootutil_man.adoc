@@ -141,6 +141,23 @@ List the encrypted devices that sdbootutil manages.
 Copy to the ESP a policy that the *systemd-pcrlock* service made for
 fwupd.  The service calls it; you do not need to.
 
+== Secure Boot commands
+
+These commands are for the key that signs the UKIs and their addons
+(see *Unified kernel images*).
+
+*install-mok*::
+Make the key if it is missing, and import its certificate in MOK.
+MokManager asks to enroll it at the next boot: sdbootutil prints the
+steps, and the one-time password when root has no password that
+MokManager can check.  Nothing is done when the certificate is already
+enrolled, or when Secure Boot is disabled.
+
+*list-mok*::
+List the certificate of the key and its state in MOK: enrolled, waits
+for MokManager, or not enrolled.  With *--full*, also the other
+certificates in MOK.
+
 == Other commands
 
 *status*::

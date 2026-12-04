@@ -2871,6 +2871,71 @@ t_uki_keys_exposed()
 	return 0
 }
 
+# `list_mok` shows the certificate of the key that signs the UKIs and
+# its state in MOK; with --full also the other certificates in MOK
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_list_mok()
+{
+	load
+	local tmpdir="$workdir/tmp" secureboot_certificate="$workdir/lm-cert.pem" arg_full="" t_state t_del="" out
+	mkdir -p "$tmpdir"
+	openssl req -x509 -newkey rsa:2048 -noenc -keyout /dev/null -out "$secureboot_certificate" -subj "/CN=SecureBoot signing key on host t" -days 1 2> /dev/null
+	openssl req -x509 -newkey rsa:2048 -noenc -keyout /dev/null -outform DER -out "$workdir/lm-other.der" -subj "/CN=Vendor CA" -days 1 2> /dev/null
+	mok_state() { echo "$t_state"; }
+	mokutil()
+	{
+		case "$1" in
+			--export) cp "$workdir/lm-other.der" MOK-0001.der; openssl x509 -in "$secureboot_certificate" -outform DER -out MOK-0002.der ;;
+			--list-delete) [ -z "$t_del" ] || openssl x509 -in "$secureboot_certificate" -noout -fingerprint -sha1 ;;
+		esac
+	}
+	t_state=enrolled
+	out="$(list_mok)"
+	says "enrolled" "$out" "current key  enrolled"
+	says "name" "$out" "SecureBoot signing key on host t, SHA256"
+	says_not "no others" "$out" "Vendor CA"
+	t_state=pending
+	says "pending" "$(list_mok)" "waits for MokManager"
+	t_state=missing
+	says "missing" "$(list_mok)" "not enrolled"
+	t_state=enrolled t_del=1
+	says "deletion" "$(list_mok)" "its deletion waits for MokManager"
+	t_del="" arg_full=1
+	out="$(list_mok)"
+	says "others" "$out" "other        enrolled                 Vendor CA"
+	is "current listed once" 1 "$(grep -c "signing key on host t" <<<"$out")"
+	return 0
+}
+
+# `install_mok` needs the UKIs, does nothing without Secure Boot, says
+# so when the certificate is in MOK, and imports it otherwise
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_install_mok()
+{
+	load
+	local t_sel t_sb t_state out
+	uki_selected() { [ -n "$t_sel" ]; }
+	is_secure_boot() { [ -n "$t_sb" ]; }
+	uki_keys() { echo "uki_keys" >> "$workdir/im-calls"; }
+	mok_state() { echo "$t_state"; }
+	mok_enroll() { echo "mok_enroll" >> "$workdir/im-calls"; }
+	t_sel="" t_sb=1 t_state=missing
+	(install_mok > /dev/null 2>&1) && fail "install_mok without UKIs"
+	t_sel=1 t_sb=""
+	: > "$workdir/im-calls"
+	says "no Secure Boot" "$(install_mok 2>&1)" "Secure Boot is disabled"
+	is "nothing done" "" "$(cat "$workdir/im-calls")"
+	t_sb=1 t_state=enrolled
+	: > "$workdir/im-calls"
+	says "enrolled" "$(install_mok 2>&1)" "already enrolled in MOK"
+	is "only the key" "uki_keys" "$(paste -sd ' ' "$workdir/im-calls")"
+	t_state=missing
+	: > "$workdir/im-calls"
+	install_mok > /dev/null 2>&1
+	is "import" "uki_keys mok_enroll" "$(paste -sd ' ' "$workdir/im-calls")"
+	return 0
+}
+
 # `set_default_entry` refuses an entry that is not there
 # shellcheck disable=SC2034  # read by the sourced library
 t_set_default_unknown()
@@ -3816,6 +3881,8 @@ done <<-'EOF'
 	t_find_conf_file            find_conf_file finds an entry by its name, with a boot counter too
 	t_update_entries_for_snapshot the entries of a snapshot, or of this system without one
 	t_uki_keys_exposed          uki_keys_exposed warns with Secure Boot and no encryption under /var/lib/systemd
+	t_list_mok                  list_mok shows the key of the UKIs and its MOK state, the others with --full
+	t_install_mok               install_mok needs the UKIs and Secure Boot, and imports a missing certificate
 	t_set_default_unknown       set_default_entry refuses an entry that is not there
 	t_pcr_lists                 remove_pcr and policy_missing_pcrs, policy_extra_pcrs on comma lists of PCRs
 	t_pcrlock_file_cache        a cached variation is written also when its directory is gone

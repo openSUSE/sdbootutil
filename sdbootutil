@@ -427,6 +427,14 @@ helpandquit()
 		           Publish a policy made by the systemd-pcrlock service
 		           (called by it, for fwupd)
 
+		install-mok
+		           Make the key that signs the UKIs and import its
+		           certificate in MOK
+
+		list-mok
+		           List the certificate of the key that signs the UKIs
+		           and its state in MOK.  With --full, also the others
+
 		Secrets:
 		Each one is taken from the --ask-X parameter, the X variable
 		or the %u:sdbootutil-x keyring entry, in that order.
@@ -1164,6 +1172,67 @@ mok_enroll()
 	warn "  3. Select \"Reboot\""
 	warn "Until then, the system boots the kernel and initrd entries"
 	[ -z "$password" ] || echo "MOK password: $password"
+}
+
+# The SHA256 fingerprint of the certificate "$1", in the form "$2"
+# (PEM by default)
+certificate_fingerprint()
+{
+	openssl x509 -inform "${2:-PEM}" -in "$1" -noout -fingerprint -sha256 2> /dev/null | cut -d= -f2
+}
+
+# The common name of the certificate "$1", in the form "$2" (PEM by
+# default)
+certificate_name()
+{
+	openssl x509 -inform "${2:-PEM}" -in "$1" -noout -subject -nameopt RFC2253 2> /dev/null | \
+		sed -n 's/^subject=.*CN=\([^,]*\).*/\1/p'
+}
+
+# Make the key that signs the UKIs if it is missing, and import its
+# certificate in MOK (see `mok_enroll`)
+install_mok()
+{
+	uki_selected || err "The UKIs are not selected (UKI in /etc/sysconfig/bootloader), so there is no key to enroll"
+	# These lines are the answer of the command, so they are always shown
+	if ! is_secure_boot; then
+		echo "Secure Boot is disabled in the firmware: the UKIs boot without MOK" >&2
+		return 0
+	fi
+	uki_keys
+	if [ "$(mok_state)" = "enrolled" ]; then
+		echo "The certificate of the UKIs is already enrolled in MOK" >&2
+	else
+		mok_enroll
+	fi
+}
+
+# List the certificate of the key that signs the UKIs, with its state
+# in MOK.  With --full, also the other certificates in MOK
+list_mok()
+{
+	local current="" state f dir="$tmpdir/mok-export"
+	mkdir -p "$dir"
+	(cd "$dir" && mokutil --export > /dev/null 2>&1) || :
+	if [ -e "$secureboot_certificate" ]; then
+		current="$(certificate_fingerprint "$secureboot_certificate")"
+		case "$(mok_state)" in
+			enrolled) state="enrolled" ;;
+			pending) state="waits for MokManager" ;;
+			*) state="not enrolled" ;;
+		esac
+		! mokutil --list-delete 2> /dev/null | grep -qiF "$(openssl x509 -in "$secureboot_certificate" -noout -fingerprint -sha1 | cut -d= -f2)" || \
+			state+=", its deletion waits for MokManager"
+		printf '%-12s %-24s %s, SHA256 %s\n' "current key" "$state" "$(certificate_name "$secureboot_certificate")" "$current"
+	fi
+	if [ -n "$arg_full" ]; then
+		for f in "$dir"/MOK-*.der; do
+			[ -e "$f" ] || continue
+			[ "$(certificate_fingerprint "$f" DER)" != "$current" ] || continue
+			printf '%-12s %-24s %s, SHA256 %s\n' "other" "enrolled" "$(certificate_name "$f" DER)" "$(certificate_fingerprint "$f" DER)"
+		done
+	fi
+	rm -rf "$dir"
 }
 
 reset_rollback()
@@ -9746,6 +9815,8 @@ define_commands() {
 		[unenroll]=""
 		[update-predictions]=""
 		[sync-pcrlock-policy]=""
+		[install-mok]=""
+		[list-mok]=""
 		[bootloader]=""
 	)
 }
@@ -10163,6 +10234,10 @@ case "$1" in
 		update_predictions=1 ;;
 	sync-pcrlock-policy)
 		sync_pcrlock_policy ;;
+	install-mok)
+		install_mok ;;
+	list-mok)
+		list_mok ;;
 	*)
 		helpandquit ;;
 esac
