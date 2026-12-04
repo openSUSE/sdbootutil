@@ -129,6 +129,18 @@ JEOS module for full disk encryption enrollment. The module
 present the different options and delegate into sdbootutil-enroll
 service the effective enrollment.
 
+%package jeos-firstboot-secureboot
+Summary:        JEOS module for the Secure Boot key of the UKIs
+Requires:       %{name} = %{version}
+Requires:       jeos-firstboot
+Requires:       mokutil
+BuildArch:      noarch
+
+%description jeos-firstboot-secureboot
+JEOS module that enrolls in MOK the key that signs the UKIs, with
+Secure Boot.  It explains the reboots, and shows what to do in
+MokManager.
+
 %package bash-completion
 Summary:        Bash completions for sdbootutil
 Requires:       %{name} = %{version}
@@ -184,6 +196,7 @@ install -D -m 644 %{name}-enroll.service %{buildroot}/%{_unitdir}/%{name}-enroll
 install -D -m 644 jeos-firstboot-enroll-override.conf \
 	%{buildroot}%{_prefix}/lib/systemd/system/jeos-firstboot.service.d/jeos-firstboot-enroll-override.conf
 install -D -m 644 jeos-firstboot-enroll %{buildroot}%{_datadir}/jeos-firstboot/modules/enroll
+install -D -m 644 jeos-firstboot-secureboot %{buildroot}%{_datadir}/jeos-firstboot/modules/secureboot
 
 # Snapper
 install -D -m 755 10-%{name}.snapper %{buildroot}%{_prefix}/lib/snapper/plugins/10-%{name}.snapper
@@ -324,6 +337,11 @@ install -d -m 755 %{buildroot}%{_prefix}/lib/%{name}/entries.d
 %{_datadir}/jeos-firstboot/modules/enroll
 %dir %{_unitdir}/jeos-firstboot.service.d
 %{_unitdir}/jeos-firstboot.service.d/jeos-firstboot-enroll-override.conf
+
+%files jeos-firstboot-secureboot
+%dir %{_datadir}/jeos-firstboot
+%dir %{_datadir}/jeos-firstboot/modules
+%{_datadir}/jeos-firstboot/modules/secureboot
 
 %files bash-completion
 %dir %{_datadir}/bash-completion

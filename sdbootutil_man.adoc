@@ -151,7 +151,10 @@ Make the key if it is missing, and import its certificate in MOK.
 MokManager asks to enroll it at the next boot: sdbootutil prints the
 steps, and the one-time password when root has no password that
 MokManager can check.  Nothing is done when the certificate is already
-enrolled, or when Secure Boot is disabled.
+enrolled, or when Secure Boot is disabled.  At first boot, the
+jeos-firstboot module *secureboot* (package
+sdbootutil-jeos-firstboot-secureboot) runs it, and explains the
+reboots.  Later, *jeos-config secureboot* does the same.
 
 *list-mok*::
 List the certificate of the key and its state in MOK: enrolled, waits
