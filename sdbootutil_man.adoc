@@ -151,7 +151,11 @@ Make the key if it is missing, and import its certificate in MOK.
 MokManager asks to enroll it at the next boot: sdbootutil prints the
 steps, and the one-time password when root has no password that
 MokManager can check.  Nothing is done when the certificate is already
-enrolled, or when Secure Boot is disabled.  At first boot, the
+enrolled, or when Secure Boot is disabled.  MokManager waits 10
+seconds for a key, then boots and drops the request.  If the
+certificate was not enrolled (skipped, timed out, wrong password), run
+*install-mok* again to import it again, also during an *update-mok*.
+At first boot, the
 jeos-firstboot module *secureboot* (package
 sdbootutil-jeos-firstboot-secureboot) runs it, and explains the
 reboots.  Later, *jeos-config secureboot* does the same.
@@ -163,11 +167,16 @@ certificates in MOK.
 
 *update-mok*::
 Change the key.  A new key is made and its certificate is imported in
-MOK, while the old certificate stays, so the UKIs in the ESP still
-boot.  After MokManager enrolls the new certificate, *sync-mok* signs
+MOK, while the old certificate stays.  Until MokManager enrolls the
+new certificate, nothing is signed with the new key: the UKIs and
+their addons keep the signature of the old key, so they still boot,
+also when the enrollment is skipped or fails.  New snapshots get
+entries with the kernel and the initrd.  At the first boot after the
+enrollment, *sdbootutil-sync-mok.service* runs *sync-mok*, that signs
 the UKIs and the addons of the entries of every snapshot with the new
-key.  Then *remove-mok* deletes the old certificate.  Running it again
-says where the change is.
+key.  Then *remove-mok* deletes the old certificate.  *list-mok* and
+*status* say where the change is.  Running it again says where the change
+is.
 
 *remove-mok* [_FILE_]::
 Delete a certificate from MOK, at the next boot in MokManager.  Without
@@ -510,11 +519,20 @@ sdbootutil enroll --method tpm2 --ask-recovery-pin
 With Secure Boot and *UKI=local*, shim checks the UKIs with the
 certificates in MOK.  sdbootutil imports its certificate, and at the
 next boot MokManager asks for the root password (or for a one-time
-password that sdbootutil prints, if root has none).  To start again,
-cancel the request, and sdbootutil imports it again:
+password that sdbootutil prints, if root has none).  *list-mok* and
+*status* show whether it is enrolled.  If it is not, import it again:
+
+----
+sdbootutil install-mok
+----
+
+While the request still waits for MokManager, *install-mok* does
+nothing.  To make a new request, for example for a new one-time
+password, cancel the old one first:
 
 ----
 mokutil --revoke-import
+sdbootutil install-mok
 ----
 
 === Logs for a bug report

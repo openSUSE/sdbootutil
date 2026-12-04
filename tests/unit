@@ -2649,6 +2649,28 @@ t_update_dps_addon()
 	dps_addon_done='' update_dps_addon > /dev/null 2>&1
 	is "a new key" "$(printf 'root=/dev/mapper/cr_root\n%s\nkey2' "$t_ct")" "$(cat "$out" 2> /dev/null)"
 
+	# During a change of the key, the addon keeps the old signature
+	# until MOK has the new certificate
+	local secureboot_certificate_old="$workdir/dps-cert.old.pem" t_mok=pending
+	touch "$secureboot_certificate_old"
+	mok_state() { echo "$t_mok"; }
+	# The crypttab of the addon here: without the command line and the key
+	addons_crypttab() { sed '1d;$d' "$boot_root$1"; }
+	t_key=key3
+	dps_addon_done='' update_dps_addon > /dev/null 2>&1
+	is "kept before the enrollment" "$(printf 'root=/dev/mapper/cr_root\n%s\nkey2' "$t_ct")" "$(cat "$out" 2> /dev/null)"
+	is "no warning for the key alone" "" "$(dps_addon_done='' update_dps_addon 2>&1)"
+	local t_ct_old="$t_ct"
+	t_ct="$(printf '%s\ncr_late UUID=5 none x-initrd.attach' "$t_ct")"
+	says "a new disk waits" "$(dps_addon_done='' update_dps_addon 2>&1)" "The crypttab in the initrd of the UKIs changed"
+	is "still kept" "$(printf 'root=/dev/mapper/cr_root\n%s\nkey2' "$t_ct_old")" "$(cat "$out" 2> /dev/null)"
+	t_mok=enrolled
+	dps_addon_done='' update_dps_addon > /dev/null 2>&1
+	is "written after the enrollment" "$(printf 'root=/dev/mapper/cr_root\n%s\nkey3' "$t_ct")" "$(cat "$out" 2> /dev/null)"
+	rm -f "$secureboot_certificate_old"
+	t_key=key2 t_ct="$t_ct_old"
+	dps_addon_done='' update_dps_addon > /dev/null 2>&1
+
 	# With DPS, the discovery opens "root" and "usr"
 	t_problem="" t_ct="$(printf 'root UUID=1 none x-initrd.attach\nusr UUID=3 none x-initrd.attach')"
 	dps_addon_done='' update_dps_addon > /dev/null 2>&1

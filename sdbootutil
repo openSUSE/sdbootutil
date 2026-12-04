@@ -1180,7 +1180,7 @@ mok_enroll()
 	# The next boot goes on after MokManager (see `uki_key_sync`)
 	systemctl --quiet enable sdbootutil-sync-mok.service 2> /dev/null || :
 	if [ -e "$secureboot_certificate_old" ]; then
-		warn "Until then, the UKIs signed with the old key still boot"
+		warn "Until then, the UKIs and their addons keep the signature of the old key, so they still boot.  At the first boot after the enrollment, sdbootutil-sync-mok.service signs them with the new key"
 	else
 		warn "Until then, the system boots the kernel and initrd entries"
 	fi
@@ -1368,7 +1368,7 @@ update_mok()
 	rm -f "$credstore/secureboot-private-key.pem" "$mok_resigned" /var/lib/sdbootutil/mok-import
 	uki_keys
 	mok_enroll
-	echo "After that boot, the UKIs are signed with the new key.  Then run 'sdbootutil remove-mok' to delete the old certificate" >&2
+	echo "Then run 'sdbootutil remove-mok' to delete the old certificate" >&2
 }
 
 # Delete the certificate "$1" from MOK.  Without an argument, the old
@@ -3193,6 +3193,17 @@ update_dps_addon()
 	build_addon "$cmdline" "$tmpdir/dps.addon.efi" "$tmpdir/dps.cpio"
 	if cmp -s "$tmpdir/dps.addon.efi" "$out"; then
 		rm -f "$tmpdir"/dps.*
+		return 0
+	fi
+	# During a change of the key, shim refuses an addon signed with the
+	# new key until MokManager enrolls its certificate.  Every UKI loads
+	# this addon.  So the addon in the ESP keeps the signature of the
+	# old key until then.  After the enrollment, `sync-mok` writes it
+	# again (see `uki_key_sync`)
+	if [ -e "$out" ] && [ -e "$secureboot_certificate_old" ] && [ "$(mok_state)" != "enrolled" ]; then
+		rm -f "$tmpdir"/dps.*
+		dps_addon_crypttab_current "$dps" || \
+			warn "The crypttab in the initrd of the UKIs changed.  It is updated after MokManager enrolls the new key of the UKIs"
 		return 0
 	fi
 	info "Writing $out"
