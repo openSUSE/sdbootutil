@@ -865,6 +865,19 @@ public_part()
 	echo "$key" | openssl "$@" || err "Cannot write the public part of $name"
 }
 
+# Print why the private keys of the UKIs can be stolen, or nothing.
+# systemd-creds encrypts them with the TPM2 and the host key
+# (/var/lib/systemd/credential.secret).  The TPM2 part has no PCR
+# policy, so it opens for any system booted on this machine.  So only
+# the host key protects them, and only on an encrypted disk.  It matters
+# with Secure Boot: shim trusts the key, as it is in MOK
+uki_keys_exposed()
+{
+	is_secure_boot || return 0
+	! on_encrypted_device /var/lib/systemd || return 0
+	echo "The key that signs the UKIs and their addons is on a disk without encryption: with access to the machine, another system can read it, and sign UKIs and addons that shim accepts.  Encrypt the disk of /var/lib/systemd to protect it"
+}
+
 # Make the keys that are missing, or their public part
 uki_keys()
 {
@@ -872,6 +885,9 @@ uki_keys()
 
 	if [ ! -e "$credstore/secureboot-private-key.pem" ] || [ ! -e "$secureboot_certificate" ]; then
 		info "Making the Secure Boot key that signs the UKIs"
+		local exposed
+		exposed="$(uki_keys_exposed)"
+		[ -z "$exposed" ] || warn "$exposed"
 		mkdir -p "${secureboot_certificate%/*}"
 		public_part secureboot-private-key.pem 4096 \
 			req -new -x509 -key /dev/stdin -days 3650 \
@@ -1399,8 +1415,14 @@ assert_snapshot()
 
 is_rootfs_crypt()
 {
+	on_encrypted_device /
+}
+
+# Whether the file system of the path "$1" is on an encrypted device
+on_encrypted_device()
+{
 	local device
-	read -r device < <(findmnt / -v -n -o SOURCE 2> /dev/null)
+	read -r device < <(findmnt -v -n -o SOURCE --target "${1:?}" 2> /dev/null)
 	[ -n "$device" ] && lsblk --noheadings --list --inverse -o TYPE "$device" 2> /dev/null | grep -qx crypt
 }
 
@@ -9405,6 +9427,9 @@ status_boot()
 		# key
 		if [ -e "$credstore/secureboot-private-key.pem" ]; then
 			[ -z "$arg_full" ] || status_row "UKI key" "$secureboot_certificate"
+			local exposed
+			exposed="$(uki_keys_exposed)"
+			[ -z "$exposed" ] || status_warning "$exposed"
 		else
 			status_row "UKI key" "not made yet"
 		fi

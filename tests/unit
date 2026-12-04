@@ -2853,6 +2853,24 @@ t_update_entries_for_snapshot()
 	return 0
 }
 
+# `uki_keys_exposed` warns only with Secure Boot, when the host key of
+# systemd-creds (/var/lib/systemd) is on a disk without encryption
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_uki_keys_exposed()
+{
+	load
+	local t_sb t_crypt
+	is_secure_boot() { [ -n "$t_sb" ]; }
+	on_encrypted_device() { [ "$1" = /var/lib/systemd ] && [ -n "$t_crypt" ]; }
+	t_sb="" t_crypt=""
+	is "no Secure Boot" "" "$(uki_keys_exposed)"
+	t_sb=1 t_crypt=1
+	is "encrypted disk" "" "$(uki_keys_exposed)"
+	t_sb=1 t_crypt=""
+	says "exposed" "$(uki_keys_exposed)" "The key that signs the UKIs and their addons is on a disk without encryption"
+	return 0
+}
+
 # `set_default_entry` refuses an entry that is not there
 # shellcheck disable=SC2034  # read by the sourced library
 t_set_default_unknown()
@@ -3797,6 +3815,7 @@ done <<-'EOF'
 	t_entries_linked            the entries of a snapshot include the ones made by bootctl link
 	t_find_conf_file            find_conf_file finds an entry by its name, with a boot counter too
 	t_update_entries_for_snapshot the entries of a snapshot, or of this system without one
+	t_uki_keys_exposed          uki_keys_exposed warns with Secure Boot and no encryption under /var/lib/systemd
 	t_set_default_unknown       set_default_entry refuses an entry that is not there
 	t_pcr_lists                 remove_pcr and policy_missing_pcrs, policy_extra_pcrs on comma lists of PCRs
 	t_pcrlock_file_cache        a cached variation is written also when its directory is gone

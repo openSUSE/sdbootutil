@@ -312,6 +312,14 @@ addons.  The UKIs of the packages are signed by the distribution.
 With *UKI=local*, sdbootutil imports its certificate in MOK (see
 *Troubleshooting*).
 
+The keys of sdbootutil are kept by *systemd-creds*, encrypted with the
+TPM2 and the host key in _/var/lib/systemd/credential.secret_.  The
+TPM2 part is not bound to the boot, so only the host key protects them,
+and only on an encrypted disk.  With Secure Boot and without disk
+encryption, someone with access to the machine can read the key that
+signs the UKIs and the addons from another system, and sign UKIs and
+addons that shim accepts.  *status* warns about it.
+
 == Examples
 
 Show the boot status:
