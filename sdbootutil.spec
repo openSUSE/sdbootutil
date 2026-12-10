@@ -167,6 +167,8 @@ grep -q '^version="%{version}"$' %{buildroot}%{_bindir}/%{name}
 # Update prediction service
 install -D -m 644 %{name}-update-predictions.service \
 	%{buildroot}%{_unitdir}/%{name}-update-predictions.service
+install -D -m 644 %{name}-sync-mok.service \
+	%{buildroot}%{_unitdir}/%{name}-sync-mok.service
 
 # fwupd unlocks the firmware measurements through systemd-pcrlock
 install -D -m 644 pcrlock-socket-override.conf \
@@ -237,16 +239,16 @@ install -d -m 755 %{buildroot}%{_prefix}/lib/%{name}/entries.d
 %sdbootutil_update_trigger
 
 %preun
-%service_del_preun %{name}-update-predictions.service
+%service_del_preun %{name}-update-predictions.service %{name}-sync-mok.service
 
 %postun
-%service_del_postun %{name}-update-predictions.service
+%service_del_postun %{name}-update-predictions.service %{name}-sync-mok.service
 
 %pre
-%service_add_pre %{name}-update-predictions.service
+%service_add_pre %{name}-update-predictions.service %{name}-sync-mok.service
 
 %post
-%service_add_post %{name}-update-predictions.service
+%service_add_post %{name}-update-predictions.service %{name}-sync-mok.service
 %tmpfiles_create %{name}.conf
 
 %preun enroll
@@ -276,6 +278,7 @@ install -d -m 755 %{buildroot}%{_prefix}/lib/%{name}/entries.d
 %{_bindir}/%{name}
 %{_mandir}/man8/%{name}.8%{?ext_man}
 %{_unitdir}/%{name}-update-predictions.service
+%{_unitdir}/%{name}-sync-mok.service
 %dir %{_unitdir}/systemd-pcrlock.socket.d
 %{_unitdir}/systemd-pcrlock.socket.d/sdbootutil-override.conf
 %dir %{_unitdir}/systemd-pcrlock@.service.d

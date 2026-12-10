@@ -110,6 +110,9 @@ _sdbootutil_completion()
 		_find_entry_ids
 		# shellcheck disable=SC2207
 		COMPREPLY=( $(compgen -W "${result[*]}" -- "$cur") )
+	elif [ "${commands["$prev"]}" == "file" ]; then
+		# shellcheck disable=SC2207
+		COMPREPLY=($(compgen -f -- "$cur"))
 	elif [ "$opt_arg_fun" == "_path" ]; then
 		# shellcheck disable=SC2207
 		COMPREPLY=($(compgen -d -- "$cur"))

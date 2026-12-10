@@ -240,6 +240,10 @@ load()
 	# the file of the host
 	# shellcheck disable=SC2034  # read by the sourced library
 	esp_files="$workdir/esp-files"
+	# A case never enables or disables a unit of the host.  The cases that
+	# look at the calls define their own
+	# shellcheck disable=SC2329  # called by the sourced library
+	systemctl() { :; }
 }
 
 # An empty tmpfs over "dir", for the cases that use a fixed path of the
@@ -2891,8 +2895,8 @@ t_list_mok()
 	}
 	t_state=enrolled
 	out="$(list_mok)"
-	says "enrolled" "$out" "current key  enrolled"
-	says "name" "$out" "SecureBoot signing key on host t, SHA256"
+	says "enrolled" "$out" "current key  SecureBoot signing key on host t, SHA256"
+	says "state" "$out" ": enrolled"
 	says_not "no others" "$out" "Vendor CA"
 	t_state=pending
 	says "pending" "$(list_mok)" "waits for MokManager"
@@ -2902,7 +2906,7 @@ t_list_mok()
 	says "deletion" "$(list_mok)" "its deletion waits for MokManager"
 	t_del="" arg_full=1
 	out="$(list_mok)"
-	says "others" "$out" "other        enrolled                 Vendor CA"
+	says "others" "$out" "other        Vendor CA, SHA256"
 	is "current listed once" 1 "$(grep -c "signing key on host t" <<<"$out")"
 	return 0
 }
@@ -2933,6 +2937,176 @@ t_install_mok()
 	: > "$workdir/im-calls"
 	install_mok > /dev/null 2>&1
 	is "import" "uki_keys mok_enroll" "$(paste -sd ' ' "$workdir/im-calls")"
+	return 0
+}
+
+# `update_mok` starts a rotation only from an enrolled certificate, and
+# only one at a time.  The old certificate is kept
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_update_mok()
+{
+	load
+	local credstore="$workdir/um-creds" secureboot_certificate="$workdir/um-cert.pem" secureboot_certificate_old="$workdir/um-cert.old.pem"
+	local mok_resigned="$workdir/um-resigned" t_state out
+	mkdir -p "$credstore"
+	echo "key" > "$credstore/secureboot-private-key.pem"
+	echo "cert 1" > "$secureboot_certificate"
+	uki_selected() { true; }
+	is_secure_boot() { true; }
+	mok_state() { echo "$t_state"; }
+	uki_keys() { echo "cert 2" > "$secureboot_certificate"; echo "new key" > "$credstore/secureboot-private-key.pem"; }
+	mok_enroll() { echo "mok_enroll" >> "$workdir/um-calls"; }
+	uki_rotation_text() { echo "ROTATION STATE"; }
+	t_state=pending
+	(update_mok > /dev/null 2>&1) && fail "a rotation before the certificate is enrolled"
+	t_state=enrolled
+	update_mok > /dev/null 2>&1 || fail "update_mok failed"
+	is "old certificate" "cert 1" "$(cat "$secureboot_certificate_old")"
+	is "new certificate" "cert 2" "$(cat "$secureboot_certificate")"
+	is "imported" "mok_enroll" "$(cat "$workdir/um-calls")"
+	says "one at a time" "$(update_mok 2>&1)" "A change of the key is going on: ROTATION STATE"
+	is "not imported again" "mok_enroll" "$(cat "$workdir/um-calls")"
+	return 0
+}
+
+# `remove_mok` refuses the certificate of the current key, and the old
+# one before the UKIs are signed with the new key
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_remove_mok()
+{
+	load
+	local tmpdir="$workdir/tmp" secureboot_certificate="$workdir/rm-cert.pem" secureboot_certificate_old="$workdir/rm-cert.old.pem"
+	local mok_resigned="$workdir/rm-resigned" t_old_state=enrolled t_pending="" out
+	mkdir -p "$tmpdir"
+	openssl req -x509 -newkey rsa:2048 -noenc -keyout /dev/null -out "$secureboot_certificate" -subj "/CN=New key" -days 1 2> /dev/null
+	openssl req -x509 -newkey rsa:2048 -noenc -keyout /dev/null -out "$secureboot_certificate_old" -subj "/CN=Old key" -days 1 2> /dev/null
+	mok_state() { if [ "${1:-}" = "$secureboot_certificate_old" ]; then echo "$t_old_state"; else echo enrolled; fi; }
+	mok_deletion_pending() { [ -n "$t_pending" ]; }
+	mok_request() { echo "$*" > "$workdir/rm-request"; }
+	uki_rotation_text() { echo "ROTATION STATE"; }
+	out="$( (remove_mok "$secureboot_certificate") 2>&1)" && fail "the current key removed"
+	says "current key" "$out" "signs the UKIs of this system"
+	out="$( (remove_mok) 2>&1)" && fail "the old key removed before the UKIs are signed again"
+	says "not signed yet" "$out" "not signed with the new key yet"
+	cp "$secureboot_certificate_old" "$workdir/rm-copy.pem"
+	out="$( (remove_mok "$workdir/rm-copy.pem") 2>&1)" && fail "a copy of the old key removed before the UKIs are signed again"
+	says "a copy, not signed yet" "$out" "not signed with the new key yet"
+	certificate_fingerprint "$secureboot_certificate" > "$mok_resigned"
+	remove_mok > /dev/null 2>&1 || fail "remove_mok failed"
+	says "deletion requested" "$(cat "$workdir/rm-request")" "--delete $tmpdir/remove-mok.der"
+	t_pending=1
+	says "already requested" "$(remove_mok 2>&1)" "waits for MokManager"
+	t_pending="" t_old_state=missing
+	says "not in MOK" "$(remove_mok 2>&1)" "is not in MOK"
+	return 0
+}
+
+# `uki_key_sync` goes through a rotation: it waits for the new
+# certificate, signs the UKIs again once, and finishes when MOK deleted
+# the old certificate, not when MOK cannot be read.  The boot unit stays
+# enabled until then
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_uki_key_sync()
+{
+	load
+	local secureboot_certificate="$workdir/sy-cert.pem" secureboot_certificate_old="$workdir/sy-cert.old.pem" mok_resigned="$workdir/sy-resigned"
+	local UKI=local t_new t_old
+	echo "new" > "$secureboot_certificate"
+	echo "old" > "$secureboot_certificate_old"
+	is_secure_boot() { true; }
+	mok_state() { if [ "${1:-}" = "$secureboot_certificate_old" ]; then echo "$t_old"; else echo "$t_new"; fi; }
+	certificate_fingerprint() { echo "FP-$(cat "$1")"; }
+	resign_all_ukis() { echo "resign" >> "$workdir/sy-calls"; }
+	systemctl() { echo "$2" >> "$workdir/sy-calls"; }
+	: > "$workdir/sy-calls"
+	t_new=pending t_old=enrolled
+	uki_key_sync > /dev/null 2>&1
+	is "waits" "" "$(paste -sd ' ' "$workdir/sy-calls")"
+	: > "$workdir/sy-calls"
+	t_new=enrolled
+	uki_key_sync > /dev/null 2>&1
+	is "signed again" "resign" "$(paste -sd ' ' "$workdir/sy-calls")"
+	is "recorded" "FP-new" "$(cat "$mok_resigned")"
+	: > "$workdir/sy-calls"
+	uki_key_sync > /dev/null 2>&1
+	is "once, waits for remove-mok" "" "$(paste -sd ' ' "$workdir/sy-calls")"
+	# MOK cannot be read: both certificates look missing
+	t_new=missing t_old=missing
+	uki_key_sync > /dev/null 2>&1
+	[ -e "$secureboot_certificate_old" ] || fail "finished when MOK cannot be read"
+	is "nothing when MOK cannot be read" "" "$(paste -sd ' ' "$workdir/sy-calls")"
+	t_new=enrolled
+	t_old=missing
+	uki_key_sync > /dev/null 2>&1
+	[ -e "$secureboot_certificate_old" ] && fail "the old certificate stays after MOK deleted it"
+	[ -e "$mok_resigned" ] && fail "the record of the signing stays"
+	is "finished" "disable" "$(paste -sd ' ' "$workdir/sy-calls")"
+	return 0
+}
+
+# `uki_rotation_text` names each step of a rotation, also a request
+# that MokManager dropped
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_uki_rotation_text()
+{
+	load
+	local secureboot_certificate="$workdir/rt-cert.pem" secureboot_certificate_old="$workdir/rt-old.pem" t_state t_resign t_pending
+	echo new > "$secureboot_certificate"
+	is "no rotation" "" "$(uki_rotation_text)"
+	echo old > "$secureboot_certificate_old"
+	mok_state() { echo "$t_state"; }
+	uki_resign_pending() { [ -n "$t_resign" ]; }
+	mok_deletion_pending() { [ -n "$t_pending" ]; }
+	t_state=pending
+	says "pending" "$(uki_rotation_text)" "waits to be enrolled in MokManager"
+	t_state=missing
+	says "dropped" "$(uki_rotation_text)" "run 'sdbootutil install-mok' to import it again"
+	t_state=enrolled t_resign=1
+	says "to sign" "$(uki_rotation_text)" "signed with the new key at the next boot"
+	t_resign="" t_pending=1
+	says "deletion" "$(uki_rotation_text)" "deletion of the old certificate waits"
+	t_pending=""
+	says "remove" "$(uki_rotation_text)" "run 'sdbootutil remove-mok'"
+	return 0
+}
+
+# `resign_all_ukis` installs only the kernels that have a UKI entry
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_resign_all_ukis()
+{
+	load
+	local have_snapshots=1 root_snapshot=9 entryfile="$workdir/ra-entries"
+	update_entries_for_this_system() {
+		cat > "$entryfile" <<-'JSON'
+		[{"id": "t-commit_5.5.6.1-1-default.conf", "version": "5.5.6.1-1-default", "uki": "/t/a.efi"},
+		 {"id": "t-commit_7.7.6.2-1-default.conf", "version": "7.7.6.2-1-default", "uki": "/t/b.efi"},
+		 {"id": "t-6.1-1-default-5.conf", "version": "5_6.1-1-default", "linux": "/t/6.1-1-default/linux-x"}]
+		JSON
+	}
+	find_kernels() { declare -gA found_kernels=(["6.1-1-default"]=a ["6.2-1-default"]=b); }
+	install_kernel() { echo "$1 $2" >> "$workdir/ra-log"; }
+	resign_all_ukis
+	is "UKI kernels only" "5 6.1-1-default
+7 6.2-1-default" "$(sort "$workdir/ra-log")"
+	return 0
+}
+
+# `resign_uki` builds the UKI again from its own sections, once per run
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_resign_uki()
+{
+	load
+	local tmpdir="$workdir/tmp"
+	mkdir -p "$tmpdir"
+	objcopy() { local s="${3#--only-section=.}"; echo "section $s" > "$5"; [ "$s" != cmdline ] || echo -n "ro" > "$5"; }
+	build_uki() { echo "$1|$2|$3|$4|$5|$6" | sed "s|$tmpdir/resign/||g" > "$workdir/ru-args"; echo signed > "$6"; echo x >> "$workdir/ru-calls"; }
+	resign_uki /esp/t/uki.efi 7.3.5-1-default
+	is "arguments" "linux|initrd|ro|osrel|7.3.5-1-default|$tmpdir/resigned/uki.efi" "$(cat "$workdir/ru-args")"
+	[ -e "$tmpdir/resign" ] && fail "the sections stay"
+	# `link_uki` removes the staged files of the run ($tmpdir/*.efi)
+	rm -f "$tmpdir"/*.efi
+	resign_uki /esp/t/uki.efi 7.3.5-1-default
+	is "signed once" "1" "$(wc -l < "$workdir/ru-calls")"
 	return 0
 }
 
@@ -3883,6 +4057,12 @@ done <<-'EOF'
 	t_uki_keys_exposed          uki_keys_exposed warns with Secure Boot and no encryption under /var/lib/systemd
 	t_list_mok                  list_mok shows the key of the UKIs and its MOK state, the others with --full
 	t_install_mok               install_mok needs the UKIs and Secure Boot, and imports a missing certificate
+	t_update_mok                update_mok starts one rotation from an enrolled certificate, keeping the old one
+	t_remove_mok                remove_mok refuses the current key, and the old one before the UKIs are signed again
+	t_uki_key_sync              uki_key_sync waits, signs the UKIs again once, finishes, then disables the unit
+	t_uki_rotation_text         uki_rotation_text names each step of a rotation, also a dropped request
+	t_resign_all_ukis           resign_all_ukis installs only the kernels that have a UKI entry
+	t_resign_uki                resign_uki builds the UKI again from its own sections, once per run
 	t_set_default_unknown       set_default_entry refuses an entry that is not there
 	t_pcr_lists                 remove_pcr and policy_missing_pcrs, policy_extra_pcrs on comma lists of PCRs
 	t_pcrlock_file_cache        a cached variation is written also when its directory is gone

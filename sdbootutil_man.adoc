@@ -158,6 +158,27 @@ List the certificate of the key and its state in MOK: enrolled, waits
 for MokManager, or not enrolled.  With *--full*, also the other
 certificates in MOK.
 
+*update-mok*::
+Change the key.  A new key is made and its certificate is imported in
+MOK, while the old certificate stays, so the UKIs in the ESP still
+boot.  After MokManager enrolls the new certificate, *sync-mok* signs
+the UKIs and the addons of the entries of every snapshot with the new
+key.  Then *remove-mok* deletes the old certificate.  Running it again
+says where the change is.
+
+*remove-mok* [_FILE_]::
+Delete a certificate from MOK, at the next boot in MokManager.  Without
+_FILE_, the old certificate of an *update-mok*, once the UKIs are
+signed with the new key.  The certificate of the current key is never
+removed.
+
+*sync-mok*::
+Bring the key and MOK in line, at boot (*sdbootutil-sync-mok.service*
+runs it): go on with an *update-mok*.  It never asks for a password, so
+the deletion of the old certificate is left to *remove-mok*.  The unit
+is enabled when there is work for the next boot, and it disables
+itself when there is none left.
+
 == Other commands
 
 *status*::
@@ -527,6 +548,8 @@ _/var/lib/pcrlock.d/_:: The TPM2 measurements that *systemd-pcrlock* uses.
 _/var/lib/systemd/pcrlock.json_:: The TPM2 policy.  A copy goes to the ESP.
 _/etc/kernel/secureboot-certificate.pem_:: The certificate that signs the UKIs and the addons.
 _<ESP>/loader/addons/<entry token>-dps.addon.efi_:: The addon shared by all the UKIs, with the crypttab of the initrd, and *root=* when the boot cannot find the root by itself.
+_/etc/kernel/secureboot-certificate.old.pem_:: The certificate of the old key, during an *update-mok*.
+_/var/lib/sdbootutil/mok-resigned_:: The fingerprint of the key that signed the UKIs again, during an *update-mok*.
 _/var/lib/sdbootutil/uki-etc/_:: The empty _/etc/crypttab_ that goes in the initrd of a local UKI.
 _/etc/systemd/tpm2-pcr-initrd-public-key.pem_:: The public key of the PCR 11 policy.
 _/etc/credstore.encrypted/_:: The private keys, encrypted.

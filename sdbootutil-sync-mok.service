@@ -1,0 +1,13 @@
+[Unit]
+Description=Bring the key that signs the UKIs and MOK in line
+ConditionSecurity=uefi-secureboot
+ConditionSecurity=tpm2
+ConditionPathExists=/etc/credstore.encrypted/secureboot-private-key.pem
+After=local-fs.target tpm2.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/sdbootutil sync-mok
+
+[Install]
+WantedBy=multi-user.target
