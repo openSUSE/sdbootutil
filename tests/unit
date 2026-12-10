@@ -240,6 +240,9 @@ load()
 	# the file of the host
 	# shellcheck disable=SC2034  # read by the sourced library
 	esp_files="$workdir/esp-files"
+	# A case never sees a key change of the host
+	# shellcheck disable=SC2034  # read by the sourced library
+	secureboot_certificate_next="$workdir/no-next.pem"
 	# A case never enables or disables a unit of the host.  The cases that
 	# look at the calls define their own
 	# shellcheck disable=SC2329  # called by the sourced library
@@ -2521,6 +2524,16 @@ t_mok()
 	state=enrolled
 	mok_enroll > /dev/null 2>&1
 	[ ! -e /var/lib/sdbootutil/mok-import ] || fail "the marker stays after the enrollment"
+
+	# During a rotation, the certificate of the next key is imported
+	local secureboot_certificate_next="$workdir/sb-next.pem"
+	openssl req -new -x509 -nodes -newkey rsa:2048 -keyout /dev/null -subj /CN=next \
+		-out "$secureboot_certificate_next" 2> /dev/null
+	state=missing
+	mok_enroll > "$workdir/out" 2>&1
+	says "the next certificate" "$(cat "$workdir/import")" "--import $tmpdir/sb-next.der"
+	says "the current key signs until then" "$(cat "$workdir/out")" "the current key signs the UKIs"
+	rm -f /var/lib/sdbootutil/mok-import
 	return 0
 }
 
@@ -2716,28 +2729,6 @@ t_update_dps_addon()
 	t_key=key2
 	dps_addon_done='' update_dps_addon > /dev/null 2>&1
 	is "a new key" "$(printf 'root=/dev/mapper/cr_root\n%s\nkey2' "$t_ct")" "$(cat "$out" 2> /dev/null)"
-
-	# During a change of the key, the addon keeps the old signature
-	# until MOK has the new certificate
-	local secureboot_certificate_old="$workdir/dps-cert.old.pem" t_mok=pending
-	touch "$secureboot_certificate_old"
-	mok_state() { echo "$t_mok"; }
-	# The crypttab of the addon here: without the command line and the key
-	addons_crypttab() { sed '1d;$d' "$boot_root$1"; }
-	t_key=key3
-	dps_addon_done='' update_dps_addon > /dev/null 2>&1
-	is "kept before the enrollment" "$(printf 'root=/dev/mapper/cr_root\n%s\nkey2' "$t_ct")" "$(cat "$out" 2> /dev/null)"
-	is "no warning for the key alone" "" "$(dps_addon_done='' update_dps_addon 2>&1)"
-	local t_ct_old="$t_ct"
-	t_ct="$(printf '%s\ncr_late UUID=5 none x-initrd.attach' "$t_ct")"
-	says "a new disk waits" "$(dps_addon_done='' update_dps_addon 2>&1)" "The crypttab in the initrd of the UKIs changed"
-	is "still kept" "$(printf 'root=/dev/mapper/cr_root\n%s\nkey2' "$t_ct_old")" "$(cat "$out" 2> /dev/null)"
-	t_mok=enrolled
-	dps_addon_done='' update_dps_addon > /dev/null 2>&1
-	is "written after the enrollment" "$(printf 'root=/dev/mapper/cr_root\n%s\nkey3' "$t_ct")" "$(cat "$out" 2> /dev/null)"
-	rm -f "$secureboot_certificate_old"
-	t_key=key2 t_ct="$t_ct_old"
-	dps_addon_done='' update_dps_addon > /dev/null 2>&1
 
 	# With DPS, the discovery opens "root" and "usr"
 	t_problem="" t_ct="$(printf 'root UUID=1 none x-initrd.attach\nusr UUID=3 none x-initrd.attach')"
@@ -3018,6 +3009,10 @@ t_list_mok()
 	says "missing" "$(list_mok)" "not enrolled"
 	t_state=enrolled t_del=1
 	says "deletion" "$(list_mok)" "its deletion waits for MokManager"
+	local secureboot_certificate_next="$workdir/lm-next.pem"
+	openssl req -x509 -newkey rsa:2048 -noenc -keyout /dev/null -out "$secureboot_certificate_next" -subj "/CN=SecureBoot next key" -days 1 2> /dev/null
+	says "next key" "$(list_mok)" "next key     SecureBoot next key, SHA256"
+	rm "$secureboot_certificate_next"
 	t_del="" arg_full=1
 	out="$(list_mok)"
 	says "others" "$out" "other        Vendor CA, SHA256"
@@ -3051,16 +3046,23 @@ t_install_mok()
 	: > "$workdir/im-calls"
 	install_mok > /dev/null 2>&1
 	is "import" "uki_keys mok_enroll" "$(paste -sd ' ' "$workdir/im-calls")"
+	# During a rotation, the state is the one of the next certificate
+	local secureboot_certificate_next="$workdir/im-next.pem"
+	touch "$secureboot_certificate_next"
+	mok_state() { if [ "${1:-}" = "$secureboot_certificate_next" ]; then echo missing; else echo enrolled; fi; }
+	: > "$workdir/im-calls"
+	install_mok > /dev/null 2>&1
+	is "the next certificate" "uki_keys mok_enroll" "$(paste -sd ' ' "$workdir/im-calls")"
 	return 0
 }
 
-# `update_mok` starts a rotation only from an enrolled certificate, and
-# only one at a time.  The old certificate is kept
+# `update_mok` makes a next key from an enrolled certificate, one at a time
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_update_mok()
 {
 	load
 	local credstore="$workdir/um-creds" secureboot_certificate="$workdir/um-cert.pem" secureboot_certificate_old="$workdir/um-cert.old.pem"
+	local secureboot_certificate_next="$workdir/um-cert.next.pem"
 	local mok_resigned="$workdir/um-resigned" t_state out
 	mkdir -p "$credstore"
 	echo "key" > "$credstore/secureboot-private-key.pem"
@@ -3069,7 +3071,7 @@ t_update_mok()
 	is_secure_boot() { true; }
 	private_key() { :; }
 	mok_state() { echo "$t_state"; }
-	uki_keys() { echo "cert 2" > "$secureboot_certificate"; echo "new key" > "$credstore/secureboot-private-key.pem"; }
+	make_uki_key() { echo "cert 2" > "$2"; echo "new key" > "$credstore/$1"; }
 	mok_enroll() { echo "mok_enroll" >> "$workdir/um-calls"; }
 	uki_rotation_text() { echo "ROTATION STATE"; }
 	t_state=pending
@@ -3078,11 +3080,14 @@ t_update_mok()
 	foreign_system() { true; }
 	(update_mok > /dev/null 2>&1) && fail "a rotation in a chroot"
 	is "the key stays in a chroot" "key" "$(cat "$credstore/secureboot-private-key.pem")"
-	[ -e "$secureboot_certificate_old" ] && fail "the certificate moved in a chroot"
+	[ -e "$secureboot_certificate_next" ] && fail "a next key made in a chroot"
 	foreign_system() { false; }
 	update_mok > /dev/null 2>&1 || fail "update_mok failed"
-	is "old certificate" "cert 1" "$(cat "$secureboot_certificate_old")"
-	is "new certificate" "cert 2" "$(cat "$secureboot_certificate")"
+	is "the current certificate stays" "cert 1" "$(cat "$secureboot_certificate")"
+	is "the current key stays" "key" "$(cat "$credstore/secureboot-private-key.pem")"
+	is "next certificate" "cert 2" "$(cat "$secureboot_certificate_next")"
+	is "next key" "new key" "$(cat "$credstore/secureboot-private-key.next.pem")"
+	[ -e "$secureboot_certificate_old" ] && fail "an old certificate before MokManager"
 	is "imported" "mok_enroll" "$(cat "$workdir/um-calls")"
 	says "one at a time" "$(update_mok 2>&1)" "A change of the key is going on: ROTATION STATE"
 	is "not imported again" "mok_enroll" "$(cat "$workdir/um-calls")"
@@ -3098,6 +3103,7 @@ t_update_mok_lost()
 {
 	load
 	local credstore="$workdir/ul-creds" secureboot_certificate="$workdir/ul-cert.pem" secureboot_certificate_old="$workdir/ul-cert.old.pem"
+	local secureboot_certificate_next="$workdir/ul-cert.next.pem"
 	local mok_resigned="$workdir/ul-resigned" root_snapshot=7 t_state=pending t_sb=""
 	mkdir -p "$credstore"
 	uki_selected() { true; }
@@ -3108,8 +3114,9 @@ t_update_mok_lost()
 	uki_keys() { echo "cert 2" > "$secureboot_certificate"; echo "new key" > "$credstore/secureboot-private-key.pem"; }
 	mok_enroll() { echo "mok_enroll $*" >> "$workdir/ul-calls"; }
 	install_all_kernels() { echo "install $1" >> "$workdir/ul-calls"; }
+	make_uki_key() { echo "cert 3" > "$2"; echo "next key" > "$credstore/$1"; }
 	uki_rotation_text() { echo "ROTATION STATE"; }
-	reset() { echo "key" > "$credstore/secureboot-private-key.pem"; echo "cert 1" > "$secureboot_certificate"; rm -f "$secureboot_certificate_old"; : > "$workdir/ul-calls"; }
+	reset() { echo "key" > "$credstore/secureboot-private-key.pem"; echo "cert 1" > "$secureboot_certificate"; rm -f "$secureboot_certificate_old" "$secureboot_certificate_next"; : > "$workdir/ul-calls"; }
 	reset
 	update_mok > /dev/null 2>&1 || fail "update_mok failed without Secure Boot"
 	is "without Secure Boot: new key" "cert 2" "$(cat "$secureboot_certificate")"
@@ -3124,10 +3131,17 @@ t_update_mok_lost()
 	reset
 	t_state=enrolled
 	update_mok > /dev/null 2>&1 || fail "update_mok failed with an enrolled certificate"
-	is "enrolled: a rotation" "cert 1" "$(cat "$secureboot_certificate_old" 2> /dev/null)"
+	is "enrolled: a next key" "cert 3" "$(cat "$secureboot_certificate_next" 2> /dev/null)"
 	is "enrolled: imported" "mok_enroll one-time" "$(paste -sd ' ' "$workdir/ul-calls")"
-	# The new key is lost during the rotation: the old certificate stays
+	# The current key is lost while the next key waits: both go
+	: > "$workdir/ul-calls"
+	update_mok > /dev/null 2>&1 || fail "update_mok failed with a next key"
+	is "with a next key: new key" "cert 2" "$(cat "$secureboot_certificate")"
+	[ -e "$secureboot_certificate_next" ] && fail "with a next key: the next key stays"
+	is "with a next key: imported" "mok_enroll one-time" "$(paste -sd ' ' "$workdir/ul-calls")"
+	# The new key is lost after it became the current one
 	echo "key" > "$credstore/secureboot-private-key.pem"
+	echo "cert 1" > "$secureboot_certificate_old"
 	echo "rotated" > "$mok_resigned"
 	: > "$workdir/ul-calls"
 	update_mok > /dev/null 2>&1 || fail "update_mok failed during a rotation"
@@ -3136,6 +3150,7 @@ t_update_mok_lost()
 	[ -e "$mok_resigned" ] && fail "during a rotation: the record of the signing stays"
 	return 0
 }
+
 # `remove_mok` refuses the certificate of the current key, and the old
 # one before the UKIs are signed with the new key
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
@@ -3168,31 +3183,36 @@ t_remove_mok()
 	return 0
 }
 
-# `uki_key_sync` goes through a rotation: it waits for the new
-# certificate, signs the UKIs again once, and finishes when MOK deleted
-# the old certificate, not when MOK cannot be read.  The boot unit stays
-# enabled until then
+# `uki_key_sync` goes through update-mok, and disables the unit at the end
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_uki_key_sync()
 {
 	load
 	local secureboot_certificate="$workdir/sy-cert.pem" secureboot_certificate_old="$workdir/sy-cert.old.pem" mok_resigned="$workdir/sy-resigned"
-	local UKI=local uki_config=local t_new t_old
+	local secureboot_certificate_next="$workdir/sy-cert.next.pem" UKI=local uki_config=local t_new t_old t_next
 	echo "new" > "$secureboot_certificate"
-	echo "old" > "$secureboot_certificate_old"
+	echo "next" > "$secureboot_certificate_next"
 	is_secure_boot() { true; }
-	mok_state() { if [ "${1:-}" = "$secureboot_certificate_old" ]; then echo "$t_old"; else echo "$t_new"; fi; }
+	mok_state()
+	{
+		case "${1:-}" in
+			"$secureboot_certificate_old") echo "$t_old" ;;
+			"$secureboot_certificate_next") echo "$t_next" ;;
+			*) echo "$t_new" ;;
+		esac
+	}
 	certificate_fingerprint() { echo "FP-$(cat "$1")"; }
+	uki_key_promote() { echo "promote" >> "$workdir/sy-calls"; echo "old" > "$secureboot_certificate_old"; rm "$secureboot_certificate_next"; }
 	resign_all_ukis() { echo "resign" >> "$workdir/sy-calls"; }
 	systemctl() { echo "$2" >> "$workdir/sy-calls"; }
 	: > "$workdir/sy-calls"
-	t_new=pending t_old=enrolled
+	t_next=pending t_new=enrolled t_old=missing
 	uki_key_sync > /dev/null 2>&1
-	is "waits" "" "$(paste -sd ' ' "$workdir/sy-calls")"
+	is "waits for MokManager" "" "$(paste -sd ' ' "$workdir/sy-calls")"
 	: > "$workdir/sy-calls"
-	t_new=enrolled
+	t_next=enrolled t_old=enrolled
 	uki_key_sync > /dev/null 2>&1
-	is "signed again" "resign" "$(paste -sd ' ' "$workdir/sy-calls")"
+	is "the next key takes over, and signs again" "promote resign" "$(paste -sd ' ' "$workdir/sy-calls")"
 	is "recorded" "FP-new" "$(cat "$mok_resigned")"
 	: > "$workdir/sy-calls"
 	uki_key_sync > /dev/null 2>&1
@@ -3208,6 +3228,32 @@ t_uki_key_sync()
 	[ -e "$secureboot_certificate_old" ] && fail "the old certificate stays after MOK deleted it"
 	[ -e "$mok_resigned" ] && fail "the record of the signing stays"
 	is "finished" "disable" "$(paste -sd ' ' "$workdir/sy-calls")"
+	return 0
+}
+
+# `uki_key_promote` makes the next key the current one
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_uki_key_promote()
+{
+	load
+	local credstore="$workdir/kp-creds" secureboot_certificate="$workdir/kp-cert.pem" secureboot_certificate_old="$workdir/kp-cert.old.pem"
+	local secureboot_certificate_next="$workdir/kp-cert.next.pem" mok_resigned="$workdir/kp-resigned"
+	mkdir -p "$credstore"
+	echo "current key" > "$credstore/secureboot-private-key.pem"
+	echo "next key" > "$credstore/secureboot-private-key.next.pem"
+	echo "current" > "$secureboot_certificate"
+	echo "next" > "$secureboot_certificate_next"
+	echo "FP" > "$mok_resigned"
+	private_key() { cat "$credstore/$1"; }
+	systemd-creds() { echo "$*" > "$workdir/kp-args"; cat > "${*: -1}"; }
+	uki_key_promote > /dev/null 2>&1 || fail "uki_key_promote failed"
+	is "current certificate" "next" "$(cat "$secureboot_certificate")"
+	is "old certificate" "current" "$(cat "$secureboot_certificate_old")"
+	is "current key" "next key" "$(cat "$credstore/secureboot-private-key.pem")"
+	says "named as the current key" "$(cat "$workdir/kp-args")" "--name=secureboot-private-key.pem "
+	[ -e "$secureboot_certificate_next" ] && fail "the next certificate stays"
+	[ -e "$credstore/secureboot-private-key.next.pem" ] && fail "the next key stays"
+	[ -e "$mok_resigned" ] && fail "the record of an older signing stays"
 	return 0
 }
 
@@ -3287,9 +3333,10 @@ t_uki_rotation_text()
 {
 	load
 	local secureboot_certificate="$workdir/rt-cert.pem" secureboot_certificate_old="$workdir/rt-old.pem" t_state t_resign t_pending
-	echo new > "$secureboot_certificate"
+	local secureboot_certificate_next="$workdir/rt-next.pem"
+	echo current > "$secureboot_certificate"
 	is "no rotation" "" "$(uki_rotation_text)"
-	echo old > "$secureboot_certificate_old"
+	echo next > "$secureboot_certificate_next"
 	mok_state() { echo "$t_state"; }
 	uki_resign_pending() { [ -n "$t_resign" ]; }
 	mok_deletion_pending() { [ -n "$t_pending" ]; }
@@ -3297,7 +3344,11 @@ t_uki_rotation_text()
 	says "pending" "$(uki_rotation_text)" "waits to be enrolled in MokManager"
 	t_state=missing
 	says "dropped" "$(uki_rotation_text)" "run 'sdbootutil install-mok' to import it again"
-	t_state=enrolled t_resign=1
+	t_state=enrolled
+	says "takes over" "$(uki_rotation_text)" "the new key signs the UKIs from the next boot on"
+	rm "$secureboot_certificate_next"
+	echo old > "$secureboot_certificate_old"
+	t_resign=1
 	says "to sign" "$(uki_rotation_text)" "signed with the new key at the next boot"
 	t_resign="" t_pending=1
 	says "deletion" "$(uki_rotation_text)" "deletion of the old certificate waits"
@@ -4295,10 +4346,11 @@ done <<-'EOF'
 	t_uki_key_lost              a key that does not open is not replaced: uki_keys warns and returns 1
 	t_list_mok                  list_mok shows the key of the UKIs and its MOK state, the others with --full
 	t_install_mok               install_mok needs the UKIs and Secure Boot, and imports a missing certificate
-	t_update_mok                update_mok starts one rotation from an enrolled certificate, keeping the old one
+	t_update_mok                update_mok starts one rotation from an enrolled certificate: a next key, the current one stays
 	t_update_mok_lost           update_mok replaces a key that does not open, with or without Secure Boot and MOK
 	t_remove_mok                remove_mok refuses the current key, and the old one before the UKIs are signed again
-	t_uki_key_sync              uki_key_sync waits, signs the UKIs again once, finishes, then disables the unit
+	t_uki_key_sync              uki_key_sync waits for the next key, promotes it, signs the UKIs again once, finishes, then disables the unit
+	t_uki_key_promote           uki_key_promote makes the next key the current one, encrypted under its name
 	t_uki_keys_chroot           uki_keys makes no key in a chroot, and enables the boot service
 	t_uki_key_setup             uki_key_sync sets up the UKIs of a new system, once the certificate is enrolled; with slots for another mode it says to enroll
 	t_uki_rotation_text         uki_rotation_text names each step of a rotation, also a dropped request

@@ -162,19 +162,21 @@ does the same.
 
 *list-mok*::
 List the certificate of the key and its state in MOK: enrolled, waits
-for MokManager, or not enrolled.  With *--full*, also the other
-certificates in MOK.
+for MokManager, or not enrolled.  During an *update-mok*, also the
+certificate of the next key or of the old key.  With *--full*, also
+the other certificates in MOK.
 
 *update-mok*::
-Change the key.  A new key is made and its certificate is imported in
-MOK, while the old certificate stays.  Until MokManager enrolls the
-new certificate, nothing is signed with the new key: the UKIs and
-their addons keep the signature of the old key, so they still boot,
-also when the enrollment is skipped or fails.  New snapshots get
-entries with the kernel and the initrd.  At the first boot after the
-enrollment, *sdbootutil-sync-mok.service* runs *sync-mok*, that signs
-the UKIs and the addons of the entries of every snapshot with the new
-key.  Then *remove-mok* deletes the old certificate.  *list-mok* and
+Change the key.  A new key is made, as the next key, and its
+certificate is imported in MOK.  Until MokManager enrolls it, the
+current key signs everything, also the UKIs of new kernels and
+snapshots.  So they still boot, also when the enrollment is skipped
+or fails.  At the first boot after the enrollment,
+*sdbootutil-sync-mok.service* runs *sync-mok*.  The next key becomes
+the current one, and the certificate of the current key becomes the
+old one.  Then it signs the UKIs and the addons of the entries of
+every snapshot with the new key.  Then *remove-mok* deletes the old
+certificate.  *list-mok* and
 *status* say where the change is.  Running it again says where the change
 is.  Use it also when the key does not open anymore: after a clear of
 the TPM2, on another machine, or without
@@ -624,6 +626,7 @@ _/var/lib/pcrlock.d/_:: The TPM2 measurements that *systemd-pcrlock* uses.
 _/var/lib/systemd/pcrlock.json_:: The TPM2 policy.  A copy goes to the ESP.
 _/etc/kernel/secureboot-certificate.pem_:: The certificate that signs the UKIs and the addons.
 _<ESP>/loader/addons/<entry token>-dps.addon.efi_:: The addon shared by all the UKIs, with the crypttab of the initrd, and *root=* when the boot cannot find the root by itself.
+_/etc/kernel/secureboot-certificate.next.pem_:: The certificate of the next key, during an *update-mok*, until MokManager enrolls it.
 _/etc/kernel/secureboot-certificate.old.pem_:: The certificate of the old key, during an *update-mok*.
 _/var/lib/sdbootutil/mok-resigned_:: The fingerprint of the key that signed the UKIs again, during an *update-mok*.
 _/var/lib/sdbootutil/uki-etc/_:: The empty _/etc/crypttab_ that goes in the initrd of a local UKI.

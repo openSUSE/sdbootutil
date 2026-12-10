@@ -915,11 +915,32 @@ uki_keys_exposed()
 	echo "The key that signs the UKIs and their addons is on a disk without encryption: with access to the machine, another system can read it, and sign UKIs and addons that shim accepts.  Encrypt the disk of /var/lib/systemd to protect it"
 }
 
-# During a rotation of the key (see `update_mok`), the certificate of
-# the old key.  It stays in MOK until the UKIs are signed with the new
-# key.  The second file has the fingerprint of the key that signed them
+# During update-mok, the new key waits for MokManager as the next key.
+# Then it becomes the current key, and the current certificate becomes
+# the old one.  The last file has the fingerprint of the key that
+# signed the UKIs again
+secureboot_certificate_next=/etc/kernel/secureboot-certificate.next.pem
 secureboot_certificate_old=/etc/kernel/secureboot-certificate.old.pem
 mok_resigned=/var/lib/sdbootutil/mok-resigned
+
+# Make the Secure Boot key NAME and its certificate CERT
+make_uki_key()
+{
+	local key="$1" cert="$2" name exposed
+	info "Making the Secure Boot key that signs the UKIs"
+	# The date tells two keys apart, for example in MokManager.  A
+	# common name has at most 64 characters, also with a long host name
+	name="SecureBoot key $(date -u +%F) on $(uname -n)"
+	name="${name:0:64}"
+	exposed="$(uki_keys_exposed)"
+	[ -z "$exposed" ] || warn "$exposed"
+	mkdir -p "${cert%/*}"
+	public_part "$key" 4096 \
+		req -new -x509 -key /dev/stdin -days 3650 \
+		-subj "/CN=$name" \
+		-addext "extendedKeyUsage=codeSigning" \
+		-out "$cert"
+}
 
 # Make the keys that are missing, or their public part.  Return 1 when
 # there is no key that signs the UKIs: in a chroot it is not made, and
@@ -949,21 +970,7 @@ uki_keys()
 			systemctl --quiet enable sdbootutil-sync-mok.service 2> /dev/null || :
 			return 1
 		fi
-		info "Making the Secure Boot key that signs the UKIs"
-		# The date tells two keys apart, for example in MokManager.  A
-		# common name has at most 64 characters, also with a long host name
-		local name
-		name="SecureBoot key $(date -u +%F) on $(uname -n)"
-		name="${name:0:64}"
-		local exposed
-		exposed="$(uki_keys_exposed)"
-		[ -z "$exposed" ] || warn "$exposed"
-		mkdir -p "${secureboot_certificate%/*}"
-		public_part secureboot-private-key.pem 4096 \
-			req -new -x509 -key /dev/stdin -days 3650 \
-			-subj "/CN=$name" \
-			-addext "extendedKeyUsage=codeSigning" \
-			-out "$secureboot_certificate"
+		make_uki_key secureboot-private-key.pem "$secureboot_certificate"
 	fi
 
 	# The UKIs of the distribution are signed by the distribution
@@ -1181,18 +1188,31 @@ mok_state()
 	esac
 }
 
+# The certificate that MOK needs: the next one during update-mok, else
+# the current one
+mok_certificate()
+{
+	if [ -e "$secureboot_certificate_next" ]; then
+		echo "$secureboot_certificate_next"
+	else
+		echo "$secureboot_certificate"
+	fi
+}
+
 # With Secure Boot, systemd-boot starts the UKIs, and shim verifies them
 # with the certificates in MOK.  So a missing certificate is imported.
 # The user confirms it in MokManager at the next boot, with a password
 # (see `mok_request`).  With "$1", a person runs the command, so a
 # one-time password can be printed.  If that boot did not enroll it
-# (skipped, wrong password), the next run imports it again
+# (skipped, wrong password), the next run imports it again.  During
+# update-mok, it imports the next certificate
 mok_enroll()
 {
 	local -; set +x
-	local one_time="${1:-}"
+	local one_time="${1:-}" cert
+	cert="$(mok_certificate)"
 	is_secure_boot || return 0
-	[ -e "$secureboot_certificate" ] || return 0
+	[ -e "$cert" ] || return 0
 	is_shim_installed || {
 		warn "Secure Boot without shim: the UKIs signed here cannot boot, as only shim reads MOK"
 		return 0
@@ -1201,7 +1221,7 @@ mok_enroll()
 	# `mok_state` also writes the DER certificate that the import
 	# below reads
 	local marker=/var/lib/sdbootutil/mok-import
-	case "$(mok_state)" in
+	case "$(mok_state "$cert")" in
 		enrolled)
 			rm -f "$marker"
 			return 0
@@ -1215,8 +1235,8 @@ mok_enroll()
 	[ ! -e "$marker" ] || warn "The UKI certificate was not enrolled in MOK at the last boot, importing it again"
 
 	local r=0
-	mok_request --import "$tmpdir/secureboot-certificate.der" \
-		"The UKIs are signed with a new key.  At the next boot, MokManager asks to enroll it:" "$one_time" || r=$?
+	mok_request --import "$tmpdir/$(basename "${cert%.pem}").der" \
+		"The UKIs have a new key.  At the next boot, MokManager asks to enroll it:" "$one_time" || r=$?
 	if [ "$r" = 2 ]; then
 		warn "The UKI certificate is not enrolled in MOK.  Run 'sdbootutil install-mok' to import it"
 		return 0
@@ -1225,8 +1245,8 @@ mok_enroll()
 	touch "$marker"
 	# The next boot goes on after MokManager (see `uki_key_sync`)
 	systemctl --quiet enable sdbootutil-sync-mok.service 2> /dev/null || :
-	if [ -e "$secureboot_certificate_old" ]; then
-		warn "Until then, the UKIs and their addons keep the signature of the old key, so they still boot.  At the first boot after the enrollment, sdbootutil-sync-mok.service signs them with the new key"
+	if [ "$cert" = "$secureboot_certificate_next" ]; then
+		warn "Until then, the current key signs the UKIs and their addons, so they still boot.  At the first boot after the enrollment, sdbootutil-sync-mok.service signs them with the new key"
 	else
 		warn "Until then, the system boots the kernel and initrd entries"
 	fi
@@ -1306,8 +1326,8 @@ certificate_name()
 		sed -n 's/^subject=.*CN=\([^,]*\).*/\1/p'
 }
 
-# Make the key that signs the UKIs if it is missing, and import its
-# certificate in MOK (see `mok_enroll`)
+# Make the key that signs the UKIs if it is missing, and import the
+# certificate that MOK needs (see `mok_certificate`)
 install_mok()
 {
 	uki_selected || err "The UKIs are not selected (UKI in /etc/sysconfig/bootloader), so there is no key to enroll"
@@ -1317,7 +1337,7 @@ install_mok()
 		return 0
 	fi
 	uki_keys || err "There is no key that signs the UKIs"
-	if [ "$(mok_state)" = "enrolled" ]; then
+	if [ "$(mok_state "$(mok_certificate)")" = "enrolled" ]; then
 		echo "The certificate of the UKIs is already enrolled in MOK" >&2
 	else
 		mok_enroll one-time
@@ -1329,10 +1349,13 @@ install_mok()
 list_mok()
 {
 	local cert label state fp known=" " f dir="$tmpdir/mok-export"
-	for cert in "$secureboot_certificate" "$secureboot_certificate_old"; do
+	for cert in "$secureboot_certificate" "$secureboot_certificate_next" "$secureboot_certificate_old"; do
 		[ -e "$cert" ] || continue
-		label="current key"
-		[ "$cert" = "$secureboot_certificate" ] || label="old key"
+		case "$cert" in
+			"$secureboot_certificate") label="current key" ;;
+			"$secureboot_certificate_next") label="next key" ;;
+			*) label="old key" ;;
+		esac
 		case "$(mok_state "$cert")" in
 			enrolled) state="enrolled" ;;
 			pending) state="waits for MokManager" ;;
@@ -1411,11 +1434,15 @@ resign_all_ukis()
 # when there is no rotation
 uki_rotation_text()
 {
+	if [ -e "$secureboot_certificate_next" ]; then
+		case "$(mok_state "$secureboot_certificate_next")" in
+			pending) echo "the new certificate waits to be enrolled in MokManager at the next boot" ;;
+			missing) echo "the new certificate is not enrolled, and MokManager does not ask for it anymore: run 'sdbootutil install-mok' to import it again" ;;
+			*) echo "the new key signs the UKIs from the next boot on ('sdbootutil sync-mok')" ;;
+		esac
+		return 0
+	fi
 	[ -e "$secureboot_certificate_old" ] || return 0
-	case "$(mok_state)" in
-		pending) echo "the new certificate waits to be enrolled in MokManager at the next boot"; return 0 ;;
-		missing) echo "the new certificate is not enrolled, and MokManager does not ask for it anymore: run 'sdbootutil install-mok' to import it again"; return 0 ;;
-	esac
 	if uki_resign_pending; then
 		echo "the UKIs are signed with the new key at the next boot ('sdbootutil sync-mok')"
 	elif mok_deletion_pending "$secureboot_certificate_old"; then
@@ -1438,7 +1465,7 @@ update_mok()
 		echo "Secure Boot is disabled in the firmware: the UKIs boot without MOK" >&2
 		return 0
 	fi
-	if [ -e "$secureboot_certificate_old" ] && [ -z "$key_lost" ]; then
+	if { [ -e "$secureboot_certificate_next" ] || [ -e "$secureboot_certificate_old" ]; } && [ -z "$key_lost" ]; then
 		echo "A change of the key is going on: $(uki_rotation_text)" >&2
 		return 0
 	fi
@@ -1446,10 +1473,11 @@ update_mok()
 	# key goes
 	! foreign_system || err "The key that signs the UKIs is changed on the running system, not in a chroot"
 	# Without Secure Boot, or before MOK has the certificate, there is
-	# nothing to keep.  This is also the case for a lost key during a
-	# change of the key: the old certificate stays
-	if [ -n "$key_lost" ] && { ! is_secure_boot || [ -e "$secureboot_certificate_old" ] || [ "$(mok_state)" != "enrolled" ]; }; then
-		rm -f "$secureboot_certificate" "$credstore/secureboot-private-key.pem" "$mok_resigned" /var/lib/sdbootutil/mok-import
+	# nothing to keep.  A next key goes too.  An old certificate stays
+	if [ -n "$key_lost" ] && { ! is_secure_boot || [ -e "$secureboot_certificate_next" ] || [ -e "$secureboot_certificate_old" ] || [ "$(mok_state)" != "enrolled" ]; }; then
+		rm -f "$secureboot_certificate" "$credstore/secureboot-private-key.pem" \
+			"$secureboot_certificate_next" "$credstore/secureboot-private-key.next.pem" \
+			"$mok_resigned" /var/lib/sdbootutil/mok-import
 		uki_keys || err "There is no key that signs the UKIs"
 		# The entries became the kernel and the initrd when the key did
 		# not open.  Without Secure Boot, they are UKIs again now.  With
@@ -1463,14 +1491,12 @@ update_mok()
 	fi
 	[ "$(mok_state)" = "enrolled" ] || \
 		err "The certificate of the UKIs is not enrolled in MOK yet: run 'sdbootutil install-mok' first"
-	# The current certificate becomes the old one, and `uki_keys` makes a
-	# new key.  The mark of an import of the old certificate goes (see
-	# `mok_enroll`)
-	mv "$secureboot_certificate" "$secureboot_certificate_old"
-	rm -f "$credstore/secureboot-private-key.pem" "$mok_resigned" /var/lib/sdbootutil/mok-import
-	uki_keys || err "There is no key that signs the UKIs"
+	# The new key is the next key.  The current key signs until MokManager
+	# enrolls it, so new UKIs still boot
+	rm -f "$mok_resigned" /var/lib/sdbootutil/mok-import
+	make_uki_key secureboot-private-key.next.pem "$secureboot_certificate_next"
 	mok_enroll one-time
-	echo "Then run 'sdbootutil remove-mok' to delete the old certificate" >&2
+	echo "After that boot, the new key signs the UKIs.  Then run 'sdbootutil remove-mok' to delete the old certificate" >&2
 }
 
 # Delete the certificate "$1" from MOK.  Without an argument, the old
@@ -1501,6 +1527,21 @@ remove_mok()
 		err "Cannot ask MOK to delete the certificate \"$name\""
 }
 
+# Make the next key the current one.  systemd-creds checks the name of
+# a credential, so the key is encrypted again
+uki_key_promote()
+{
+	local -; set +x
+	echo "The new key that signs the UKIs is enrolled in MOK, it replaces the current one" >&2
+	private_key secureboot-private-key.next.pem | \
+		systemd-creds encrypt --with-key=tpm2+host --name=secureboot-private-key.pem - "$credstore/secureboot-private-key.pem.new" || \
+		err "Cannot store the new key that signs the UKIs"
+	mv "$secureboot_certificate" "$secureboot_certificate_old"
+	mv "$secureboot_certificate_next" "$secureboot_certificate"
+	mv "$credstore/secureboot-private-key.pem.new" "$credstore/secureboot-private-key.pem"
+	rm -f "$credstore/secureboot-private-key.next.pem" "$mok_resigned"
+}
+
 # Bring the key that signs the UKIs and MOK in line, at boot: go on with
 # a rotation, or set up the UKIs of a new system.  Nothing here prints a
 # password: the import uses the MOK password or the root password (see
@@ -1511,11 +1552,14 @@ remove_mok()
 # `mok_enroll`), and it disables itself when there is none left
 uki_key_sync()
 {
-	if [ -e "$secureboot_certificate_old" ]; then
-		# Nothing goes on until MOK has the new certificate.  This is
-		# also the case when MOK cannot be read (mokutil fails, or this
-		# boot did not go through shim): then the old certificate looks
-		# missing too
+	# The next key takes over once MOK has it.  When MOK cannot be read,
+	# the key looks missing, and nothing happens
+	if [ -e "$secureboot_certificate_next" ] && [ "$(mok_state "$secureboot_certificate_next")" = "enrolled" ]; then
+		uki_key_promote
+	fi
+	if [ -e "$secureboot_certificate_next" ]; then
+		:
+	elif [ -e "$secureboot_certificate_old" ]; then
 		if [ "$(mok_state)" != "enrolled" ]; then
 			:
 		elif uki_resign_pending; then
@@ -1547,7 +1591,7 @@ uki_key_sync()
 	fi
 	# The work left: a rotation, or a certificate that MokManager did
 	# not enroll yet
-	if [ ! -e "$secureboot_certificate_old" ] && \
+	if [ ! -e "$secureboot_certificate_next" ] && [ ! -e "$secureboot_certificate_old" ] && \
 	   ! { uki_selected && is_secure_boot && [ "$(mok_state)" != "enrolled" ]; }; then
 		systemctl --quiet disable sdbootutil-sync-mok.service 2> /dev/null || :
 	fi
@@ -3318,17 +3362,6 @@ update_dps_addon()
 	build_addon "$cmdline" "$tmpdir/dps.addon.efi" "$tmpdir/dps.cpio"
 	if cmp -s "$tmpdir/dps.addon.efi" "$out"; then
 		rm -f "$tmpdir"/dps.*
-		return 0
-	fi
-	# During a change of the key, shim refuses an addon signed with the
-	# new key until MokManager enrolls its certificate.  Every UKI loads
-	# this addon.  So the addon in the ESP keeps the signature of the
-	# old key until then.  After the enrollment, `sync-mok` writes it
-	# again (see `uki_key_sync`)
-	if [ -e "$out" ] && [ -e "$secureboot_certificate_old" ] && [ "$(mok_state)" != "enrolled" ]; then
-		rm -f "$tmpdir"/dps.*
-		dps_addon_crypttab_current "$dps" || \
-			warn "The crypttab in the initrd of the UKIs changed.  It is updated after MokManager enrolls the new key of the UKIs"
 		return 0
 	fi
 	info "Writing $out"
