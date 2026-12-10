@@ -176,7 +176,12 @@ enrollment, *sdbootutil-sync-mok.service* runs *sync-mok*, that signs
 the UKIs and the addons of the entries of every snapshot with the new
 key.  Then *remove-mok* deletes the old certificate.  *list-mok* and
 *status* say where the change is.  Running it again says where the change
-is.
+is.  Use it also when the key does not open anymore: after a clear of
+the TPM2, on another machine, or without
+_/var/lib/systemd/credential.secret_.  Until then, new entries have the
+kernel and the initrd.  For a key that does not open, it works in
+any state.  Without Secure Boot, or before MOK has the certificate,
+the new key simply replaces the old one.
 
 *remove-mok* [_FILE_]::
 Delete a certificate from MOK, at the next boot in MokManager.  Without
@@ -186,10 +191,17 @@ removed.
 
 *sync-mok*::
 Bring the key and MOK in line, at boot (*sdbootutil-sync-mok.service*
-runs it): go on with an *update-mok*.  It never asks for a password, so
-the deletion of the old certificate is left to *remove-mok*.  The unit
-is enabled when there is work for the next boot, and it disables
-itself when there is none left.
+runs it): go on with an *update-mok*, or set up the UKIs of a new
+system.  On a new system, it makes the
+key, imports its certificate in MOK when MokManager can ask for the
+MOK password or the root password, and makes the UKI entries of the
+running snapshot once the certificate is enrolled (or without Secure
+Boot).  When the TPM2 slots are for the kernel and the initrd,
+for example after an *enroll* in combustion, it says to run *enroll*
+instead, that makes the slots and the entries for the UKIs.  It never
+prints a password, so the deletion of the old
+certificate is left to *remove-mok*.  The unit is enabled when there is
+work for the next boot, and it disables itself when there is none left.
 
 == Other commands
 
@@ -358,6 +370,10 @@ or *enroll*.
 
 When the TPM2 is enrolled, a change of *UKI* takes effect when you
 enroll the TPM2 again, with *enroll --method tpm2* (or *tpm2+pin*).
+Its slots are for the UKIs only when the UKIs can boot: the key opens,
+and MOK has its certificate (or there is no Secure Boot).  Before that,
+*enroll* imports the certificate, and makes slots and entries for the
+kernel and the initrd.
 The TPM2 slots are made for one kind of boot entry, and *enroll* makes
 them again for the new one.  It changes the entries of the snapshot
 that is running.  The entries of the other snapshots keep their old
@@ -370,13 +386,27 @@ addons.  The UKIs of the packages are signed by the distribution.
 With *UKI=local*, sdbootutil imports its certificate in MOK (see
 *Troubleshooting*).
 
+sdbootutil never makes its key in a chroot: an image build, an
+installer or combustion.  A key made there would be in every copy of
+the image.  There the entries have the kernel and the initrd, and
+*sdbootutil-sync-mok.service* makes the key at the next boot, on the
+machine.  It then switches the entries to UKIs once the certificate is
+enrolled (see *sync-mok*).  When the TPM2 was enrolled in the chroot,
+run *enroll* again at that point instead.
+
 The keys of sdbootutil are kept by *systemd-creds*, encrypted with the
 TPM2 and the host key in _/var/lib/systemd/credential.secret_.  The
 TPM2 part is not bound to the boot, so only the host key protects them,
 and only on an encrypted disk.  With Secure Boot and without disk
 encryption, someone with access to the machine can read the key that
 signs the UKIs and the addons from another system, and sign UKIs and
-addons that shim accepts.  *status* warns about it.
+addons that shim accepts.  *status* warns about it.  The key is not
+bound to the Secure Boot state (PCR 7).  Without disk encryption,
+whoever boots another system can also change this one, and use the key
+at its next boot.  And PCR 7 changes with an update of the Secure Boot
+databases (dbx, db, KEK) or of the SBAT level of shim: a bound key
+would be lost, and a new one would need a person at the console, in
+MokManager.
 
 == Examples
 

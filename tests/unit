@@ -1713,6 +1713,7 @@ enroll_setup()
 	measure_anchor() { echo "$anchor"; }
 	uki_keys() { :; }
 	uki_pcr_public_key() { echo "$workdir/pcr.pem"; }
+	is_secure_boot() { false; }
 	install_all_kernels() { echo "install${UKI:+:$UKI}" >> "$workdir/log"; }
 	initrd_crypttab() { echo initrd >> "$workdir/log"; echo "$initrd_crypttab"; }
 	generate_tpm2_predictions() { echo predict >> "$workdir/log"; echo '{}' > /var/lib/systemd/pcrlock.json; }
@@ -1829,6 +1830,36 @@ t_enroll_uki_late()
 	says_not "PCR 15" "$(cat "$workdir/args")" "--tpm2-pcrs=15"
 }
 
+
+# The slots are for UKIs only when the UKIs can boot now.  In a chroot
+# there is no key yet.  With Secure Boot, MOK needs the certificate
+# first, and enroll asks for it.  Until then, the entries and the slot
+# are for the kernel and the initrd
+# shellcheck disable=SC2329  # called by the sourced library
+t_enroll_uki_not_yet()
+{
+	enroll_setup
+	echo "cr_test $dev none x-initrd.attach,tpm2-device=auto" > /etc/crypttab
+	uki_config=local anchor=/dev/the-anchor initrd_crypttab="cr_test $dev none x-initrd.attach"
+	uki_keys() { false; }
+	run_enroll || fail "enroll failed in a chroot: $(cat "$workdir/out")"
+	says_not "chroot: no UKI entries" "$(cat "$workdir/log")" "install:local"
+	says_not "chroot: no signed policy" "$(cat "$workdir/args")" "--tpm2-public-key=$workdir/pcr.pem"
+	: > "$workdir/log"
+	uki_keys() { :; }
+	is_secure_boot() { true; }
+	mok_state() { echo pending; }
+	mok_enroll() { echo mok_enroll >> "$workdir/log"; }
+	run_enroll || fail "enroll failed before MokManager: $(cat "$workdir/out")"
+	says "imported" "$(cat "$workdir/log")" "mok_enroll"
+	says_not "before MokManager: no UKI entries" "$(cat "$workdir/log")" "install:local"
+	says_not "before MokManager: no signed policy" "$(cat "$workdir/args")" "--tpm2-public-key=$workdir/pcr.pem"
+	: > "$workdir/log"
+	mok_state() { echo enrolled; }
+	run_enroll || fail "enroll failed after MokManager: $(cat "$workdir/out")"
+	says "UKI entries" "$(cat "$workdir/log")" "install:local"
+	says "signed policy" "$(cat "$workdir/args")" "--tpm2-public-key=$workdir/pcr.pem"
+}
 # A failed enrollment puts /etc/crypttab back.  It also builds the
 # initrds again
 t_enroll_fails()
@@ -2418,6 +2449,9 @@ t_mok()
 	is_secure_boot() { return 0; }
 	is_shim_installed() { return 0; }
 	getent() { echo "root:$shadow:20000::::::"; }
+	systemctl() { echo "$*" >> "$workdir/mok-systemctl"; }
+	# The hash that MokManager checks, with the salt of the last import
+	hash_of() { printf '%s' "$1" | openssl passwd -6 -salt "$(cut -d'$' -f3 "$workdir/hash")" -stdin; }
 	mokutil()
 	{
 		case "$1" in
@@ -2440,15 +2474,17 @@ t_mok()
 	is "not imported without a person" "0" "$imports"
 	says "told to run install-mok" "$(cat "$workdir/out")" "Run 'sdbootutil install-mok'"
 	grep -q "MOK password" "$workdir/out" && fail "a password was printed without a person"
+	[ -e "$workdir/mok-systemctl" ] && fail "the boot unit was enabled without an import"
 
 	# install-mok prints a one-time password
 	mok_enroll one-time > "$workdir/out" 2>&1
 	says "password" "$(cat "$workdir/out")" "MOK password: "
 	says "hash file" "$(cat "$workdir/import")" "--hash-file"
+	says "the boot unit goes on after MokManager" "$(cat "$workdir/mok-systemctl" 2> /dev/null)" "enable sdbootutil-sync-mok.service"
 	local otp
 	otp="$(sed -n 's/^MOK password: //p' "$workdir/out")"
 	is "the hash is of the password" "$(cat "$workdir/hash")" \
-		"$(printf '%s' "$otp" | openssl passwd -6 -salt "$(cut -d'$' -f3 "$workdir/hash")" -stdin)"
+		"$(hash_of "$otp")"
 	is "pending" "pending" "$(mok_state)"
 	mok_enroll > /dev/null 2>&1
 	is "imported once" "1" "$imports"
@@ -2462,7 +2498,7 @@ t_mok()
 	says "MOK password" "$(cat "$workdir/out")" "Type the MOK password"
 	grep -q "mok secret" "$workdir/out" "$workdir/import" && fail "the MOK password was printed"
 	is "the hash is of the MOK password" "$(cat "$workdir/hash")" \
-		"$(printf '%s' "mok secret" | openssl passwd -6 -salt "$(cut -d'$' -f3 "$workdir/hash")" -stdin)"
+		"$(hash_of "mok secret")"
 	is "imported again" "2" "$imports"
 	env_mok_pw=""
 
@@ -2471,7 +2507,7 @@ t_mok()
 	printf '%s' "keyring secret" | keyctl padd user sdbootutil-mok-pw @u > /dev/null
 	mok_enroll > /dev/null 2>&1
 	is "the hash is of the keyring entry" "$(cat "$workdir/hash")" \
-		"$(printf '%s' "keyring secret" | openssl passwd -6 -salt "$(cut -d'$' -f3 "$workdir/hash")" -stdin)"
+		"$(hash_of "keyring secret")"
 	keyctl purge user sdbootutil-mok-pw > /dev/null
 
 	# root has a password now
@@ -2929,6 +2965,30 @@ t_uki_keys_exposed()
 	return 0
 }
 
+# A key that does not open (a clear of the TPM2, another machine) is
+# not replaced: a new key needs a new enrollment in MOK, so `update-mok`
+# makes it.  `uki_keys` warns and returns 1, and the entries have the
+# kernel and the initrd
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_uki_key_lost()
+{
+	load
+	local credstore="$workdir/lost-creds" secureboot_certificate="$workdir/lost-cert.pem" UKI=yes out r=0
+	local secureboot_certificate_old="$workdir/lost-cert.old.pem"
+	mkdir -p "$credstore"
+	echo "old" > "$credstore/secureboot-private-key.pem"
+	echo "old cert" > "$secureboot_certificate"
+	private_key() { false; }
+	public_part() { fail "a key was made"; }
+	out="$(uki_keys 2>&1)" || r=$?
+	is "no key" 1 "$r"
+	says "warning" "$out" "Run 'sdbootutil update-mok' to make a new one"
+	is "key kept" "old" "$(cat "$credstore/secureboot-private-key.pem")"
+	is "certificate kept" "old cert" "$(cat "$secureboot_certificate")"
+	[ -e "$secureboot_certificate_old" ] && fail "a rotation started by itself"
+	return 0
+}
+
 # `list_mok` shows the certificate of the key that signs the UKIs and
 # its state in MOK; with --full also the other certificates in MOK
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
@@ -3007,6 +3067,7 @@ t_update_mok()
 	echo "cert 1" > "$secureboot_certificate"
 	uki_selected() { true; }
 	is_secure_boot() { true; }
+	private_key() { :; }
 	mok_state() { echo "$t_state"; }
 	uki_keys() { echo "cert 2" > "$secureboot_certificate"; echo "new key" > "$credstore/secureboot-private-key.pem"; }
 	mok_enroll() { echo "mok_enroll" >> "$workdir/um-calls"; }
@@ -3014,6 +3075,11 @@ t_update_mok()
 	t_state=pending
 	(update_mok > /dev/null 2>&1) && fail "a rotation before the certificate is enrolled"
 	t_state=enrolled
+	foreign_system() { true; }
+	(update_mok > /dev/null 2>&1) && fail "a rotation in a chroot"
+	is "the key stays in a chroot" "key" "$(cat "$credstore/secureboot-private-key.pem")"
+	[ -e "$secureboot_certificate_old" ] && fail "the certificate moved in a chroot"
+	foreign_system() { false; }
 	update_mok > /dev/null 2>&1 || fail "update_mok failed"
 	is "old certificate" "cert 1" "$(cat "$secureboot_certificate_old")"
 	is "new certificate" "cert 2" "$(cat "$secureboot_certificate")"
@@ -3023,6 +3089,53 @@ t_update_mok()
 	return 0
 }
 
+
+# A key that does not open is replaced in any state.  Without Secure
+# Boot, or before MOK has the certificate, nothing is kept.  With an
+# enrolled certificate, it is a rotation
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_update_mok_lost()
+{
+	load
+	local credstore="$workdir/ul-creds" secureboot_certificate="$workdir/ul-cert.pem" secureboot_certificate_old="$workdir/ul-cert.old.pem"
+	local mok_resigned="$workdir/ul-resigned" root_snapshot=7 t_state=pending t_sb=""
+	mkdir -p "$credstore"
+	uki_selected() { true; }
+	is_secure_boot() { [ -n "$t_sb" ]; }
+	private_key() { false; }
+	foreign_system() { false; }
+	mok_state() { echo "$t_state"; }
+	uki_keys() { echo "cert 2" > "$secureboot_certificate"; echo "new key" > "$credstore/secureboot-private-key.pem"; }
+	mok_enroll() { echo "mok_enroll $*" >> "$workdir/ul-calls"; }
+	install_all_kernels() { echo "install $1" >> "$workdir/ul-calls"; }
+	uki_rotation_text() { echo "ROTATION STATE"; }
+	reset() { echo "key" > "$credstore/secureboot-private-key.pem"; echo "cert 1" > "$secureboot_certificate"; rm -f "$secureboot_certificate_old"; : > "$workdir/ul-calls"; }
+	reset
+	update_mok > /dev/null 2>&1 || fail "update_mok failed without Secure Boot"
+	is "without Secure Boot: new key" "cert 2" "$(cat "$secureboot_certificate")"
+	is "without Secure Boot: UKI entries" "install 7" "$(paste -sd ' ' "$workdir/ul-calls")"
+	[ -e "$secureboot_certificate_old" ] && fail "without Secure Boot: an old certificate kept"
+	reset
+	t_sb=1
+	update_mok > /dev/null 2>&1 || fail "update_mok failed before MokManager"
+	is "before MokManager: new key" "cert 2" "$(cat "$secureboot_certificate")"
+	is "before MokManager: imported" "mok_enroll one-time" "$(paste -sd ' ' "$workdir/ul-calls")"
+	[ -e "$secureboot_certificate_old" ] && fail "before MokManager: an old certificate kept"
+	reset
+	t_state=enrolled
+	update_mok > /dev/null 2>&1 || fail "update_mok failed with an enrolled certificate"
+	is "enrolled: a rotation" "cert 1" "$(cat "$secureboot_certificate_old" 2> /dev/null)"
+	is "enrolled: imported" "mok_enroll one-time" "$(paste -sd ' ' "$workdir/ul-calls")"
+	# The new key is lost during the rotation: the old certificate stays
+	echo "key" > "$credstore/secureboot-private-key.pem"
+	echo "rotated" > "$mok_resigned"
+	: > "$workdir/ul-calls"
+	update_mok > /dev/null 2>&1 || fail "update_mok failed during a rotation"
+	is "during a rotation: the old certificate stays" "cert 1" "$(cat "$secureboot_certificate_old")"
+	is "during a rotation: imported" "mok_enroll one-time" "$(paste -sd ' ' "$workdir/ul-calls")"
+	[ -e "$mok_resigned" ] && fail "during a rotation: the record of the signing stays"
+	return 0
+}
 # `remove_mok` refuses the certificate of the current key, and the old
 # one before the UKIs are signed with the new key
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
@@ -3064,7 +3177,7 @@ t_uki_key_sync()
 {
 	load
 	local secureboot_certificate="$workdir/sy-cert.pem" secureboot_certificate_old="$workdir/sy-cert.old.pem" mok_resigned="$workdir/sy-resigned"
-	local UKI=local t_new t_old
+	local UKI=local uki_config=local t_new t_old
 	echo "new" > "$secureboot_certificate"
 	echo "old" > "$secureboot_certificate_old"
 	is_secure_boot() { true; }
@@ -3095,6 +3208,75 @@ t_uki_key_sync()
 	[ -e "$secureboot_certificate_old" ] && fail "the old certificate stays after MOK deleted it"
 	[ -e "$mok_resigned" ] && fail "the record of the signing stays"
 	is "finished" "disable" "$(paste -sd ' ' "$workdir/sy-calls")"
+	return 0
+}
+
+# `uki_keys` makes no key in a chroot (an image build, an installer,
+# combustion), as every copy of the image would have it.  It enables
+# the boot service, that makes the key on the running system
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_uki_keys_chroot()
+{
+	load
+	local UKI=local credstore="$workdir/kc-creds" secureboot_certificate="$workdir/kc-cert.pem" r=0
+	foreign_system() { true; }
+	systemctl() { echo "$*" >> "$workdir/kc-systemctl"; }
+	public_part() { fail "a key was made in a chroot"; }
+	uki_keys > /dev/null 2>&1 || r=$?
+	is "no key" 1 "$r"
+	[ -e "$credstore/secureboot-private-key.pem" ] && fail "a key was stored in a chroot"
+	says "the boot service is enabled" "$(cat "$workdir/kc-systemctl" 2> /dev/null)" "enable sdbootutil-sync-mok.service"
+	return 0
+}
+
+# `uki_key_sync` sets up the UKIs of a new system at boot: it imports
+# the certificate, and makes the UKI entries once it is enrolled, or
+# without Secure Boot.  Then the boot unit disables itself
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_uki_key_setup()
+{
+	load
+	local secureboot_certificate_old="$workdir/su-old.pem" UKI=local uki_config=local root_snapshot=7 t_state=missing t_sb=1 t_uki="" t_keys=0
+	uki_keys() { echo keys >> "$workdir/su-calls"; return "$t_keys"; }
+	is_secure_boot() { [ -n "$t_sb" ]; }
+	mok_state() { echo "$t_state"; }
+	mok_enroll() { echo enroll >> "$workdir/su-calls"; }
+	bootctl() { echo "[{\"id\": \"a.conf\", \"isDefault\": true $t_uki}]"; }
+	install_all_kernels() { echo "install $1" >> "$workdir/su-calls"; }
+	systemctl() { echo "$2" >> "$workdir/su-calls"; }
+	: > "$workdir/su-calls"
+	uki_key_sync > /dev/null 2>&1
+	is "imported" "keys enroll" "$(paste -sd ' ' "$workdir/su-calls")"
+	: > "$workdir/su-calls"
+	t_state=enrolled
+	uki_key_sync > /dev/null 2>&1
+	is "UKI entries made" "keys install 7 disable" "$(paste -sd ' ' "$workdir/su-calls")"
+	: > "$workdir/su-calls"
+	t_uki=', "uki": "/t/u.efi"'
+	uki_key_sync > /dev/null 2>&1
+	is "made once" "keys disable" "$(paste -sd ' ' "$workdir/su-calls")"
+	: > "$workdir/su-calls"
+	t_sb="" t_state=missing t_uki=""
+	uki_key_sync > /dev/null 2>&1
+	is "without Secure Boot" "keys install 7 disable" "$(paste -sd ' ' "$workdir/su-calls")"
+	: > "$workdir/su-calls"
+	t_sb=1 t_keys=1
+	uki_key_sync > /dev/null 2>&1
+	is "a key that does not open" "keys" "$(paste -sd ' ' "$workdir/su-calls")"
+	: > "$workdir/su-calls"
+	# The TPM2 slots are for the kernel and the initrd: the key and MOK
+	# go on, but the entries wait for `enroll`
+	UKI="" t_state=missing t_keys=0
+	uki_key_sync > /dev/null 2>&1
+	is "plain slots: imported" "keys enroll" "$(paste -sd ' ' "$workdir/su-calls")"
+	: > "$workdir/su-calls"
+	t_state=enrolled
+	says "plain slots: enroll" "$(uki_key_sync 2>&1)" "Run 'sdbootutil enroll --method tpm2'"
+	is "plain slots: no UKI entries" "keys disable" "$(paste -sd ' ' "$workdir/su-calls")"
+	: > "$workdir/su-calls"
+	uki_config="" t_keys=0
+	uki_key_sync > /dev/null 2>&1
+	is "no UKIs selected" "disable" "$(paste -sd ' ' "$workdir/su-calls")"
 	return 0
 }
 
@@ -4019,6 +4201,7 @@ done <<-'EOF'
 	t_enroll_no_measure         enroll: --no-measure-pcr binds no slot to PCR 15
 	t_enroll_uki_switch         enroll: a switch to the UKIs rewrites the entries before reading the initrd
 	t_enroll_uki_late           enroll: with the UKIs, a device out of the initrd gets a pcrlock slot only
+	t_enroll_uki_not_yet        enroll: the slots are for UKIs only when the UKIs can boot now (key, MOK)
 	t_enroll_fails              enroll: a failure puts /etc/crypttab and the initrds back
 	t_enroll_fails_uki          enroll: a failed switch to the UKIs writes the entries of the old mode again
 	t_ek_systemd_boot           entry_key takes the ID that systemd-boot writes
@@ -4109,11 +4292,15 @@ done <<-'EOF'
 	t_find_conf_file            find_conf_file finds an entry by its name, with a boot counter too
 	t_update_entries_for_snapshot the entries of a snapshot, or of this system without one
 	t_uki_keys_exposed          uki_keys_exposed warns with Secure Boot and no encryption under /var/lib/systemd
+	t_uki_key_lost              a key that does not open is not replaced: uki_keys warns and returns 1
 	t_list_mok                  list_mok shows the key of the UKIs and its MOK state, the others with --full
 	t_install_mok               install_mok needs the UKIs and Secure Boot, and imports a missing certificate
 	t_update_mok                update_mok starts one rotation from an enrolled certificate, keeping the old one
+	t_update_mok_lost           update_mok replaces a key that does not open, with or without Secure Boot and MOK
 	t_remove_mok                remove_mok refuses the current key, and the old one before the UKIs are signed again
 	t_uki_key_sync              uki_key_sync waits, signs the UKIs again once, finishes, then disables the unit
+	t_uki_keys_chroot           uki_keys makes no key in a chroot, and enables the boot service
+	t_uki_key_setup             uki_key_sync sets up the UKIs of a new system, once the certificate is enrolled; with slots for another mode it says to enroll
 	t_uki_rotation_text         uki_rotation_text names each step of a rotation, also a dropped request
 	t_resign_all_ukis           resign_all_ukis installs only the kernels that have a UKI entry
 	t_resign_uki                resign_uki builds the UKI again from its own sections, once per run

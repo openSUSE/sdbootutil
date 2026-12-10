@@ -1,12 +1,13 @@
 [Unit]
 Description=Bring the key that signs the UKIs and MOK in line
-ConditionSecurity=uefi-secureboot
 ConditionSecurity=tpm2
-ConditionPathExists=/etc/credstore.encrypted/secureboot-private-key.pem
 After=local-fs.target tpm2.target
 
 [Service]
 Type=oneshot
+# A MOK password left by combustion is in the user keyring
+# (%user:sdbootutil-mok-pw)
+KeyringMode=shared
 ExecStart=/usr/bin/sdbootutil sync-mok
 
 [Install]

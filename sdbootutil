@@ -432,7 +432,8 @@ helpandquit()
 
 		sync-mok
 		           Bring the key that signs the UKIs and MOK in line: go
-		           on with an update-mok (called at boot)
+		           on with an update-mok, or set up the UKIs of a new
+		           system (called at boot)
 
 		install-mok
 		           Make the key that signs the UKIs and import its
@@ -902,7 +903,11 @@ public_part()
 # (/var/lib/systemd/credential.secret).  The TPM2 part has no PCR
 # policy, so it opens for any system booted on this machine.  So only
 # the host key protects them, and only on an encrypted disk.  It matters
-# with Secure Boot: shim trusts the key, as it is in MOK
+# with Secure Boot: shim trusts the key, as it is in MOK.  The key is
+# not bound to PCR 7.  Without encryption, whoever boots another system
+# can also change this one, and use the key at its next boot.  And PCR 7
+# changes with updates of dbx or of the SBAT level of shim: the key
+# would be lost
 uki_keys_exposed()
 {
 	is_secure_boot || return 0
@@ -916,12 +921,34 @@ uki_keys_exposed()
 secureboot_certificate_old=/etc/kernel/secureboot-certificate.old.pem
 mok_resigned=/var/lib/sdbootutil/mok-resigned
 
-# Make the keys that are missing, or their public part
+# Make the keys that are missing, or their public part.  Return 1 when
+# there is no key that signs the UKIs: in a chroot it is not made, and
+# a key that does not open is not replaced
 uki_keys()
 {
 	uki_selected || return 0
 
+	# The key does not open after a clear of the TPM2, on another
+	# machine, or without /var/lib/systemd/credential.secret.  A new key
+	# needs a new enrollment in MOK, so a person decides it.  Until then,
+	# the entries have the kernel and the initrd
+	if [ -e "$credstore/secureboot-private-key.pem" ] && \
+	   ! private_key secureboot-private-key.pem > /dev/null 2>&1; then
+		warn "The key that signs the UKIs and their addons does not open.  Run 'sdbootutil update-mok' to make a new one.  Until then, new entries have the kernel and the initrd"
+		return 1
+	fi
+
 	if [ ! -e "$credstore/secureboot-private-key.pem" ] || [ ! -e "$secureboot_certificate" ]; then
+		# An image build, an installer or combustion run in a chroot.
+		# A key made there would be in every copy of the image.  So
+		# the key is made at boot, by sdbootutil-sync-mok.service (see
+		# `uki_key_sync`).  Until then, the entries have the kernel
+		# and the initrd
+		if foreign_system; then
+			info "The key that signs the UKIs is made at the next boot"
+			systemctl --quiet enable sdbootutil-sync-mok.service 2> /dev/null || :
+			return 1
+		fi
 		info "Making the Secure Boot key that signs the UKIs"
 		# The date tells two keys apart, for example in MokManager.  A
 		# common name has at most 64 characters, also with a long host name
@@ -1289,7 +1316,7 @@ install_mok()
 		echo "Secure Boot is disabled in the firmware: the UKIs boot without MOK" >&2
 		return 0
 	fi
-	uki_keys
+	uki_keys || err "There is no key that signs the UKIs"
 	if [ "$(mok_state)" = "enrolled" ]; then
 		echo "The certificate of the UKIs is already enrolled in MOK" >&2
 	else
@@ -1403,12 +1430,35 @@ uki_rotation_text()
 update_mok()
 {
 	uki_selected || err "The UKIs are not selected (UKI in /etc/sysconfig/bootloader), so there is no key to change"
-	if ! is_secure_boot; then
+	# A key that does not open is replaced in any state (see `uki_keys`)
+	local key_lost=
+	[ ! -e "$credstore/secureboot-private-key.pem" ] || \
+		private_key secureboot-private-key.pem > /dev/null 2>&1 || key_lost=1
+	if ! is_secure_boot && [ -z "$key_lost" ]; then
 		echo "Secure Boot is disabled in the firmware: the UKIs boot without MOK" >&2
 		return 0
 	fi
-	if [ -e "$secureboot_certificate_old" ]; then
+	if [ -e "$secureboot_certificate_old" ] && [ -z "$key_lost" ]; then
 		echo "A change of the key is going on: $(uki_rotation_text)" >&2
+		return 0
+	fi
+	# `uki_keys` makes no key in a chroot.  Check it before the current
+	# key goes
+	! foreign_system || err "The key that signs the UKIs is changed on the running system, not in a chroot"
+	# Without Secure Boot, or before MOK has the certificate, there is
+	# nothing to keep.  This is also the case for a lost key during a
+	# change of the key: the old certificate stays
+	if [ -n "$key_lost" ] && { ! is_secure_boot || [ -e "$secureboot_certificate_old" ] || [ "$(mok_state)" != "enrolled" ]; }; then
+		rm -f "$secureboot_certificate" "$credstore/secureboot-private-key.pem" "$mok_resigned" /var/lib/sdbootutil/mok-import
+		uki_keys || err "There is no key that signs the UKIs"
+		# The entries became the kernel and the initrd when the key did
+		# not open.  Without Secure Boot, they are UKIs again now.  With
+		# Secure Boot, after MokManager (see `uki_key_sync`)
+		if is_secure_boot; then
+			mok_enroll one-time
+		else
+			install_all_kernels "$root_snapshot"
+		fi
 		return 0
 	fi
 	[ "$(mok_state)" = "enrolled" ] || \
@@ -1418,7 +1468,7 @@ update_mok()
 	# `mok_enroll`)
 	mv "$secureboot_certificate" "$secureboot_certificate_old"
 	rm -f "$credstore/secureboot-private-key.pem" "$mok_resigned" /var/lib/sdbootutil/mok-import
-	uki_keys
+	uki_keys || err "There is no key that signs the UKIs"
 	mok_enroll one-time
 	echo "Then run 'sdbootutil remove-mok' to delete the old certificate" >&2
 }
@@ -1452,10 +1502,12 @@ remove_mok()
 }
 
 # Bring the key that signs the UKIs and MOK in line, at boot: go on with
-# a rotation.  Nothing here asks for a password: the deletion of the old
-# certificate is `remove-mok`, run by a person, as its password must not
-# go to the journal.  sdbootutil-sync-mok.service runs it at boot.  The
-# unit is enabled when there is work for the next boot (see
+# a rotation, or set up the UKIs of a new system.  Nothing here prints a
+# password: the import uses the MOK password or the root password (see
+# `mok_request`), and the deletion of the old certificate is
+# `remove-mok`, run by a person, as its password must not go to the
+# journal.  sdbootutil-sync-mok.service runs it at boot.  The unit is
+# enabled when there is work for the next boot (see `uki_keys` and
 # `mok_enroll`), and it disables itself when there is none left
 uki_key_sync()
 {
@@ -1475,10 +1527,30 @@ uki_key_sync()
 			rm -f "$secureboot_certificate_old" "$mok_resigned"
 			echo "The change of the key that signs the UKIs is finished" >&2
 		fi
+	elif [ "$uki_config" = "local" ] || [ "$uki_config" = "yes" ]; then
+		# A new system.  The key is made here, and not in the image
+		# (see `uki_keys`).  Once its certificate is enrolled, or
+		# without Secure Boot, the entries of this snapshot become
+		# UKIs.  A key that does not open waits for `update-mok`.  The
+		# configured mode is the goal, also when the TPM2 slots are for
+		# another one (see `settle_uki_mode`)
+		local slots="${UKI:-}" UKI="$uki_config"
+		uki_keys || return 0
+		if is_secure_boot && [ "$(mok_state)" != "enrolled" ]; then
+			mok_enroll
+		elif [ "$slots" != "$UKI" ]; then
+			echo "The UKIs can boot now, but the TPM2 slots are for UKI=\"$slots\".  Run 'sdbootutil enroll --method tpm2' to make the slots and the entries for UKI=\"$UKI\"" >&2
+		elif [ -z "$(bootctl list --json=short 2> /dev/null | jq -r 'first(.[] | select(.isDefault)) | .uki // empty')" ]; then
+			echo "Making the UKI entries" >&2
+			install_all_kernels "$root_snapshot"
+		fi
 	fi
-	# The work left: a rotation
-	[ -e "$secureboot_certificate_old" ] || \
+	# The work left: a rotation, or a certificate that MokManager did
+	# not enroll yet
+	if [ ! -e "$secureboot_certificate_old" ] && \
+	   ! { uki_selected && is_secure_boot && [ "$(mok_state)" != "enrolled" ]; }; then
 		systemctl --quiet disable sdbootutil-sync-mok.service 2> /dev/null || :
+	fi
 }
 
 reset_rollback()
@@ -3235,7 +3307,8 @@ update_dps_addon()
 		return 0
 	fi
 
-	uki_keys
+	# Without a key there are no UKI entries yet, so no addon
+	uki_keys || return 0
 	[ -n "$dps" ] || cmdline="root=$(get_rootfs)"
 	crypttab_cpio "$tmpdir/dps.cpio" "$lines"
 	# The same content and the same key make the same file.  So when
@@ -3680,10 +3753,10 @@ install_kernel()
 	update_dps_addon
 
 	# A UKI entry is made only when the UKI can boot.  With Secure
-	# Boot, its certificate has to be in MOK first.  Until then, the
-	# entry has the kernel and the initrd
-	if uki_selected; then
-		uki_keys
+	# Boot, its certificate has to be in MOK first.  In a chroot, the key
+	# is made at the next boot.  Until then, the entry has the kernel and
+	# the initrd
+	if uki_selected && uki_keys; then
 		if is_secure_boot && [ "$(mok_state)" != "enrolled" ]; then
 			mok_enroll
 		elif [ "$UKI" = "local" ]; then
@@ -8805,21 +8878,33 @@ enroll()
 			;;
 	esac
 
-	# The new TPM2 slots are made for the UKI mode of the configuration.
-	# So from here on that mode is in effect, and the entries are written
-	# again when the mode changes.  The key of the signed PCR 11 policy of
-	# UKI="local" needs "tpm2-device" in /etc/crypttab, added above
+	# The new TPM2 slots are made for the UKI mode of the configuration,
+	# when the UKIs can boot.  So from here on that mode is in effect, and
+	# the entries are written again when the mode changes.  The key of the
+	# signed PCR 11 policy of UKI="local" needs "tpm2-device" in
+	# /etc/crypttab, added above
 	local tpm2="" mode_changed=""
 	case "$arg_method" in
 		tpm2|tpm2+pin) tpm2=1 ;;
 	esac
 	if [ -n "$tpm2" ]; then
-		if [ "${UKI:-}" != "$uki_config" ]; then
+		local slots="${UKI:-}"
+		UKI="$uki_config"
+		# The slots are for the entries written below.  These are UKIs
+		# only when the UKIs can boot now (see `install_kernel`).  In a
+		# chroot there is no key yet.  With Secure Boot, MOK needs the
+		# certificate first.  Until then, the entries and the slots are
+		# for the kernel and the initrd, and `uki_key_sync` says when the
+		# UKIs can boot
+		uki_keys || UKI=""
+		if uki_selected && is_secure_boot && [ "$(mok_state)" != "enrolled" ]; then
+			mok_enroll
+			UKI=""
+		fi
+		if [ "${UKI:-}" != "$slots" ]; then
 			mode_changed=1
 			restore_uki=1
 		fi
-		UKI="$uki_config"
-		uki_keys
 	fi
 
 	# If /etc/crypttab changed (this is expected), a new initrd is needed.
