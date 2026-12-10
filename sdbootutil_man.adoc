@@ -394,6 +394,22 @@ machine.  It then switches the entries to UKIs once the certificate is
 enrolled (see *sync-mok*).  When the TPM2 was enrolled in the chroot,
 run *enroll* again at that point instead.
 
+To control the keys, for example on many machines, give them to
+sdbootutil before it makes its own.  Combustion runs on the machine,
+so it can store them:
+
+----
+systemd-creds encrypt --name=secureboot-private-key.pem key.pem \
+    /etc/credstore.encrypted/secureboot-private-key.pem
+cp certificate.pem /etc/kernel/secureboot-certificate.pem
+----
+
+With FDE, the key that signs the PCR 11 policy is stored in the same
+way, as _tpm2-pcr-initrd-private-key.pem_, with its public key in
+_/etc/systemd/tpm2-pcr-initrd-public-key.pem_.  sdbootutil makes only
+the keys that are missing.  It still imports the certificate in MOK
+when it is not enrolled yet.
+
 The keys of sdbootutil are kept by *systemd-creds*, encrypted with the
 TPM2 and the host key in _/var/lib/systemd/credential.secret_.  The
 TPM2 part is not bound to the boot, so only the host key protects them,
