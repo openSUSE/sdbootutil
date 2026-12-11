@@ -3560,6 +3560,84 @@ t_pcrlock_unlockable()
 	done
 }
 
+# The EFI boot entries of hana02 (bsc#1294596).  The ESP is 67a96c82.
+# Boot0002 is stale.  Boot0003 is from the firmware.  Boot0004 is from
+# the shim fallback.  Boot0005 is not active.
+hana02_efibootmgr()
+{
+	cat <<'EOF'
+BootCurrent: 0003
+BootOrder: 0002,0001,0000,0003,0004
+Boot0000* Integrated NIC 1 Port 1 Partition 1	VenHw(3a191845-5f86-4e78-8fce-c4cff59f9daa)
+Boot0001* sles-secureboot	HD(1,GPT,fe3d7f67-16a0-43c3-af69-fb4402b9951b,0x800,0x100000)/File(\EFI\sles\shim.efi)
+Boot0002* SLES Boot Manager (systemd-boot)	HD(1,GPT,840786e8-5fa4-490e-8c01-5d380ee5492f,0x800,0x200000)/File(\EFI\systemd\shim.efi)
+Boot0003* EFI Fixed Disk Boot Device 1	PciRoot(0x7)/Pci(0x0,0x0)/Pci(0x0,0x0)/SCSI(0,0)/HD(1,GPT,67a96c82-d681-4d0f-bfc3-f31f7a144629,0x800,0x200000)
+Boot0004* SLES Boot Manager	HD(1,GPT,67a96c82-d681-4d0f-bfc3-f31f7a144629,0x800,0x200000)/File(\EFI\systemd\shim.efi)
+Boot0005  SLES Boot Manager (grub2-bls)	HD(1,GPT,67a96c82-d681-4d0f-bfc3-f31f7a144629,0x800,0x200000)/File(\EFI\opensuse\shim.efi)
+MirroredPercentageAbove4G: 0.00
+MirrorMemoryBelow4GB: false
+EOF
+}
+
+# The boot entry is found by its device path, not by its label
+# shellcheck disable=SC2329  # called by the sourced library
+t_efi_boot_entry_id()
+{
+	load
+	local t_esp=67a96c82-d681-4d0f-bfc3-f31f7a144629
+	local t_stale=840786e8-5fa4-490e-8c01-5d380ee5492f
+	local t_entries=hana02_efibootmgr
+	local strict_vars="t_entries"
+	efibootmgr() { "$t_entries"; }
+
+	is "other label" 0004 "$(strict efi_boot_entry_id 1 "$t_esp" gpt /EFI/systemd/shim.efi)"
+	is "stale entry" 0002 "$(strict efi_boot_entry_id 1 "$t_stale" gpt /EFI/systemd/shim.efi)"
+	is "upper case" 0004 "$(strict efi_boot_entry_id 1 "${t_esp^^}" gpt /EFI/SYSTEMD/SHIM.EFI)"
+	is "inactive" "" "$(strict efi_boot_entry_id 1 "$t_esp" gpt /EFI/opensuse/shim.efi)"
+	is "other partition" "" "$(strict efi_boot_entry_id 2 "$t_esp" gpt /EFI/systemd/shim.efi)"
+	is "other loader" "" "$(strict efi_boot_entry_id 1 "$t_esp" gpt /EFI/systemd/systemd-bootx64.efi)"
+	# On MBR only the partition number is compared
+	is "MBR" 0002 "$(strict efi_boot_entry_id 1 050c2668-01 dos /EFI/systemd/shim.efi)"
+	# An unknown PARTUUID is not compared
+	is "no PARTUUID" 0002 "$(strict efi_boot_entry_id 1 - gpt /EFI/systemd/shim.efi)"
+
+	# The stale entry alone is not ours
+	hana02_without_ours() { hana02_efibootmgr | grep -v '^Boot000[45]'; }
+	t_entries=hana02_without_ours
+	strict efi_boot_entry_id 1 "$t_esp" gpt /EFI/systemd/shim.efi > /dev/null && fail "the stale entry is taken as ours"
+	return 0
+}
+
+# The fields of the ESP, not of the partition before it
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_esp_root_drive_partno_dseq()
+{
+	load
+	local esp_root=/boot devicefile="$workdir/devices.json"
+	local strict_vars="esp_root devicefile"
+	findmnt() { echo /dev/sdh2; }
+	lsblk()
+	{
+		cat <<'EOF'
+{"blockdevices": [
+  {"name": "sda", "pkname": null, "partn": null, "disk-seq": 2, "partuuid": null, "pttype": null},
+  {"name": "sdh", "pkname": null, "partn": null, "disk-seq": 9, "partuuid": null, "pttype": "gpt",
+   "children": [
+     {"name": "sdh1", "pkname": "sdh", "partn": 1, "disk-seq": 9, "partuuid": "b3ee645a-0a10-4789-b668-976362d6471f", "pttype": "dos"},
+     {"name": "sdh2", "pkname": "sdh", "partn": 2, "disk-seq": 9, "partuuid": "67a96c82-d681-4d0f-bfc3-f31f7a144629", "pttype": "gpt"}
+   ]}
+]}
+EOF
+	}
+	is "ESP" "/dev/sdh 2 7 67a96c82-d681-4d0f-bfc3-f31f7a144629 gpt" "$(strict esp_root_drive_partno_dseq)"
+
+	# Unknown values are "-"
+	findmnt() { echo /dev/sdh1; }
+	lsblk() { echo '{"blockdevices": [{"name": "sdh", "pkname": null, "disk-seq": 9, "children": [{"name": "sdh1", "pkname": "sdh", "partn": 1, "disk-seq": 9, "partuuid": null, "pttype": null}]}]}'; }
+	is "unknown" "/dev/sdh 1 0 - -" "$(strict esp_root_drive_partno_dseq)"
+	return 0
+}
+
 ####### the runner #######
 
 run_case()
@@ -3747,6 +3825,8 @@ done <<-'EOF'
 	t_stage_initrd_twice        stage_initrd stages the initrd of the package for every kernel
 	t_pending_initrds_size      pending_initrds_size counts the initrd behind a link, not one in the ESP
 	t_pcrlock_unlockable        pcrlock_unlockable names every category that systemd-pcrlock removes via varlink
+	t_efi_boot_entry_id         the boot entry is found by its device path, not by its label
+	t_esp_root_drive_partno_dseq the partition, PARTUUID and table type of the ESP
 EOF
 
 echo
