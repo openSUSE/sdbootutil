@@ -1878,6 +1878,10 @@ get_rootfs()
 			;;
 	esac
 	rootfs_data="${arg_rootfs_data:-$rootfs_data}"
+	# In a chroot, "/" can be a directory and not a mount point.  Then
+	# there is no file system to name.  An entry with an empty "root="
+	# does not boot
+	[ -n "$rootfs_data" ] || err "Cannot find the file system of /.  Is / a mount point?"
 
 	if [ "$ROOTFS" = "device" ]; then
 		echo "$rootfs_data"
@@ -1920,7 +1924,7 @@ sedrootflags()
 {
 	local subvol="$1"
 	local root_param
-	root_param="$(get_rootfs)"
+	root_param="$(get_rootfs)" || return
 
 	# The sed expressions do this:
 	# - Delete everything before BOOT_IMAGE= and initrd=
@@ -3265,7 +3269,7 @@ kernel_cmdline()
 create_boot_options()
 {
 	local subvol="$1" boot_options
-	boot_options="$(kernel_cmdline "$subvol" | sedrootflags "$subvol")"
+	boot_options="$(kernel_cmdline "$subvol" | sedrootflags "$subvol")" || return
 	echo "${boot_options# }"
 }
 
@@ -3355,7 +3359,10 @@ update_dps_addon()
 
 	# Without a key there are no UKI entries yet, so no addon
 	uki_keys || return 0
-	[ -n "$dps" ] || cmdline="root=$(get_rootfs)"
+	if [ -z "$dps" ]; then
+		cmdline="$(get_rootfs)" || return
+		cmdline="root=$cmdline"
+	fi
 	crypttab_cpio "$tmpdir/dps.cpio" "$lines"
 	# The same content and the same key make the same file.  So when
 	# the new addon is the same as the one in the ESP, there is

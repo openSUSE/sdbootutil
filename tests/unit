@@ -3288,6 +3288,27 @@ t_dps_addon_crypttab()
 	return 0
 }
 
+# In a chroot, "/" can be a directory and not a mount point.  Then
+# nothing is written with an empty "root=", and DPS is not assumed
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_root_not_mounted()
+{
+	load
+	local n=x out ROOTFS=uuid arg_rootfs_data=""
+	findmnt() { :; }
+	kernel_cmdline() { echo "quiet"; }
+
+	device_number "" n
+	is "device of an empty name" "" "$n"
+	is_same_device "" "" && fail "two empty names are the same device"
+	is "DPS" "no file system is mounted on /" "$(dps_root_problem)"
+
+	out="$(get_rootfs 2>&1)" && fail "a root without a file system"
+	says "error" "$out" "Is / a mount point?"
+	create_boot_options "" > /dev/null 2>&1 && fail "the options of an entry without a root"
+	return 0
+}
+
 # The initrd of a UKI is always made new.  It has no crypttab and no
 # command line of the disks.  Its files come from a fixed path and with
 # a fixed time, because dracut keeps both in the initrd
@@ -5009,6 +5030,7 @@ done <<-'EOF'
 	t_update_dps_addon          the addon of the root follows the discovery, the crypttab, the key and the UKIs
 	t_dps_addon_others          the UKIs of other systems that the addon of the root reaches
 	t_dps_addon_crypttab        the addon of the root is current while it has the crypttab of now
+	t_root_not_mounted          without a mount on /, no empty "root=" and no DPS
 	t_stage_initrd_uki          the initrd of a UKI has no crypttab nor command line of the disks
 	t_install_local_uki_kept    the UKI that reusable_uki finds is linked again, as a copy
 	t_entries_linked            the entries of a snapshot include the ones made by bootctl link
