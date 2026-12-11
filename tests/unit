@@ -1728,7 +1728,7 @@ enroll_setup()
 	systemd-cryptenroll()
 	{
 		if [[ " $* " == *" --tpm2-device=auto "* ]]; then
-			printf '%s\n' "$@" > "$workdir/args"
+			printf '%s\n' "$@" >> "$workdir/args"
 			[ -z "$cryptenroll_fails" ]
 			return
 		fi
@@ -1836,8 +1836,8 @@ t_enroll_uki_late()
 
 # The slots are for UKIs only when the UKIs can boot now.  In a chroot
 # there is no key yet.  With Secure Boot, MOK needs the certificate
-# first, and enroll asks for it.  Until then, the entries and the slot
-# are for the kernel and the initrd
+# first, and enroll asks for it.  Until then, the entries are for the
+# kernel and the initrd, and a second slot is for the UKIs
 # shellcheck disable=SC2329  # called by the sourced library
 t_enroll_uki_not_yet()
 {
@@ -1853,14 +1853,19 @@ t_enroll_uki_not_yet()
 	is_secure_boot() { true; }
 	mok_state() { echo pending; }
 	mok_enroll() { echo mok_enroll >> "$workdir/log"; }
+	: > "$workdir/args"
 	run_enroll || fail "enroll failed before MokManager: $(cat "$workdir/out")"
 	says "imported" "$(cat "$workdir/log")" "mok_enroll"
 	says_not "before MokManager: no UKI entries" "$(cat "$workdir/log")" "install:local"
-	says_not "before MokManager: no signed policy" "$(cat "$workdir/args")" "--tpm2-public-key=$workdir/pcr.pem"
+	is "before MokManager: two slots" 2 "$(grep -c -x -- --tpm2-device=auto "$workdir/args")"
+	is "before MokManager: one wipe" 1 "$(grep -c -x -- --wipe-slot=tpm2 "$workdir/args")"
+	is "before MokManager: one signed slot" 1 "$(grep -c -x -- "--tpm2-public-key=$workdir/pcr.pem" "$workdir/args")"
 	: > "$workdir/log"
+	: > "$workdir/args"
 	mok_state() { echo enrolled; }
 	run_enroll || fail "enroll failed after MokManager: $(cat "$workdir/out")"
 	says "UKI entries" "$(cat "$workdir/log")" "install:local"
+	is "after MokManager: one slot" 1 "$(grep -c -x -- --tpm2-device=auto "$workdir/args")"
 	says "signed policy" "$(cat "$workdir/args")" "--tpm2-public-key=$workdir/pcr.pem"
 }
 # A failed enrollment puts /etc/crypttab back.  It also builds the
@@ -4019,6 +4024,92 @@ t_rebind_uki()
 	rebind_tpm2_slots
 	is "kernel and initrd" "/dev/b /dev/c" "$(sed 's/.* //' "$workdir/enroll" | paste -sd ' ')"
 	says "no signed policy" "$(cat "$workdir/enroll")" "--tpm2-public-key= --tpm2-pcrlock"
+
+	# A late device with the UKIs keeps its slot that is not bound
+	tpm2_slot_binding() { echo bound+plain; }
+	entries_bind_pcr15() { :; }
+	unbound_tpm2_keyslots() { echo 9; }
+	UKI=local; : > "$workdir/enroll"
+	rebind_tpm2_slots 2> /dev/null
+	is "UKI, old slots" "/dev/a /dev/b" "$(sed "s/.* //" "$workdir/enroll" | paste -sd " ")"
+	UKI=""; : > "$workdir/enroll"
+	rebind_tpm2_slots 2> /dev/null
+	is "kernel and initrd, old slots" "/dev/a /dev/b /dev/c" "$(sed "s/.* //" "$workdir/enroll" | paste -sd " ")"
+	return 0
+}
+
+# `enroll_tpm2`: while MOK waits, a slot for the kernel and the initrd, and one for the UKIs
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_enroll_tpm2_pending()
+{
+	pcr15_setup
+	local UKI="" enroll_pending_uki enroll_anchor=/dev/a dev
+	touch /var/lib/systemd/pcrlock.json
+	enroll_unlock_args() { :; }
+	luks_header() { :; }
+	check_enrolled() { :; }
+	systemctl() { :; }
+	read_initrd_crypttab() { :; }
+	in_initrd_crypttab() { [ "$1" = /dev/b ]; }
+	pcr15_slot_value() { echo "v-$1"; }
+	uki_pcr_public_key() { echo "/key-$UKI"; }
+	run_with_secret() { shift 3; echo "$*" >> "$workdir/enroll"; }
+
+	enroll_pending_uki=local; : > "$workdir/enroll"
+	for dev in /dev/a /dev/b /dev/c; do
+		enroll_tpm2 "$dev" pin 2> /dev/null
+	done
+	is "slots" "--wipe-slot=tpm2 --tpm2-device=auto --tpm2-public-key= --tpm2-pcrs=15:sha256=v-/dev/a --tpm2-pcrlock=/var/lib/systemd/pcrlock.json /dev/a
+--tpm2-device=auto --tpm2-public-key=/key-local --tpm2-public-key-pcrs=11 --tpm2-public-key-policyref=initrd --tpm2-pcrs=15:sha256=v-/dev/a --tpm2-pcrlock=/var/lib/systemd/pcrlock.json /dev/a
+--wipe-slot=tpm2 --tpm2-device=auto --tpm2-public-key= --tpm2-pcrs=15:sha256=v-/dev/b --tpm2-pcrlock=/var/lib/systemd/pcrlock.json /dev/b
+--tpm2-device=auto --tpm2-public-key=/key-local --tpm2-public-key-pcrs=11 --tpm2-public-key-policyref=initrd --tpm2-pcrs=15:sha256=v-/dev/b --tpm2-pcrlock=/var/lib/systemd/pcrlock.json /dev/b
+--wipe-slot=tpm2 --tpm2-device=auto --tpm2-public-key= --tpm2-pcrs=15:sha256=v-/dev/c --tpm2-pcrlock=/var/lib/systemd/pcrlock.json /dev/c
+--tpm2-device=auto --tpm2-public-key= --tpm2-pcrlock=/var/lib/systemd/pcrlock.json /dev/c" "$(cat "$workdir/enroll")"
+	is "mode restored" "" "$UKI"
+
+	enroll_pending_uki=""; : > "$workdir/enroll"
+	enroll_tpm2 /dev/b pin 2> /dev/null
+	is "one slot" "1" "$(wc -l < "$workdir/enroll")"
+	return 0
+}
+
+# `drop_type1_tpm2_slots`: after a UKI boot, the slots for the kernel and the initrd go
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_drop_type1_slots()
+{
+	pcr15_setup
+	local UKI measured=1 header_a header_c
+	detect_tracked_devices() { tracked_devices=(/dev/a /dev/c); }
+	measure_anchor() { echo /dev/a; }
+	read_initrd_crypttab() { :; }
+	in_initrd_crypttab() { return 1; }
+	systemd-analyze() { [ -n "$measured" ]; }
+	luks_header() { if [ "$1" = /dev/a ]; then echo "$header_a"; else echo "$header_c"; fi; }
+	systemd-cryptenroll() { echo "$*" >> "$workdir/enroll"; }
+	header_a='{"tokens": {"0": {"type": "systemd-tpm2", "tpm2_pcrlock": true, "tpm2-pcrs": [15], "keyslots": ["1"]},
+			      "1": {"type": "systemd-tpm2", "tpm2_pcrlock": true, "tpm2-pcrs": [15], "tpm2_pubkey": "k", "keyslots": ["2"]},
+			      "2": {"type": "systemd-recovery", "keyslots": ["3"]}}}'
+	header_c='{"tokens": {"0": {"type": "systemd-tpm2", "tpm2_pcrlock": true, "tpm2-pcrs": [15], "keyslots": ["1"]},
+			      "1": {"type": "systemd-tpm2", "tpm2_pcrlock": true, "tpm2-pcrs": [], "keyslots": ["4"]}}}'
+
+	UKI=local; : > "$workdir/enroll"
+	drop_type1_tpm2_slots 2> /dev/null
+	is "UKI boot" "--wipe-slot=1 /dev/a
+--wipe-slot=1 /dev/c" "$(cat "$workdir/enroll")"
+
+	measured=""; : > "$workdir/enroll"
+	drop_type1_tpm2_slots
+	is "kernel and initrd boot" "" "$(cat "$workdir/enroll")"
+
+	measured=1; UKI=""; : > "$workdir/enroll"
+	drop_type1_tpm2_slots
+	is "no UKIs" "" "$(cat "$workdir/enroll")"
+
+	# No slot for the UKIs
+	UKI=local; header_a='{"tokens": {"0": {"type": "systemd-tpm2", "tpm2_pcrlock": true, "tpm2-pcrs": [15], "keyslots": ["1"]}}}'
+	header_c="$header_a"; : > "$workdir/enroll"
+	drop_type1_tpm2_slots
+	is "kept" "" "$(cat "$workdir/enroll")"
 	return 0
 }
 
@@ -4434,6 +4525,8 @@ done <<-'EOF'
 	t_linked_entry_ids          the entries of the UKIs of a kernel, one per variant
 	t_settle_uki_mode           the TPM2 slots decide the UKI mode in effect
 	t_rebind_uki                rebind_tpm2_slots makes the slot that enroll would make
+	t_enroll_tpm2_pending       while MOK waits, enroll_tpm2 makes a slot for the kernel and the initrd, and one for the UKIs
+	t_drop_type1_slots          after a UKI boot, drop_type1_tpm2_slots removes the slots for the kernel and the initrd
 	t_enroll_secret             enroll_secret takes the secret of the method from its sources
 	t_unenroll_device           unenroll_device wipes the slot kind of the method
 	t_gdp_tried_once            get_device_password tries each different candidate once

@@ -8170,7 +8170,11 @@ rebind_tpm2_slots()
 
 	# The old slots are removed once nothing that boots needs them
 	for dev in "${tracked_devices[@]}"; do
-		[ "${bindings["$dev"]}" != "bound+plain" ] || replaced+=("$dev")
+		[ "${bindings["$dev"]}" = "bound+plain" ] || continue
+		# With the UKIs, the slot of a device opened after the initrd is
+		# not bound (see `pcr15_unbound_device`).  It is not an old slot
+		[ "$dev" = "$anchor" ] || read_initrd_crypttab
+		pcr15_unbound_device "$dev" "$anchor" || replaced+=("$dev")
 	done
 	[ "${#replaced[@]}" -gt 0 ] || return 0
 	entries_bind_pcr15 "$(crypttab_field "$anchor" name)" || return 0
@@ -8181,6 +8185,33 @@ rebind_tpm2_slots()
 			systemd-cryptenroll --wipe-slot="$slot" --unlock-tpm2-device=auto "$dev" < /dev/null || \
 				warn "Failed to remove the TPM2 slot $slot of $dev"
 		done
+	done
+}
+
+# While MOK waits for the certificate, `enroll` makes two TPM2 slots per
+# device: one for the kernel and the initrd, and one for the UKIs.
+# After a UKI boot, the first one is not needed, so it is removed.  A
+# device without a slot for the UKIs keeps its slots
+drop_type1_tpm2_slots()
+{
+	uki_selected && systemd-analyze condition 'ConditionSecurity=measured-os' &> /dev/null || return 0
+	detect_tracked_devices || return 0
+
+	local anchor dev uki slots
+	anchor="$(measure_anchor)" || anchor=""
+	read_initrd_crypttab
+	for dev in "${tracked_devices[@]}"; do
+		# The slot that `enroll_tpm2` makes for the UKIs
+		uki=signed
+		! pcr15_unbound_device "$dev" "$anchor" || uki='(bound | not)'
+		slots="$(luks_header "$dev" | jq -r "$jq_tpm2_token_defs"'
+			[.tokens[] | select(pcrlock)] | select(any('"$uki"'))
+			| [.[] | select('"$uki"' | not) | .keyslots[]] | join(",")')"
+		[ -n "$slots" ] || continue
+		info "Removing the TPM2 slots $slots of $dev, made for the kernel and the initrd"
+		# Removing a slot does not need to open the device
+		systemd-cryptenroll --wipe-slot="$slots" "$dev" < /dev/null || \
+			warn "Failed to remove the TPM2 slots $slots of $dev"
 	done
 }
 
@@ -8617,36 +8648,47 @@ enroll_tpm2()
 
 	enroll_unlock_args "$dev" || return 1
 
-	local pcr_oracle_key public_key_args late=
-	! pcr15_unbound_device "$dev" "$enroll_anchor" || late=1
-	uki_public_key_args public_key_args "$dev" "$enroll_anchor" || \
-		err "No public key for the signed PCR 11 policy of the UKIs"
-	[ "${public_key_args[0]}" != "--tpm2-public-key=" ] || ! pcr_oracle_key="$(pcr_oracle_public_key)" || \
-		warn "Ignoring $pcr_oracle_key for the enrollment. Remove it, and the private key, if pcr-oracle is not used anymore"
-
-	local value
-	if [ -n "$enroll_anchor" ] && [ -n "$late" ]; then
-		info "The TPM2 slot of $dev is not bound to PCR 15: with the UKIs it opens after the initrd"
-	elif [ -n "$enroll_anchor" ]; then
-		if value="$(pcr15_slot_value "$dev" "$enroll_anchor")"; then
-			extra_args+=("--tpm2-pcrs=15:sha256=$value")
-		else
-			info "The TPM2 slot of $dev is not bound to the initrd yet: the anchor $enroll_anchor was not measured in this boot"
-		fi
-	fi
-
 	local header
 	header="$(luks_header "$dev")"
 
-	# Only PCR 15, when bound, is stored in the LUKS2 header.  The other
-	# PCRs are in the pcrlock policy
-	run_with_secret NEWPIN "$pin_name" systemd-cryptenroll \
-	       --wipe-slot=tpm2 \
-	       --tpm2-device=auto \
-	       "${public_key_args[@]}" \
-	       "${extra_args[@]}" \
-	       --tpm2-pcrlock=/var/lib/systemd/pcrlock.json \
-	       "$dev" || return 1
+	# One slot for the mode in effect.  While MOK waits for the
+	# certificate, one more slot for the UKIs (see `enroll`).  The first
+	# slot replaces the old ones
+	local modes=("${UKI:-}") mode wipe=(--wipe-slot=tpm2)
+	local UKI="${UKI:-}"
+	[ -z "$enroll_pending_uki" ] || modes+=("$enroll_pending_uki")
+	for mode in "${modes[@]}"; do
+		UKI="$mode"
+		[ "${#wipe[@]}" -gt 0 ] || info "Enrolling one more TPM2 slot, for the UKIs: $dev"
+		local pcr_oracle_key public_key_args args=("${extra_args[@]}") late=
+		! pcr15_unbound_device "$dev" "$enroll_anchor" || late=1
+		uki_public_key_args public_key_args "$dev" "$enroll_anchor" || \
+			err "No public key for the signed PCR 11 policy of the UKIs"
+		[ "${public_key_args[0]}" != "--tpm2-public-key=" ] || ! pcr_oracle_key="$(pcr_oracle_public_key)" || \
+			warn "Ignoring $pcr_oracle_key for the enrollment. Remove it, and the private key, if pcr-oracle is not used anymore"
+
+		local value
+		if [ -n "$enroll_anchor" ] && [ -n "$late" ]; then
+			info "The TPM2 slot of $dev is not bound to PCR 15: with the UKIs it opens after the initrd"
+		elif [ -n "$enroll_anchor" ]; then
+			if value="$(pcr15_slot_value "$dev" "$enroll_anchor")"; then
+				args+=("--tpm2-pcrs=15:sha256=$value")
+			else
+				info "The TPM2 slot of $dev is not bound to the initrd yet: the anchor $enroll_anchor was not measured in this boot"
+			fi
+		fi
+
+		# Only PCR 15, when bound, is stored in the LUKS2 header.  The
+		# other PCRs are in the pcrlock policy
+		run_with_secret NEWPIN "$pin_name" systemd-cryptenroll \
+		       "${wipe[@]}" \
+		       --tpm2-device=auto \
+		       "${public_key_args[@]}" \
+		       "${args[@]}" \
+		       --tpm2-pcrlock=/var/lib/systemd/pcrlock.json \
+		       "$dev" || return 1
+		wipe=()
+	done
 	check_enrolled "$dev" "tpm2" "$header" || return 1
 
 	# Some PCR predictions do not match the current system state, so they
@@ -8901,6 +8943,8 @@ enroll_secret()
 # sets it.  It is empty with --no-measure-pcr, or without an encrypted
 # root
 enroll_anchor=
+# The UKI mode that waits for MOK, for `enroll_tpm2`.  `enroll` sets it
+enroll_pending_uki=
 enroll()
 {
 	[ -e /etc/crypttab ] || { info "/etc/crypttab not found. No encrypted devices?"; return 0; }
@@ -8957,12 +9001,14 @@ enroll()
 		# The slots are for the entries written below.  These are UKIs
 		# only when the UKIs can boot now (see `install_kernel`).  In a
 		# chroot there is no key yet.  With Secure Boot, MOK needs the
-		# certificate first.  Until then, the entries and the slots are
-		# for the kernel and the initrd, and `uki_key_sync` says when the
-		# UKIs can boot
+		# certificate first.  Until then, the entries are for the kernel
+		# and the initrd.  Each device gets a slot for them, and a slot
+		# for the UKIs, so no password is needed once MOK has the
+		# certificate (see `uki_key_sync`)
 		uki_keys || UKI=""
 		if uki_selected && is_secure_boot && [ "$(mok_state)" != "enrolled" ]; then
 			mok_enroll
+			enroll_pending_uki="$UKI"
 			UKI=""
 		fi
 		if [ "${UKI:-}" != "$slots" ]; then
@@ -9333,8 +9379,9 @@ status_device()
 		read_initrd_crypttab
 		[ "$(device_stage "$dev" "$anchor")" != late ] || bound="opens it after the initrd, also on the running system"
 	fi
-	# See `pcr15_unbound_device`
-	if [ "$binding" = "plain" ] && uki_selected && [ -n "$anchor" ]; then
+	# See `pcr15_unbound_device`.  While MOK waits, the slot for the kernel
+	# and the initrd is there too (see `drop_type1_tpm2_slots`)
+	if { [ "$binding" = "plain" ] || [ "$binding" = "bound+plain" ]; } && uki_selected && [ -n "$anchor" ]; then
 		read_initrd_crypttab
 		! pcr15_unbound_device "$dev" "$anchor" || binding=late
 	fi
@@ -10674,5 +10721,5 @@ esac
 [ -z "$cleanup_pending" ] || bootctl_cleanup
 
 [ -z "$update_predictions" ] || [ -n "$arg_disable_predictions" ] || {
-	generate_tpm2_predictions && rebind_tpm2_slots
+	generate_tpm2_predictions && rebind_tpm2_slots && drop_type1_tpm2_slots
 }
