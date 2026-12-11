@@ -3357,6 +3357,62 @@ t_uki_rotation_text()
 	return 0
 }
 
+# The PCR 7 event of the UKI certificate, as measured on a guest
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_uki_signer_changed()
+{
+	load
+	local secureboot_certificate="$workdir/us-cert.pem" t_uki=uki.efi
+	cat > "$secureboot_certificate" <<'CERT'
+-----BEGIN CERTIFICATE-----
+MIIFcDCCA1igAwIBAgIUbe2h2t/lQyai6SK4Z0kLXbROOpIwDQYJKoZIhvcNAQEL
+BQAwPTE7MDkGA1UEAwwyU2VjdXJlQm9vdCBrZXkgMjAyNi0xMi0xMCBvbiBsb2Nh
+bGhvc3QubG9jYWxkb21haW4wHhcNMjYxMjEwMjEyMTEzWhcNMzYxMjA3MjEyMTEz
+WjA9MTswOQYDVQQDDDJTZWN1cmVCb290IGtleSAyMDI2LTEyLTEwIG9uIGxvY2Fs
+aG9zdC5sb2NhbGRvbWFpbjCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIB
+AMN9k+WfU40wrlAkZNxFKlqDFrzJgg/HTtfgw35zuV1PUTpmdQxW0Ig+ORzjpQFs
+q5UunPthv8mVziNvPhu7coLPk1bfJGckAh70eE3Lv8mDx3o2Q/t63mg41h4EL5YE
+GHrkyD+yaul8aNB5qYP41oMulseXNEPdno/mUBOhitMx7zXLel7b6nSivuiVuCTk
+XxYOZs+wjpjsJ366qQstb0NzC3f0xFmRzkSXXm/JPd0ijPeUNcF0wuxoEByJSBeg
+cZB3myomfSgIfjJwz4mJCOoTCXTpfbZWj0kakI1L09a2eZe54YB/poiEvx6SFhQf
+1c7KiKOeeVB9AA79PWTHiIUQ24YtX0YLaxXlB7J0ZFDgZnGt5/9lpWp/2vWfxkUI
+cz/sPNLQCIGRuqqVIgSEPhVXdrqflPe5MnOOiAcuo2H5YlD4Vxr7sEwzLoI6vhMj
+215O4/boBaKCdZ9zRV7/9oNh1ZD3vzYrHMELuxTHd+AgbYGpCwokq3pcqtrD+V8f
+N+w18GUtlp9SCpx3woPfwgAdaZeOgSG2JOWcDrM+o4Xoc6FEhi+7iasOYUka1VFQ
+MKU3bkIDMoAVT9C9nrtGFogHq1uOGvdufuFt2NGYrL/hjA5ZBL3T0SlEC6xzzaPL
+ZIB1HKjUv79CKddtWRBAP8pzzXrUDz6XbKmbodD4Qi87AgMBAAGjaDBmMB0GA1Ud
+DgQWBBSRlbBTDuqiQPJiA6ZIPBxcgIvOMDAfBgNVHSMEGDAWgBSRlbBTDuqiQPJi
+A6ZIPBxcgIvOMDAPBgNVHRMBAf8EBTADAQH/MBMGA1UdJQQMMAoGCCsGAQUFBwMD
+MA0GCSqGSIb3DQEBCwUAA4ICAQA1CCxm5c6qDxZDpdbylS1EtFu68xRgCzKXuv9h
+eoM32IhlT0BTpgdJ2cm7bsmTxJfhhVf4tAeVbRgl8mQsKi1TGt/mtE5URVi68Obg
+qWqkW/4NTpFlB4PltY76p7CRZtRXK7HAAngu+WlkbzSxuKEa97xWgIj+ovfbPSQ6
+kwTJsWNWJZ89N0WdrNEdKz2rndy88cjhTQm9Oplx6TUN6328ir3dJR4QmXY7G6mJ
+kswnKG9tCpdP0l6z6Wsr8Db/e+K47ITbEke+aifFR97K9pM8Dhz31mBBsaz5OzQM
+9BHsXcM8zzBi5pIv5tdwj6T9nMIxQLgzgAK5jWh/o63vT1MZ3UIZKwnmVpnU/uLp
+TCN1Bdp8TEnNkqhEnVwL0C/Iaqm9+uwIfBPdmwLpK01yX22j6/jRD3NDd+n9Sa9I
+eIJJCyisXE2bvbt/oM2h/J382FwL8BIsMb5oy8DvcHsrKSedvWVRlH9kiAbriRP5
+0yzzjbzM3N1ZdgF9RQcLOfp/C2gk686wHRm1prkTFjsJEVML4KWDF5Icok1QJbDe
+XbAVt9bvXN5mg1tHe2b96/WYvwUVRe5c8OLq5MlqZZs111DDAakBnX7lf4g3OflQ
+5JwPHVsquGSGpsWMbBj5j+/k6OibsgJZdju/03hvOcc/iSyr9282hkjKE73Dk8FX
+zfQH+A==
+-----END CERTIFICATE-----
+CERT
+	is_secure_boot() { true; }
+	parse_eventlog() { :; }
+	bootctl() { echo "[{\"isDefault\": true${t_uki:+, \"uki\": \"$t_uki\"}}]"; }
+	declare -gA eventlog=(["none"]=1)
+	uki_signer_changed || fail "a certificate not in the event log is new"
+	eventlog["1127e1da9cb649284d726ac1b94b964d07603ecc8d977da7020e66ef185c1182"]=1
+	! uki_signer_changed || fail "the certificate is in the event log"
+	unset 'eventlog[1127e1da9cb649284d726ac1b94b964d07603ecc8d977da7020e66ef185c1182]'
+	t_uki=""
+	! uki_signer_changed || fail "the default entry is not a UKI"
+	t_uki=uki.efi
+	is_secure_boot() { false; }
+	! uki_signer_changed || fail "Secure Boot is off"
+	return 0
+}
+
 # `resign_all_ukis` installs only the kernels that have a UKI entry
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_resign_all_ukis()
@@ -4354,6 +4410,7 @@ done <<-'EOF'
 	t_uki_keys_chroot           uki_keys makes no key in a chroot, and enables the boot service
 	t_uki_key_setup             uki_key_sync sets up the UKIs of a new system, once the certificate is enrolled; with slots for another mode it says to enroll
 	t_uki_rotation_text         uki_rotation_text names each step of a rotation, also a dropped request
+	t_uki_signer_changed        uki_signer_changed finds the PCR 7 event of the UKI certificate in the event log
 	t_resign_all_ukis           resign_all_ukis installs only the kernels that have a UKI entry
 	t_resign_uki                resign_uki builds the UKI again from its own sections, once per run
 	t_set_default_unknown       set_default_entry refuses an entry that is not there

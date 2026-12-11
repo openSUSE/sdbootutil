@@ -175,7 +175,9 @@ or fails.  At the first boot after the enrollment,
 *sdbootutil-sync-mok.service* runs *sync-mok*.  The next key becomes
 the current one, and the certificate of the current key becomes the
 old one.  Then it signs the UKIs and the addons of the entries of
-every snapshot with the new key.  Then *remove-mok* deletes the old
+every snapshot with the new key.  shim measures the new certificate
+in PCR 7, so the TPM2 policy leaves PCR 7 out until the next boot.
+Then *remove-mok* deletes the old
 certificate.  *list-mok* and
 *status* say where the change is.  Running it again says where the change
 is.  Use it also when the key does not open anymore: after a clear of
