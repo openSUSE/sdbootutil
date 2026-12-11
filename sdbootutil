@@ -791,7 +791,9 @@ dps_root_problem()
 {
 	local dev fstype
 	read -r dev fstype < <(findmnt -n -v -o SOURCE,FSTYPE /)
-	if [ "$fstype" = "btrfs" ] && [ "$(btrfs filesystem show --raw / 2> /dev/null | grep -c devid)" -gt 1 ]; then
+	if [ -z "$dev" ]; then
+		echo "no file system is mounted on /"
+	elif [ "$fstype" = "btrfs" ] && [ "$(btrfs filesystem show --raw / 2> /dev/null | grep -c devid)" -gt 1 ]; then
 		echo "the root file system is on more than one device"
 	elif ! is_same_device /dev/disk/by-designator/root "$dev"; then
 		if [ -e /dev/disk/by-designator/root-luks ]; then
@@ -8435,6 +8437,12 @@ device_number()
 	local -n dn_number="${2:?}"
 	local dev
 
+	# An empty name cannot be a key of the array.  bash would stop
+	# the shell.  It is no device
+	if [ -z "$name" ]; then
+		dn_number=""
+		return 0
+	fi
 	if [ -z "${device_numbers["$name"]+set}" ]; then
 		dev="$(device_path "$name")"
 		# A name that does not resolve into a block device is not the same
