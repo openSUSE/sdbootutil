@@ -1336,6 +1336,50 @@ certificate_name()
 		sed -n 's/^subject=.*CN=\([^,]*\).*/\1/p'
 }
 
+# The SHA256 fingerprints of the certificates in the signatures of the
+# PE file "$1", one per line, with their chains.  The certificate table
+# is in the data directory 4 of the optional header.  Each entry is a
+# length (4 bytes), 4 more bytes and a PKCS#7, padded to 8 bytes
+pe_signers()
+{
+	local file="$1" pe magic off size end len line pem=""
+	pe="$(od -A n -t u4 -j 60 -N 4 "$file")" || return 0
+	magic="$(od -A n -t u2 -j "$((pe + 24))" -N 2 "$file")"
+	# 0x20b is PE32+, 0x10b is PE32
+	read -r off size < <(od -A n -t u4 -j "$((pe + 24 + (magic == 0x20b ? 112 : 96) + 32))" -N 8 "$file")
+	end=$((off + size))
+	while [ "${off:-0}" -gt 0 ] && [ "$off" -lt "$end" ]; do
+		len="$(od -A n -t u4 -j "$off" -N 4 "$file")"
+		[ "$len" -gt 8 ] || break
+		while IFS= read -r line; do
+			pem+="$line"$'\n'
+			[ "$line" = "-----END CERTIFICATE-----" ] || continue
+			openssl x509 -noout -fingerprint -sha256 <<< "$pem" | cut -d= -f2
+			pem=""
+		done < <(tail -c "+$((off + 9))" "$file" | head -c "$((len - 8))" | \
+			 openssl pkcs7 -inform DER -print_certs 2> /dev/null)
+		off=$(((off + len + 7) / 8 * 8))
+	done
+}
+
+# The UKIs and the addons of the boot entries that the certificate "$1"
+# signs, and the current one does not.  shim refuses such a UKI without
+# "$1" in MOK, and the stub drops such an addon
+signed_only_by()
+{
+	local fp current file signers
+	fp="$(certificate_fingerprint "$1")"
+	current="$(certificate_fingerprint "$secureboot_certificate")"
+	while read -r file; do
+		[ -f "$boot_root$file" ] || continue
+		signers="$(pe_signers "$boot_root$file")"
+		if grep -qxF "$fp" <<< "$signers" && ! grep -qxF "$current" <<< "$signers"; then
+			echo "$file"
+		fi
+	done < <(bootctl list --json=short 2> /dev/null | \
+		jq -r '.[] | (.uki // empty), (.addons[]? | .globalAddon // .localAddon // empty)' | sort -u)
+}
+
 # Make the key that signs the UKIs if it is missing, and import the
 # certificate that MOK needs (see `mok_certificate`)
 install_mok()
@@ -1453,10 +1497,13 @@ uki_rotation_text()
 		return 0
 	fi
 	[ -e "$secureboot_certificate_old" ] || return 0
+	local files
 	if uki_resign_pending; then
 		echo "the UKIs are signed with the new key at the next boot ('sdbootutil sync-mok')"
 	elif mok_deletion_pending "$secureboot_certificate_old"; then
 		echo "the deletion of the old certificate waits for MokManager at the next boot"
+	elif files="$(signed_only_by "$secureboot_certificate_old")" && [ -n "$files" ]; then
+		echo "these files are signed only with the old key: ${files//$'\n'/ }.  Make their entries again with 'sdbootutil add-kernel', or remove them.  Then run 'sdbootutil remove-mok'"
 	else
 		echo "the UKIs are signed with the new key: run 'sdbootutil remove-mok' to delete the old certificate"
 	fi
@@ -1523,6 +1570,10 @@ remove_mok()
 	if uki_resign_pending && [ "$(certificate_fingerprint "$cert")" = "$(certificate_fingerprint "$secureboot_certificate_old")" ]; then
 		err "The UKIs are not signed with the new key yet: $(uki_rotation_text)"
 	fi
+	local files
+	files="$(signed_only_by "$cert")"
+	[ -z "$files" ] || \
+		err "These files are signed only with the certificate \"$name\", so they do not boot without it: ${files//$'\n'/ }.  Make their entries again with 'sdbootutil add-kernel', or remove them"
 	if [ "$(mok_state "$cert")" != "enrolled" ]; then
 		echo "The certificate \"$name\" is not in MOK" >&2
 		return 0

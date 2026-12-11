@@ -195,7 +195,9 @@ the new key simply replaces the old one.
 Delete a certificate from MOK, at the next boot in MokManager.  Without
 _FILE_, the old certificate of an *update-mok*, once the UKIs are
 signed with the new key.  The certificate of the current key is never
-removed.
+removed.  It refuses while a UKI or an addon of a boot entry is
+signed only with the certificate: shim refuses that UKI without it, and
+systemd-stub skips that addon.
 
 *sync-mok*::
 Bring the key and MOK in line, at boot (*sdbootutil-sync-mok.service*

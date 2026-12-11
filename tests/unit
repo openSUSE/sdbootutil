@@ -3074,6 +3074,39 @@ t_addon()
 	return 0
 }
 
+# `signed_only_by` lists the entry files without the current signature
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_signed_only_by()
+{
+	local tool
+	for tool in openssl objcopy objdump /usr/lib/systemd/systemd-sbsign; do
+		command -v "$tool" > /dev/null || skip "$tool is not installed"
+	done
+	[ -e /usr/lib/systemd/boot/efi/addonx64.efi.stub ] || skip "no addon stub"
+	workdir="$(mktemp -d -p "$workdir")"
+	load
+	local tmpdir="$workdir/tmp" firmware_arch=x64 boot_root="$workdir/esp" k
+	local secureboot_certificate="$workdir/old.pem"
+	mkdir -p "$tmpdir" "$boot_root"
+	for k in old new; do
+		openssl req -new -x509 -nodes -newkey rsa:2048 -keyout "$workdir/$k.key" -subj "/CN=$k" \
+			-out "$workdir/$k.pem" 2> /dev/null
+	done
+	private_key() { cat "$workdir/old.key"; }
+	build_addon "o=1" "$boot_root/old.efi"
+	/usr/lib/systemd/systemd-sbsign sign --private-key="$workdir/new.key" --certificate="$workdir/new.pem" \
+		--output="$boot_root/both.efi" "$boot_root/old.efi" > /dev/null 2>&1
+	private_key() { cat "$workdir/new.key"; }
+	secureboot_certificate="$workdir/new.pem"
+	build_addon "o=1" "$boot_root/new.efi"
+	is "two signatures" "$(certificate_fingerprint "$workdir/old.pem")
+$(certificate_fingerprint "$workdir/new.pem")" "$(pe_signers "$boot_root/both.efi")"
+	bootctl() { echo '[{"uki": "/new.efi", "addons": [{"localAddon": "/old.efi"}, {"globalAddon": "/both.efi"}]}, {"linux": "/k", "addons": [{"localAddon": "/gone.efi"}]}]'; }
+	is "signed only by the old key" "/old.efi" "$(signed_only_by "$workdir/old.pem")"
+	is "nothing is signed only by the current key" "" "$(signed_only_by "$workdir/new.pem")"
+	return 0
+}
+
 # `build_uki` makes a signed UKI.  With the PCR key, its .pcrsig is the
 # signature of the exact sections that the UKI carries
 # shellcheck disable=SC2034  # read by the sourced library
@@ -3868,7 +3901,7 @@ t_uki_key_setup()
 t_uki_rotation_text()
 {
 	load
-	local secureboot_certificate="$workdir/rt-cert.pem" secureboot_certificate_old="$workdir/rt-old.pem" t_state t_resign t_pending
+	local secureboot_certificate="$workdir/rt-cert.pem" secureboot_certificate_old="$workdir/rt-old.pem" t_state t_resign t_pending t_files=""
 	local secureboot_certificate_next="$workdir/rt-next.pem"
 	echo current > "$secureboot_certificate"
 	is "no rotation" "" "$(uki_rotation_text)"
@@ -3876,6 +3909,7 @@ t_uki_rotation_text()
 	mok_state() { echo "$t_state"; }
 	uki_resign_pending() { [ -n "$t_resign" ]; }
 	mok_deletion_pending() { [ -n "$t_pending" ]; }
+	signed_only_by() { echo "$t_files"; }
 	t_state=pending
 	says "pending" "$(uki_rotation_text)" "waits to be enrolled in MokManager"
 	t_state=missing
@@ -3890,6 +3924,8 @@ t_uki_rotation_text()
 	says "deletion" "$(uki_rotation_text)" "deletion of the old certificate waits"
 	t_pending=""
 	says "remove" "$(uki_rotation_text)" "run 'sdbootutil remove-mok'"
+	t_files=/a.efi
+	says "files" "$(uki_rotation_text)" "signed only with the old key: /a.efi"
 	return 0
 }
 
@@ -5042,6 +5078,7 @@ done <<-'EOF'
 	t_uki_keys                  uki_keys makes the keys of UKI=local, stored only encrypted
 	t_mok                       mok_enroll imports the UKI certificate once, again after a failed boot, with the MOK, root or one-time password
 	t_addon                     build_addon makes a signed addon with the exact command line, and the initrd when given
+	t_signed_only_by            signed_only_by lists the files of the entries that the current key did not sign; pe_signers reads two signatures
 	t_dracut_crypttab           the lines of /etc/crypttab that dracut puts in a host-only initrd
 	t_crypttab_cpio             the same crypttab gives the same cpio archive
 	t_uki                       build_uki makes a signed UKI whose PCR 11 signature matches its sections
