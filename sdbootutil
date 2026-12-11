@@ -4509,7 +4509,7 @@ find_grub2_bls()
 	local grub2_arch
 	grub2_arch="$(uname -m)"
 	case "$grub2_arch" in
-		i[[3456]]86) grub2_arch=i386 ;;
+		i[3456]86) grub2_arch=i386 ;;
 		x86_64) grub2_arch=x86_64 ;;
 		amd64) grub2_arch=x86_64 ;;
 		sparc) grub2_arch=sparc64 ;;
