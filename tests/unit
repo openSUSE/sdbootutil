@@ -3940,9 +3940,10 @@ CERT
 	uki_signer_changed || fail "a certificate not in the event log is new"
 	eventlog["1127e1da9cb649284d726ac1b94b964d07603ecc8d977da7020e66ef185c1182"]=1
 	! uki_signer_changed || fail "the certificate is in the event log"
-	unset 'eventlog[1127e1da9cb649284d726ac1b94b964d07603ecc8d977da7020e66ef185c1182]'
 	t_uki=""
-	! uki_signer_changed || fail "the default entry is not a UKI"
+	uki_signer_changed || fail "a kernel follows a UKI"
+	unset 'eventlog[1127e1da9cb649284d726ac1b94b964d07603ecc8d977da7020e66ef185c1182]'
+	! uki_signer_changed || fail "a kernel follows a kernel"
 	t_uki=uki.efi
 	is_secure_boot() { false; }
 	! uki_signer_changed || fail "Secure Boot is off"
@@ -5069,7 +5070,7 @@ done <<-'EOF'
 	t_uki_keys_chroot           uki_keys makes no key in a chroot, and enables the boot service
 	t_uki_key_setup             uki_key_sync sets up the UKIs of a new system, once the certificate is enrolled; with slots for another mode it says to enroll
 	t_uki_rotation_text         uki_rotation_text names each step of a rotation, also a dropped request
-	t_uki_signer_changed        uki_signer_changed finds the PCR 7 event of the UKI certificate in the event log
+	t_uki_signer_changed        uki_signer_changed: the next boot measures another certificate into PCR 7, for a UKI or a kernel
 	t_resign_all_ukis           resign_all_ukis installs only the kernels that have a UKI entry
 	t_resign_uki                resign_uki builds the UKI again from its own sections, once per run
 	t_set_default_unknown       set_default_entry refuses an entry that is not there

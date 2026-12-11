@@ -6979,16 +6979,17 @@ shim_changed()
 	[ -e "$dir/generated.pcrlock" ] && [ "${#shifted[@]}" -gt 0 ]
 }
 
-# The default entry is a UKI, and its certificate did not verify
-# anything in this boot.  shim measures it into PCR 7 at the next boot.
-# The event is the MokListRT variable data: the name, and the owner
-# GUID with the certificate
+# shim measures into PCR 7 the certificate that verifies the default
+# entry.  A UKI has our certificate, a kernel the one of shim.  So PCR 7
+# changes when our certificate is the next one and not in this boot, or
+# the other way.  The event is the MokListRT variable data: the name,
+# and the owner GUID with the certificate
 uki_signer_changed()
 {
 	local guid='\x50\xab\x5d\x60\x46\xe0\x00\x43\xab\xb6\x3d\xd8\x10\xdd\x8b\x23'
-	local der="$tmpdir/uki-signer.der" size digest
+	local der="$tmpdir/uki-signer.der" size digest uki
 	is_secure_boot && [ -e "$secureboot_certificate" ] || return 1
-	[ -n "$(bootctl list --json=short 2> /dev/null | jq -r 'first(.[] | select(.isDefault)) | .uki // empty')" ] || return 1
+	uki="$(bootctl list --json=short 2> /dev/null | jq -r 'first(.[] | select(.isDefault)) | .uki // empty')"
 	openssl x509 -in "$secureboot_certificate" -outform DER -out "$der" 2> /dev/null || return 1
 	size="$(( $(stat -c %s "$der") + 16 ))"
 	read -r digest _ < <({
@@ -6998,7 +6999,11 @@ uki_signer_changed()
 		cat "$der"
 	} | sha256sum)
 	parse_eventlog
-	[ -z "${eventlog["$digest"]+_}" ]
+	if [ -n "$uki" ]; then
+		[ -z "${eventlog["$digest"]+_}" ]
+	else
+		[ -n "${eventlog["$digest"]+_}" ]
+	fi
 }
 
 get_final_pcrs()
@@ -7515,13 +7520,14 @@ generate_tpm2_predictions_pcrlock()
 	# the new value is unknown here.  So PCR 7 is left out of this
 	# policy.  `sdbootutil-update-predictions.service` adds it back
 	# on the next boot, when the event log has the measurement
-	# The same for a new key that signs the UKIs (see `uki_signer_changed`)
+	# The same when the default entry has another certificate (see
+	# `uki_signer_changed`)
 	local pcr7_new=""
 	if [[ ",$pcrs," == *",7,"* ]]; then
 		if shim_changed; then
 			pcr7_new="The shim in the ESP is a new one"
 		elif uki_signer_changed; then
-			pcr7_new="The UKIs are signed with a new key"
+			pcr7_new="The default entry has another certificate"
 		fi
 	fi
 	if [ -n "$pcr7_new" ]; then

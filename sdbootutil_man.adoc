@@ -388,7 +388,10 @@ for the kernel and the initrd, and one for the UKIs.  After MokManager,
 first UKI boot, *update-predictions* removes the slot for the kernel
 and the initrd.
 The TPM2 slots are made for one kind of boot entry, and *enroll* makes
-them again for the new one.  It changes the entries of the snapshot
+them again for the new one.  With Secure Boot and *UKI*="local",
+shim measures another certificate in PCR 7 for each kind, so the TPM2
+policy leaves PCR 7 out until the first boot of the new kind.  It
+changes the entries of the snapshot
 that is running.  The entries of the other snapshots keep their old
 kind.  They still boot, but the TPM2 does not open the disks for them,
 so they ask for the password.  To change them, run *add-all-kernels*
