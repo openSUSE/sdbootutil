@@ -2695,10 +2695,11 @@ t_link_uki_addon()
 	make_free_space() { :; }
 	record_esp_file() { :; }
 	bootctl_entries() { :; }
-	bootctl() { echo "$*" > "$workdir/link-args"; echo "sort-key x" > "$boot_root/loader/entries/t-commit_5.5.7.3.5-1-default.conf"; }
+	bootctl() { echo "$*" > "$workdir/link-args"; }
 	link_uki 5 @/.snapshots/5/snapshot 7.3.5-1-default "$workdir/uki.efi" "" "" > /dev/null 2>&1
 	is "addon" "addon[rootflags=subvol=@/.snapshots/5/snapshot]" "$(cat "$workdir/link-addons")"
 	says "linked" "$(cat "$workdir/link-args")" "--extra=$tmpdir/cmdline-"
+	says "sort key" "$(cat "$workdir/link-args")" "--entry-sort-key=s"
 	return 0
 }
 
@@ -4502,7 +4503,7 @@ done <<-'EOF'
 	t_uki                       build_uki makes a signed UKI whose PCR 11 signature matches its sections
 	t_addon_name                the name of the addon changes with the command line and with the key
 	t_uki_addon_cmdline         the command line of the addon of a UKI entry, with and without DPS
-	t_link_uki_addon            link_uki links the addon of the snapshot, without an initrd
+	t_link_uki_addon            link_uki links the addon of the snapshot, without an initrd, with the sort key of the snapshot
 	t_update_dps_addon          the addon of the root follows the discovery, the crypttab, the key and the UKIs
 	t_dps_addon_others          the UKIs of other systems that the addon of the root reaches
 	t_dps_addon_crypttab        the addon of the root is current while it has the crypttab of now

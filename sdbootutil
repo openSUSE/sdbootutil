@@ -3655,10 +3655,12 @@ link_uki()
 	for old in "${boot_root}/loader/entries/${id%.conf}"{.conf,[@+]*.conf}; do
 		[ ! -e "$old" ] || bootctl_entries unlink "$(entry_key "${old##*/}").conf" || :
 	done
+	# Without --entry-sort-key, "link" takes the sort key from the
+	# os-release of the UKI.  That one is the same for every snapshot
 	SYSTEMD_LOG_LEVEL=warning bootctl link "$uki" "${extra[@]}" \
 		--entry-token="literal:$entry_token" --entry-commit="${snapshot:-1}" \
 		--entry-version="${snapshot:+${snapshot}.}$kernel_version${variant:+.$variant}" \
-		--entry-title="$title" ${tries:+--tries-left="$tries"} --keep-free=0 || \
+		--entry-title="$title" --entry-sort-key="$sort_key" ${tries:+--tries-left="$tries"} --keep-free=0 || \
 		err "Cannot link the UKI of $kernel_version"
 
 	# The new files come from here, so they can be part of a policy
@@ -3666,11 +3668,6 @@ link_uki()
 	for f in "${added[@]}"; do
 		record_esp_file "$f"
 	done
-
-	# "link" takes the sort key from the os-release of the UKI.  That
-	# sort key is the same for every snapshot, so it is replaced here
-	entry="$(entry_file "$id")" || err "No entry $id after linking the UKI"
-	sed -i "/^sort-key /d; \$a sort-key $sort_key" "$entry"
 
 	rm -f "$tmpdir"/*.efi
 	cleanup_pending=1
