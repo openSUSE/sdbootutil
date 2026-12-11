@@ -244,6 +244,15 @@ When `--start-trace-code` is used:
 
 ## Common Development Patterns
 
+### Writing Style
+
+Commit messages and code comments are short, in simple language.
+
+- One fact per sentence, in plain words.
+- A commit body has 3-4 short sentences: what was wrong, what changes.
+- A function comment has 3-4 lines.  A test comment has one line.
+- Leave out reasoning that the code or the bug report already shows.
+
 ### Adding New Commands
 
 1. Add command handler function (e.g., `my_command()`)
