@@ -9995,6 +9995,9 @@ status_boot()
 		# key
 		if [ -e "$credstore/secureboot-private-key.pem" ]; then
 			[ -z "$arg_full" ] || status_row "UKI key" "$secureboot_certificate"
+			# The same check as `uki_keys`.  It costs one decryption
+			private_key secureboot-private-key.pem > /dev/null 2>&1 || \
+				status_warning "The key that signs the UKIs and their addons does not open, so new entries have the kernel and the initrd: run 'sdbootutil update-mok' to make a new one"
 			local exposed
 			exposed="$(uki_keys_exposed)"
 			[ -z "$exposed" ] || status_warning "$exposed"
