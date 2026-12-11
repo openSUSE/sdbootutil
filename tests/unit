@@ -879,6 +879,495 @@ t_grubenv_full()
 	is "size" 1024 "$(stat -c %s "$workdir/grubenv")"
 }
 
+# The default entry and the timeout of grub2-bls.  Since GRUB2 2.13
+# they go to the EFI variables of BLI.  Before, or without the
+# variables, they go to `grubenv`.  Never to loader.conf
+
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+grub2_bls_setup()
+{
+	# The files of the cases before are in "$workdir"
+	workdir="$(mktemp -d -p "$workdir")"
+	load
+	esp_root="$workdir" esp_dst="" arg_no_variables=
+	t_version=2.14-202612111200 t_efivars=1 t_var_fails=
+	bootloader_version() { echo "$t_version"; }
+	has_efivars() { [ -n "$t_efivars" ]; }
+	bli_efi_var_set() { echo "$1=$2" >> "$workdir/efivars"; [ -z "$t_var_fails" ]; }
+	bli_efi_var_get() { sed -n "s/^$1=//p" "$workdir/efivars" 2> /dev/null | tail -1; }
+	get_default_bootctl() { echo "from-bootctl"; }
+	loader_conf_set() { echo "$*" >> "$workdir/loader.conf"; }
+	loader_conf_get() { echo "from-loader-conf"; }
+}
+
+# The variable and `grubenv` that a call wrote, then forget both
+grub2_bls_written()
+{
+	echo "$(cat "$workdir/efivars" 2> /dev/null)|$(grep -v '^#' "$workdir/grubenv" 2> /dev/null | tr -d '#')"
+	rm -f "$workdir/efivars" "$workdir/grubenv"
+}
+
+# shellcheck disable=SC2034  # read by the sourced library
+t_grub2_bls_set_default()
+{
+	local out
+	grub2_bls_setup
+
+	set_default_grub2_bls e1
+	is "efivar" "LoaderEntryDefault=e1|" "$(grub2_bls_written)"
+
+	t_var_fails=1
+	out="$(set_default_grub2_bls e2 2>&1)"
+	says "warning" "$out" "LoaderEntryDefault cannot be set"
+	is "failed efivar" "LoaderEntryDefault=e2|default=e2" "$(grub2_bls_written)"
+	t_var_fails=
+
+	t_version=2.12-202612111200
+	set_default_grub2_bls e3
+	is "2.12" "|default=e3" "$(grub2_bls_written)"
+	t_version=
+
+	set_default_grub2_bls e4
+	is "no version" "|default=e4" "$(grub2_bls_written)"
+	t_version=2.14-202612111200
+
+	t_efivars=
+	set_default_grub2_bls e5
+	is "no efivars" "|default=e5" "$(grub2_bls_written)"
+	t_efivars=1
+
+	arg_no_variables=1
+	set_default_grub2_bls e6
+	is "--no-variables" "|default=e6" "$(grub2_bls_written)"
+
+	[ ! -e "$workdir/loader.conf" ] || fail "loader.conf was written"
+}
+
+# shellcheck disable=SC2034  # read by the sourced library
+t_grub2_bls_get_default()
+{
+	grub2_bls_setup
+
+	echo "LoaderEntryDefault=v1" > "$workdir/efivars"
+	grubenv_set default g1
+	is "efivar first" v1 "$(get_default_grub2_bls)"
+
+	arg_no_variables=1
+	is "--no-variables" g1 "$(get_default_grub2_bls)"
+	arg_no_variables=
+
+	t_efivars=
+	is "no efivars" g1 "$(get_default_grub2_bls)"
+	t_efivars=1
+
+	rm "$workdir/efivars"
+	is "grubenv" g1 "$(get_default_grub2_bls)"
+
+	rm "$workdir/grubenv"
+	is "bootctl" from-bootctl "$(get_default_grub2_bls)"
+}
+
+# shellcheck disable=SC2034  # read by the sourced library
+t_grub2_bls_set_timeout()
+{
+	local out
+	grub2_bls_setup
+
+	set_timeout_grub2_bls 0
+	is "0" "LoaderConfigTimeout=menu-hidden|" "$(grub2_bls_written)"
+	set_timeout_grub2_bls menu-disabled
+	is "menu-disabled" "LoaderConfigTimeout=menu-hidden|" "$(grub2_bls_written)"
+	set_timeout_grub2_bls -1
+	is "-1" "LoaderConfigTimeout=menu-force|" "$(grub2_bls_written)"
+	set_timeout_grub2_bls 5
+	is "5" "LoaderConfigTimeout=5|" "$(grub2_bls_written)"
+
+	t_version=2.12-202612111200
+	set_timeout_grub2_bls menu-hidden
+	is "2.12 menu-hidden" "|timeout=0" "$(grub2_bls_written)"
+	set_timeout_grub2_bls 0
+	is "2.12 0" "|timeout=0" "$(grub2_bls_written)"
+	set_timeout_grub2_bls menu-force
+	is "2.12 menu-force" "|timeout=-1" "$(grub2_bls_written)"
+	set_timeout_grub2_bls 7
+	is "2.12 7" "|timeout=7" "$(grub2_bls_written)"
+	t_version=2.14-202612111200
+
+	arg_no_variables=1
+	set_timeout_grub2_bls -1
+	is "--no-variables" "|timeout=-1" "$(grub2_bls_written)"
+	arg_no_variables=
+
+	t_var_fails=1
+	out="$(set_timeout_grub2_bls 0 2>&1)"
+	says "warning" "$out" "LoaderConfigTimeout cannot be set"
+	is "failed efivar" "LoaderConfigTimeout=menu-hidden|timeout=0" "$(grub2_bls_written)"
+
+	[ ! -e "$workdir/loader.conf" ] || fail "loader.conf was written"
+}
+
+# shellcheck disable=SC2034  # read by the sourced library
+t_grub2_bls_get_timeout()
+{
+	grub2_bls_setup
+
+	is "unset" "" "$(get_timeout_grub2_bls)"
+
+	grubenv_set timeout 3
+	is "grubenv" 3 "$(get_timeout_grub2_bls)"
+
+	local v
+	for v in 4294967295:-1 menu-force:-1 menu-hidden:0 menu-disabled:0 5:5; do
+		echo "LoaderConfigTimeout=${v%:*}" > "$workdir/efivars"
+		is "efivar ${v%:*}" "${v#*:}" "$(get_timeout_grub2_bls)"
+	done
+
+	arg_no_variables=1
+	is "--no-variables" 3 "$(get_timeout_grub2_bls)"
+}
+
+# The same for systemd-boot.  The fallback is loader.conf.  With the
+# "preferred" feature, the entry is the preferred one, and the default
+# one is removed
+
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+sdboot_setup()
+{
+	# The files of the cases before are in "$workdir"
+	workdir="$(mktemp -d -p "$workdir")"
+	load
+	esp_root="$workdir" arg_no_variables=
+	t_efivars=1 t_var_fails="" t_preferred=""
+	mkdir -p "$workdir/loader"
+	has_efivars() { [ -n "$t_efivars" ]; }
+	sdboot_has_preferred() { [ -n "$t_preferred" ]; }
+	bli_efi_var_set() { echo "$1=$2" >> "$workdir/efivars"; [ -z "$t_var_fails" ]; }
+	bli_efi_var_get() { sed -n "s/^$1=//p" "$workdir/efivars" 2> /dev/null | tail -1; }
+	bli_efi_var_unset() { [ ! -e "$workdir/efivars" ] || sed -i "/^$1=/d" "$workdir/efivars"; }
+	get_default_bootctl() { echo "from-bootctl"; }
+}
+
+# The variables and loader.conf that a call left, then forget both
+sdboot_written()
+{
+	echo "$(paste -sd, "$workdir/efivars" 2> /dev/null)|$(paste -sd, "$workdir/loader/loader.conf" 2> /dev/null)"
+	rm -f "$workdir/efivars" "$workdir/loader/loader.conf"
+}
+
+# shellcheck disable=SC2034  # read by the sourced library
+t_sdboot_set_default()
+{
+	local out
+	sdboot_setup
+
+	set_default_sdboot e1
+	is "efivar" "LoaderEntryDefault=e1|" "$(sdboot_written)"
+
+	t_preferred=1
+	echo "LoaderEntryDefault=old" > "$workdir/efivars"
+	echo "default old" > "$workdir/loader/loader.conf"
+	set_default_sdboot e2
+	is "preferred" "LoaderEntryPreferred=e2|" "$(sdboot_written)"
+
+	t_efivars=
+	echo "default old" > "$workdir/loader/loader.conf"
+	set_default_sdboot e3
+	is "preferred, no efivars" "|preferred e3" "$(sdboot_written)"
+	t_preferred=
+
+	set_default_sdboot e4
+	is "no efivars" "|default e4" "$(sdboot_written)"
+	t_efivars=1
+
+	t_var_fails=1
+	out="$(set_default_sdboot e5 2>&1)"
+	says "warning" "$out" "LoaderEntryDefault cannot be set"
+	is "failed efivar" "LoaderEntryDefault=e5|default e5" "$(sdboot_written)"
+	t_var_fails=
+
+	arg_no_variables=1
+	echo "LoaderEntryPreferred=kept" > "$workdir/efivars"
+	set_default_sdboot e6
+	is "--no-variables" "LoaderEntryPreferred=kept|default e6" "$(sdboot_written)"
+}
+
+# shellcheck disable=SC2034  # read by the sourced library
+t_sdboot_get_default()
+{
+	sdboot_setup
+
+	printf '%s\n' LoaderEntryDefault=v2 LoaderEntryPreferred=v1 > "$workdir/efivars"
+	printf '%s\n' "default l2" "preferred l1" > "$workdir/loader/loader.conf"
+	is "preferred efivar" v1 "$(get_default_sdboot)"
+	sed -i /Preferred/d "$workdir/efivars"
+	is "default efivar" v2 "$(get_default_sdboot)"
+
+	arg_no_variables=1
+	is "--no-variables" l1 "$(get_default_sdboot)"
+	arg_no_variables=
+
+	t_efivars=
+	is "no efivars" l1 "$(get_default_sdboot)"
+	sed -i /preferred/d "$workdir/loader/loader.conf"
+	is "default in loader.conf" l2 "$(get_default_sdboot)"
+	rm "$workdir/loader/loader.conf"
+	is "bootctl" from-bootctl "$(get_default_sdboot)"
+}
+
+# shellcheck disable=SC2034  # read by the sourced library
+t_sdboot_timeout()
+{
+	local out
+	sdboot_setup
+
+	set_timeout_sdboot 0
+	is "0" "LoaderConfigTimeout=menu-disabled|" "$(sdboot_written)"
+	set_timeout_sdboot -1
+	is "-1" "LoaderConfigTimeout=menu-force|" "$(sdboot_written)"
+
+	t_efivars=
+	set_timeout_sdboot 5
+	is "no efivars" "|timeout 5" "$(sdboot_written)"
+	t_efivars=1
+
+	arg_no_variables=1
+	set_timeout_sdboot 0
+	is "--no-variables" "|timeout menu-disabled" "$(sdboot_written)"
+	arg_no_variables=
+
+	t_var_fails=1
+	out="$(set_timeout_sdboot -1 2>&1)"
+	says "warning" "$out" "LoaderConfigTimeout cannot be set"
+	is "failed efivar" "LoaderConfigTimeout=menu-force|timeout menu-force" "$(sdboot_written)"
+	t_var_fails=
+
+	is "unset" "" "$(get_timeout_sdboot)"
+	echo "timeout menu-force" > "$workdir/loader/loader.conf"
+	is "loader.conf" -1 "$(get_timeout_sdboot)"
+	local v
+	for v in 4294967295:-1 menu-hidden:0 menu-disabled:0 5:5; do
+		echo "LoaderConfigTimeout=${v%:*}" > "$workdir/efivars"
+		is "efivar ${v%:*}" "${v#*:}" "$(get_timeout_sdboot)"
+	done
+	arg_no_variables=1
+	is "--no-variables" -1 "$(get_timeout_sdboot)"
+}
+
+# `entry_is_complete`: an entry is kept only when all its files are in
+# the ESP, it has an initrd, and it points to the kernel just installed
+# shellcheck disable=SC2034  # read by the sourced library
+t_entry_complete()
+{
+	# The files of the cases before are in "$workdir"
+	workdir="$(mktemp -d -p "$workdir")"
+	load
+	local boot_root="$workdir/esp" c="$workdir/esp/loader/entries/e.conf"
+	mkdir -p "$boot_root/t" "${c%/*}"
+	touch "$boot_root/t/linux-1" "$boot_root/t/initrd-1" "$boot_root/t/ucode"
+	printf '%s\n' "# linux /t/comment" "title T" "linux /t/linux-1" "initrd /t/ucode" \
+	       "initrd /t/initrd-1" "options a=1" > "$c"
+
+	is "files" "/t/linux-1 /t/ucode /t/initrd-1" "$(entry_files "$c" | paste -sd' ')"
+	is "nothing missing" "" "$(entry_missing_files "$c")"
+	entry_is_complete "$c" /t/linux-1 || fail "a complete entry"
+	entry_is_complete "$c" /t/linux-2 && fail "an entry of another kernel"
+
+	rm "$boot_root/t/ucode"
+	is "missing" /t/ucode "$(entry_missing_files "$c")"
+	entry_is_complete "$c" /t/linux-1 && fail "an entry with a missing initrd"
+
+	sed -i '/^initrd/d' "$c"
+	entry_is_complete "$c" /t/linux-1 && fail "an entry without an initrd"
+	is "no entry" "" "$(entry_missing_files "$workdir/none.conf")"
+	return 0
+}
+
+# The grub2-bls binary for each architecture, in the snapshot
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_find_grub2_bls()
+{
+	load
+	uname() { echo "$t_arch"; }
+	local t_arch v have_snapshots="" root_snapshot=7
+	for v in x86_64:x86_64 amd64:x86_64 i386:i386 i686:i386 aarch64:arm64 \
+		 armv7l:arm riscv64:riscv64 loongarch64:loongarch64; do
+		t_arch="${v%:*}"
+		is "$t_arch" "/usr/share/grub2/${v#*:}-efi/grubbls.efi" "$(find_grub2_bls)"
+	done
+
+	t_arch=x86_64 have_snapshots=1
+	is "root snapshot" /.snapshots/7/snapshot/usr/share/grub2/x86_64-efi/grubbls.efi "$(find_grub2_bls)"
+	is "other snapshot" /.snapshots/3/snapshot/usr/share/grub2/x86_64-efi/grubbls.efi "$(find_grub2_bls 3)"
+}
+
+# `bootloader_version` reads the version that the binary embeds.  For
+# grub2-bls the time of the file is appended
+# shellcheck disable=SC2329  # called by the sourced library
+t_bootloader_version()
+{
+	# The files of the cases before are in "$workdir"
+	workdir="$(mktemp -d -p "$workdir")"
+	load
+	is_sdboot() { [ -n "$t_sdboot" ]; }
+	local t_sdboot=1 f="$workdir/loader.efi"
+
+	printf 'xx#### LoaderInfo: systemd-boot 262.2+suse.53 ####yy' > "$f"
+	is "systemd-boot" 262.2+suse.53 "$(bootloader_version "$f")"
+
+	t_sdboot=
+	printf 'xxGNU GRUB  version %%s\0%s\0yy' 2.14 > "$f"
+	touch -d "2026-12-11 10:20:30" "$f"
+	is "grub2-bls" 2.14-202612111020 "$(bootloader_version "$f")"
+
+	printf 'nothing' > "$f"
+	bootloader_version "$f" > /dev/null && fail "a version without the string"
+	bootloader_version "$workdir/missing" > /dev/null && fail "a version without the file"
+	return 0
+}
+
+# The pcrlock helpers of grub2-bls record what they lock, and each
+# record says which file it came from
+# shellcheck disable=SC2329  # called by the sourced library
+grub2_bls_pcrlock_stubs()
+{
+	pcrlock_file()
+	{
+		echo "$1 ${3##*/}" >> "$workdir/locks"
+		echo "{\"records\": [{\"from\": \"$1 ${3##*/}\"}]}" > "$2"
+	}
+	pcrlock()
+	{
+		local a out="" pcr="" verb="$1" file="${!#}"
+		for a in "$@"; do
+			case "$a" in
+				--pcrlock=*) out="${a#*=}" ;;
+				--pcr=*) pcr="${a#*=}" ;;
+			esac
+		done
+		[ -n "$out" ] || out="$4"
+		echo "$verb ${pcr:+$pcr:}${file##*/} $(stat -c %s "$file") $(head -c 40 "$file" | tr -d '\0')" >> "$workdir/locks"
+		echo "{\"records\": [{\"from\": \"$verb ${file##*/}\"}]}" > "$out"
+	}
+}
+
+# The calls, and the records of the merged component, in one line each
+grub2_bls_locks()
+{
+	paste -sd '|' "$workdir/locks"
+	rm -f "$workdir/locks"
+}
+
+# The order of the merged 710 component follows the version of GRUB2.
+# 2.16 measures the initrd after the cmdline.  2.12 sends the cmdline
+# without the null termination
+# shellcheck disable=SC2034  # read by the sourced library
+t_pcrlock_grub2_bls_710()
+{
+	# The files of the cases before are in "$workdir"
+	workdir="$(mktemp -d -p "$workdir")"
+	load
+	grub2_bls_pcrlock_stubs
+	local tmpdir="$workdir/tmp" grub_version d=/var/lib/pcrlock.d/710-grub2-bls-kernel-initrd-kernel-cmdline-initrd-entry.pcrlock.d
+	mkdir -p "$tmpdir"
+	scratch_dir /var/lib/pcrlock.d
+
+	grub_version=2.14-202612111200
+	pcrlock_grub2_bls_kernel_initrd_cmdline_initrd /e/linux /e/initrd "" "a=1" 1
+	is "2.14" "lock-raw linux|lock-raw initrd|lock-kernel-cmdline cmdline 3 a=1|lock-kernel-initrd initrd" "$(grub2_bls_locks)"
+	is "2.14 records" "lock-raw linux|lock-raw initrd|lock-kernel-cmdline cmdline|lock-kernel-initrd initrd" \
+	   "$(jq -r '.records[].from' "$d/kernel-initrd-cmdline-initrd-1.pcrlock" | paste -sd '|')"
+
+	grub_version=2.16-202612111200
+	pcrlock_grub2_bls_kernel_initrd_cmdline_initrd /e/linux /e/initrd "" "a=1" 2
+	is "2.16" "lock-raw linux|lock-kernel-cmdline cmdline 3 a=1|lock-raw initrd|lock-kernel-initrd initrd" "$(grub2_bls_locks)"
+	[ -s "$d/kernel-initrd-cmdline-initrd-2.pcrlock" ] || fail "no variation 2"
+
+	grub_version=2.12-202612111200
+	pcrlock_grub2_bls_kernel_initrd_cmdline_initrd /e/linux /e/initrd /e/dtb "a=1" 3
+	is "2.12" "lock-raw linux|lock-raw initrd|lock-raw dtb|lock-raw 9:cmdline.utf16 6 a=1|lock-kernel-initrd initrd" "$(grub2_bls_locks)"
+
+	grub_version=
+	pcrlock_grub2_bls_kernel_initrd_cmdline_initrd /e/linux /e/initrd "" "a=1" 4
+	is "no version" "lock-raw linux|lock-raw initrd|lock-raw 9:cmdline.utf16 6 a=1|lock-kernel-initrd initrd" "$(grub2_bls_locks)"
+
+	is "temporary files" "" "$(ls "$tmpdir")"
+}
+
+# PCR 8 has the lines of the entry that GRUB2 runs, and PCR 9 the
+# files of the entries
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_pcrlock_grub2_bls_entries()
+{
+	# The files of the cases before are in "$workdir"
+	workdir="$(mktemp -d -p "$workdir")"
+	load
+	grub2_bls_pcrlock_stubs
+	track_esp_file() { echo "track ${1##*/}" >> "$workdir/locks"; }
+	local tmpdir="$workdir/tmp" boot_root="$workdir/esp" d=/var/lib/pcrlock.d
+	mkdir -p "$tmpdir" "$boot_root/loader/entries" "$tmpdir/loader/entries"
+	scratch_dir /var/lib/pcrlock.d
+
+	pcrlock_grub2_bls_cmdline "linux /l o=1" "/l o=1" "initrd /i" "" 1
+	is "lines" "lock-raw 8:line 12 linux /l o=1|lock-raw 8:line 6 /l o=1|lock-raw 8:line 9 initrd /i" "$(grub2_bls_locks)"
+	is "records" 3 "$(jq '.records | length' "$d/650-grub2-bls-entry-cmdline.pcrlock.d/cmdline-1.pcrlock")"
+	pcrlock_grub2_bls_cmdline "linux /l" "/l" "initrd /i" "devicetree /d" 2
+	says "devicetree" "$(grub2_bls_locks)" "lock-raw 8:line 13 devicetree /d"
+
+	pcrlock_grub2_bls_entry_files
+	is "no entries" "" "$(grub2_bls_locks)"
+	[ ! -e "$d/643-grub2-bls-entry-files.pcrlock.d/generated.pcrlock" ] || fail "a component without entries"
+
+	echo "title a" > "$boot_root/loader/entries/a.conf"
+	echo "title b" > "$boot_root/loader/entries/b.conf"
+	pcrlock_grub2_bls_entry_files
+	is "entries" "track a.conf|lock-raw 9:a.conf 8 title a|track b.conf|lock-raw 9:b.conf 8 title b" "$(grub2_bls_locks)"
+	is "records" 2 "$(jq '.records | length' "$d/643-grub2-bls-entry-files.pcrlock.d/generated.pcrlock")"
+
+	echo "title c" > "$tmpdir/loader/entries/c.conf"
+	pcrlock_grub2_bls_entry_files 0 "$tmpdir"
+	is "initial entries" "lock-raw 9:c.conf 8 title c" "$(grub2_bls_locks)"
+	[ -s "$d/643-grub2-bls-entry-files.pcrlock.d/generated-0.pcrlock" ] || fail "no initial variation"
+}
+
+# `pcrlock_grub2_bls`: the drive prefix only before 2.13, missing files
+# skip the entry, and the merged 710 component keeps 2 variations
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_pcrlock_grub2_bls()
+{
+	# The files of the cases before are in "$workdir"
+	workdir="$(mktemp -d -p "$workdir")"
+	load
+	local tmpdir="$workdir/tmp" esp_root="$workdir/esp" esp_dst="/EFI/opensuse" boot_root="$workdir/esp" entryfile="$workdir/entries" t_version
+	mkdir -p "$tmpdir" "$esp_root/t" "$esp_root/loader/entries"
+	scratch_dir /var/lib/pcrlock.d
+	touch "$esp_root/t/linux" "$esp_root/t/initrd-1" "$esp_root/t/initrd-2" "$esp_root/t/initrd-3"
+	jq -n '[{options: "o=1", linux: "/t/linux", initrd: ["/t/initrd-1"]},
+		{options: "o=2", linux: "/t/linux", initrd: ["/t/missing"]},
+		{options: "o=3", linux: "/t/linux", initrd: ["/t/initrd-2"]},
+		{options: "o=4", linux: "/t/linux", initrd: ["/t/initrd-3"]}]' > "$entryfile"
+	bootloader_version() { echo "$t_version"; }
+	shift_component() { :; }
+	track_esp_file() { :; }
+	pcrlock() { :; }
+	pcrlock_grub2_bls_entry_files() { :; }
+	is_shim_installed() { false; }
+	is_secure_boot() { false; }
+	esp_root_drive_partno_dseq() { echo "/dev/vda 1 3 - -"; }
+	pcrlock_grub2_bls_cmdline() { echo "650 $1|$2|$3|$5" >> "$workdir/locks"; }
+	pcrlock_grub2_bls_kernel_initrd_cmdline_initrd() { echo "710 ${2##*/}|$4|$5" >> "$workdir/locks"; }
+
+	t_version=2.14-202612111200
+	pcrlock_grub2_bls > /dev/null 2>&1
+	is "2.14" "650 linux /t/linux o=1|/t/linux o=1|initrd /t/initrd-1|1|650 linux /t/linux o=3|/t/linux o=3|initrd /t/initrd-2|2|650 linux /t/linux o=4|/t/linux o=4|initrd /t/initrd-3|3|710 initrd-1|BOOT_IMAGE=/t/linux o=1|1|710 initrd-2|BOOT_IMAGE=/t/linux o=3|2" \
+	   "$(paste -sd '|' "$workdir/locks")"
+	rm "$workdir/locks"
+
+	t_version=2.12-202612111200
+	pcrlock_grub2_bls > /dev/null 2>&1
+	says "2.12 drive in 650" "$(paste -sd '|' "$workdir/locks")" "650 linux (hd3,gpt1)/t/linux o=1|(hd3,gpt1)/t/linux o=1|initrd (hd3,gpt1)/t/initrd-1|1"
+	says "2.12 drive in 710" "$(paste -sd '|' "$workdir/locks")" "710 initrd-1|BOOT_IMAGE=(hd3,gpt1)/t/linux o=1|1"
+}
+
 # `removable_entries`: the entries that `make_free_space` may unlink
 # when the ESP is short of space.  A new snapshot reuses the initrd of
 # an entry of its parent (github issue 449).  Unlinking that entry would
@@ -4437,6 +4926,19 @@ done <<-'EOF'
 	t_svr_no_system             status_version_text reports a system version that cannot be read
 	t_grubenv_size              grubenv_set writes a block of exactly 1024 bytes
 	t_grubenv_full              grubenv_set does not pad a block that is already full
+	t_grub2_bls_set_default     grub2-bls: the default entry goes to the EFI variable since 2.13, else to grubenv
+	t_grub2_bls_get_default     grub2-bls: the default entry comes from the EFI variable, grubenv, then bootctl
+	t_grub2_bls_set_timeout     grub2-bls: the timeout goes to the EFI variable or grubenv, with the names each one reads
+	t_grub2_bls_get_timeout     grub2-bls: the timeout reads "menu-*" and 2^32-1 as 0 and -1, never loader.conf
+	t_sdboot_set_default        systemd-boot: the entry is the preferred or the default one, never both
+	t_sdboot_get_default        systemd-boot: the default entry comes from the EFI variables, loader.conf, then bootctl
+	t_sdboot_timeout            systemd-boot: the timeout goes to the EFI variable or loader.conf, and reads back
+	t_entry_complete            entry_is_complete wants every file, an initrd and the kernel just installed
+	t_find_grub2_bls            find_grub2_bls maps the architecture to the GRUB2 one, in the snapshot
+	t_bootloader_version        bootloader_version reads the version embedded in the boot loader
+	t_pcrlock_grub2_bls_710     grub2-bls: the merged 710 component follows the measure order of each version
+	t_pcrlock_grub2_bls_entries grub2-bls: PCR 8 has the lines of the entry, PCR 9 the entry files
+	t_pcrlock_grub2_bls         grub2-bls: the drive prefix only before 2.13, and at most 2 kernels in 710
 	t_re_order                  removable_entries keeps the default and removes leftovers first
 	t_re_reused                 removable_entries keeps the entry whose initrd is being reused
 	t_pks_reused                pending_kernel_size counts nothing for a kernel already in the ESP
