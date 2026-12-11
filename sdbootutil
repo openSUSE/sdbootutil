@@ -4175,10 +4175,12 @@ esp_root_drive_partno_dseq()
 	local blkpart drive disk_seq_min
 	blkpart="$(findmnt -nvo SOURCE "$esp_root")"
 	drive="${blkpart##*/}"
-	lsblk -o NAME,PKNAME,PARTN,DISK-SEQ --json > "$devicefile"
+	lsblk -o NAME,PKNAME,PARTN,DISK-SEQ,PARTUUID,PTTYPE --json > "$devicefile"
 	# Read the json file with all the devices.  Look recursively at
 	# the children for the partition of the ESP.  When it is found,
-	# print its partition number and the (kernel) name of its parent.
+	# print its parent, partition number, disk sequence, PARTUUID and
+	# partition table type.  An unknown value is printed as "-", so
+	# `read` does not shift the fields.
 	#
 	# DISK-SEQ is used to guess the order of the devices that GRUB2
 	# sees at boot (hdX,partY).  For the kernel this value does not
@@ -4190,14 +4192,36 @@ esp_root_drive_partno_dseq()
 	     .blockdevices[]
 	     | recurse(.children[]?)
 	     | select(.children? | arrays | map(.name == $name) | any)
+	     | first(.children[] | select(.name == $name)) as $part
 	     | {
-		 "partn": .children[] | select(.name == $name).partn | tostring,
+		 "partn": $part.partn | tostring,
+		 "partuuid": ($part.partuuid // "-"),
+		 "pttype": ($part.pttype // "-"),
 		 "name": .name,
 		 "pkname": .pkname,
 		 "disk-seq": ."disk-seq" - ($base | tonumber) | tostring
 	       })
-	   | if .pkname then "/dev/" + .pkname + " " + .partn + " " + ."disk-seq" else "/dev/" + .name + " " + .partn + " " + ."disk-seq" end
+	   | "/dev/" + (.pkname // .name) + " " + .partn + " " + ."disk-seq" + " " + .partuuid + " " + .pttype
 	   ' < "$devicefile"
+}
+
+# Print the ID (XXXX of BootXXXX) of the first active EFI boot entry
+# with the partition "partno", the PARTUUID "partuuid" and the file
+# "loader"
+efi_boot_entry_id()
+{
+	local partno="$1" partuuid="$2" pttype="$3" loader="${4//\//\\\\}"
+	# Compare the PARTUUID only on GPT, and only if it is known
+	local hd="HD(${partno},"
+	if [ "$pttype" = "gpt" ] && [ "$partuuid" != "-" ]; then
+		hd+="GPT,${partuuid},"
+	fi
+
+	# Compare the device path, not the label.  A stale entry has our
+	# label, but another PARTUUID (bsc#1294596)
+	local line
+	line="$(efibootmgr | grep -i -m1 "^Boot[0-9A-Fa-f]\{4\}\*.*${hd}.*/File(${loader})")" || return 1
+	echo "${line:4:4}"
 }
 
 # Print the EFI binary (EFI=) and the boot entry (ENTRY=) of the
@@ -4385,11 +4409,10 @@ install_bootloader()
 
 	# Create the boot menu entry if it does not exist
 	if [ -z "$arg_no_variables" ] && [ -z "$arg_portable" ] && mountpoint -q "$esp_root"; then
-		local drive partno
-		read -r drive partno _ < <(esp_root_drive_partno_dseq)
+		local drive partno partuuid pttype
+		read -r drive partno _ partuuid pttype < <(esp_root_drive_partno_dseq)
 
-		local escaped_entry="${entry//\//\\\\}"
-		efibootmgr | grep -q "Boot.*${boot_manager}.*${escaped_entry}" || efibootmgr -q --create --disk "$drive" --part "$partno" --label "${boot_manager} ($bldr_name)" --loader "$entry" || true
+		efi_boot_entry_id "$partno" "$partuuid" "$pttype" "$entry" > /dev/null || efibootmgr -q --create --disk "$drive" --part "$partno" --label "${boot_manager} ($bldr_name)" --loader "$entry" || true
 
 		# Make it the first option.  A system that never booted
 		# from disk can have no `BootOrder` at all
@@ -4397,14 +4420,8 @@ install_bootloader()
 		boot_order="$(efibootmgr | grep BootOrder)" || :
 		boot_order="${boot_order#BootOrder: }"
 
-		# There can be more than one match, for example a stale
-		# entry of a previous installation.  `efibootmgr` expects a
-		# single ID.  So take the first active one (the `*` marker).
-		# The firmware never boots an inactive entry
 		local boot_entry
-		boot_entry="$(efibootmgr | grep -m1 "Boot[0-9A-Fa-f]\{4\}\*.*${boot_manager}.*${escaped_entry}")" || :
-		# The ID is printed as `BootXXXX`
-		boot_entry="${boot_entry:4:4}"
+		boot_entry="$(efi_boot_entry_id "$partno" "$partuuid" "$pttype" "$entry")" || :
 
 		[ -z "$boot_entry" ] || efibootmgr -q -D -o "$boot_entry${boot_order:+,$boot_order}" || true
 	fi
@@ -5846,7 +5863,7 @@ pcrlock_grub2_bls()
 	local grub2_bls_drive
 	if systemd-analyze compare-versions "$grub_version" "<" "2.13"; then
 		local partno
-		read -r _ partno dseq < <(esp_root_drive_partno_dseq)
+		read -r _ partno dseq _ < <(esp_root_drive_partno_dseq)
 		# We assume that the disk sequence (it starts at 1)
 		# matches the disk number that GRUB2 sees at boot (it
 		# starts at 0).  `esp_root_drive_partno_dseq` already
