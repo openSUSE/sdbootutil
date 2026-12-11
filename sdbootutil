@@ -4468,7 +4468,8 @@ bootloader_version()
 		# down to the minutes.  Not seconds, because FAT stores
 		# dates differently than other file systems
 		read -r _ _ _ v _ < <(grep -aoP 'GNU GRUB  version %s\x00+[^\x00]+\x00' "$fn")
-		v="${v:2}-$(date -r "$fn" +'%Y%m%d%H%M')"
+		v="${v:2}"
+		[ -z "$v" ] || v+="-$(date -r "$fn" +'%Y%m%d%H%M')"
 	fi
 	[ -n "$v" ] || return 1
 
