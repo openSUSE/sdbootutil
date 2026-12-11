@@ -62,6 +62,8 @@ Source:         %{name}-%{version}.tar
 BuildRequires:  rubygem(asciidoctor)
 BuildRequires:  systemd-rpm-macros
 Requires:       %{name}-dracut-measure-pcr
+# objcopy and objdump, to build, read and sign the UKIs and addons
+Requires:       binutils
 # 2.4.0 for --disable-external-tokens, used to validate a password
 Requires:       cryptsetup >= 2.4.0
 Requires:       dracut-pcr-signature
