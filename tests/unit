@@ -3535,6 +3535,7 @@ t_prediction_entries_linked()
 	load
 	local entryfile="$workdir/entries.json" have_snapshots=1
 	snapshot_ids_for_prediction() { echo "5 1"; }
+	boot_kind_changes() { false; }
 	update_entries_for_snapshot()
 	{
 		jq -n '[{id: "t-6.2.1-1-default-5.conf", version: "5_6.2.1-1-default"},
@@ -3559,6 +3560,27 @@ t_prediction_entries_linked()
 	}
 	select_entries_for_prediction > /dev/null
 	is "no UKI yet" "t-6.2.1-1-default-5.conf" "$(jq -r '[.[].id] | join(" ")' "$entryfile")"
+
+	# Without the UKIs, the UKI entries go once there is a kernel and an initrd
+	UKI=""
+	update_entries_for_snapshot()
+	{
+		jq -n '[{id: "t-6.2.1-1-default-5.conf", version: "5_6.2.1-1-default", linux: "/t/linux"},
+			{id: "t-commit_5.5.6.2.1-1-default.conf", version: "5.5.6.2.1-1-default", uki: "/t/b.efi"}]' > "$entryfile"
+	}
+	select_entries_for_prediction > /dev/null
+	is "no UKIs" "t-6.2.1-1-default-5.conf" "$(jq -r '[.[].id] | join(" ")' "$entryfile")"
+
+	# At a change of the kind of boot, only the first entry
+	UKI=local
+	boot_kind_changes() { true; }
+	update_entries_for_snapshot()
+	{
+		jq -n '[{id: "t-commit_1.1.6.2.1-1-default.conf", version: "1.1.6.2.1-1-default", uki: "/t/a.efi"},
+			{id: "t-commit_5.5.6.2.1-1-default.conf", version: "5.5.6.2.1-1-default", uki: "/t/b.efi"}]' > "$entryfile"
+	}
+	select_entries_for_prediction > /dev/null
+	is "kind change" "t-commit_5.5.6.2.1-1-default.conf" "$(jq -r '[.[].id] | join(" ")' "$entryfile")"
 	return 0
 }
 
@@ -4514,7 +4536,7 @@ done <<-'EOF'
 	t_entry_version             the snapshot and the kernel of every kind of entry
 	t_dangling_uki              a UKI entry without its UKI or an addon does not boot
 	t_show_entry_uki            show-entry shows the entry of the UKI of a kernel
-	t_prediction_entries_linked the entries of bootctl link take part in the prediction
+	t_prediction_entries_linked the entries of bootctl link take part in the prediction; one kind of entry, only the first at a change of kind
 	t_pcrlock_uki_addons        the UKI is predicted with its addons, not the other extras
 	t_pcrlock_addons_cmdline    the command lines of the addons go to PCR 12 joined, as one event
 	t_pcrlock_addons_limit      the command lines of the addons stay inside the PolicyOR limit

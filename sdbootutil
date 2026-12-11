@@ -5702,9 +5702,26 @@ select_entries_for_prediction()
 	# boot, but ask for the password.  They stay until there is a
 	# UKI entry.  Otherwise the next boot would have no prediction
 	# at all
+	#
+	# The same in the other direction.  Without the UKIs, the UKI
+	# entries left from before are left out, once there is an entry
+	# with a kernel and an initrd.  Their slots are gone, and their
+	# variations would fill the PolicyOR of PCR 4
 	if next_boot_uki; then
 		jq 'map(select(.uki))' < "$entryfile" > "${entryfile}.uki"
 		mv "${entryfile}.uki" "$entryfile"
+	elif ! uki_selected && jq -e 'any(.[]; .linux)' "$entryfile" > /dev/null; then
+		jq 'map(select(.uki | not))' < "$entryfile" > "${entryfile}.uki"
+		mv "${entryfile}.uki" "$entryfile"
+	fi
+
+	# When the next boot is of another kind, the os-separator doubles
+	# the values of PCR 4.  Then only two kernels fit in the PolicyOR:
+	# the one of this boot, and one entry.  So only the first entry is
+	# predicted.  The next boot predicts the others again
+	if boot_kind_changes; then
+		jq '.[:1]' < "$entryfile" > "${entryfile}.first"
+		mv "${entryfile}.first" "$entryfile"
 	fi
 	dbg "Added priority and kernel version to entry file (for prediction)"
 	dbg_cat "$entryfile"
