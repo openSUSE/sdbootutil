@@ -10761,6 +10761,11 @@ esac
 # Once per command, not per kernel: it reads every entry
 [ -z "$cleanup_pending" ] || bootctl_cleanup
 
+# One command per line.  In a "&&" list, `set -e` is off inside the
+# functions.  Then a failed policy did not stop the script, and the
+# slots were changed after it
 [ -z "$update_predictions" ] || [ -n "$arg_disable_predictions" ] || {
-	generate_tpm2_predictions && rebind_tpm2_slots && drop_type1_tpm2_slots
+	generate_tpm2_predictions
+	rebind_tpm2_slots
+	drop_type1_tpm2_slots
 }
