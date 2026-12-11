@@ -55,4 +55,16 @@ certificate of the key, with the MOK password of the script.  The
 service makes the UKI entries at the boot after that.  The MOK password
 stays in the kernel keyring, and is never written to the disk.
 
+`uki-own-keys` brings the keys instead: the key that signs the UKIs,
+and with FDE the key of the PCR 11 policy.  For example:
+
+    openssl req -x509 -newkey rsa:4096 -nodes -days 3650 \
+        -subj "/CN=My UKI key" -addext extendedKeyUsage=codeSigning \
+        -keyout key.pem -out certificate.pem
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out pcr-key.pem
+    openssl pkey -in pcr-key.pem -pubout -out pcr-public-key.pem
+
+The script stores the private keys encrypted with the TPM2 and the host
+key.  Use the same keys on many machines to sign their UKIs with one key.
+
 See sdbootutil(8) for the details.
