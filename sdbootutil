@@ -641,6 +641,12 @@ load_config_file()
 
 	set_default_config_values
 
+	# The variables of /etc/sysconfig/bootloader come from there only.
+	# They are already in use here.  A copy of one in these files
+	# would change it halfway
+	local loader_type="${LOADER_TYPE-}" secure_boot="${SECURE_BOOT-}"
+	local update_nvram="${UPDATE_NVRAM-}" uki="${UKI-}"
+
 	# Prioritize sdbootutil configuration file, and use fde-tools
 	# as a fallback
 	for f in /usr/etc/default/sdbootutil \
@@ -655,6 +661,8 @@ load_config_file()
 			dbg_cat "$f"
 		}
 	done
+	LOADER_TYPE="$loader_type" SECURE_BOOT="$secure_boot"
+	UPDATE_NVRAM="$update_nvram" UKI="$uki"
 
 	# Force back "device" for ROOTFS if the root is encrypted.  This
 	# is not a user error.  The config file is generated before

@@ -297,6 +297,7 @@ _/etc/default/sdbootutil_::
 sdbootutil makes this file the first time it installs the boot loader.
 It also reads _/usr/etc/default/sdbootutil_ and, for old systems,
 _/etc/default/fde-tools_ and _/etc/sysconfig/fde-tools_.
+The variables of _/etc/sysconfig/bootloader_ are ignored here.
 *FDE_SEAL_PCR_LIST*:::: The PCRs of the TPM2 policy, for example *"0,2,4,7,9"*.  In virtual machines PCR 0 and 2 are left out.
 *ROOTFS*:::: How the command line names the root: *uuid*, *partuuid*, *label*, *partlabel* or *device*.
 *ESP_FREE_SPACE*:::: Free space to keep in the ESP, in percent (default 10).
