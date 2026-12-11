@@ -160,6 +160,9 @@ module *uki* (package sdbootutil-jeos-firstboot-uki) asks for the kind
 of boot entry (*UKI*), runs it, and explains the reboots.  The
 credential *sdbootutil-jeos-firstboot.uki* (*no*, *yes* or *local*)
 answers without a dialog.  Later, *jeos-config uki* does the same.
+When the TPM2 is enrolled, a change also enrolls it again, with the
+same method: the module asks for the password of the disks, and for a
+new PIN with *tpm2+pin*.
 
 *list-mok*::
 List the certificate of the key and its state in MOK: enrolled, waits

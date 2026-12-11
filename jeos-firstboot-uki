@@ -102,7 +102,8 @@ uki_show_steps() {
 
 # Write the choice, and make the entries again.  sdbootutil makes UKIs
 # only when they can boot.  With Secure Boot and a certificate not in
-# MOK yet, sdbootutil-sync-mok.service makes them later
+# MOK yet, sdbootutil-sync-mok.service makes them later.  With the
+# TPM2 enrolled, `uki_reenroll` makes the entries, later
 uki_apply() {
 	local problem file=/etc/sysconfig/bootloader
 	if grep -qs '^UKI=' "$file"; then
@@ -112,10 +113,55 @@ uki_apply() {
 	else
 		run tee "$file" <<<"UKI=\"$uki_choice\"" > /dev/null
 	fi
-	uki_run add-all-kernels || return 1
+	uki_tpm2_enrolled || uki_run add-all-kernels || return 1
 	[ "$uki_choice" = yes ] || return 0
 	problem="$(sdbootutil status 2> /dev/null | sed -n 's/^ *Root discovery: *no, //p')"
 	[ -z "$problem" ] || d_styled --msgbox "$(printf $"The boot cannot find the root file system by itself: %s.  The UKIs of the packages have no \"root=\", so an addon signed on this machine gives it." "${problem%%;*}")" 0 0
+}
+
+# Whether the TPM2 is enrolled.  Then its slots decide the kind of
+# entry, and a change needs a new enrollment (see sdbootutil(8))
+uki_tpm2_enrolled() {
+	grep -qs "^[^#]*tpm2-device" /etc/crypttab
+}
+
+# Enroll the TPM2 again, with the same method, for the new kind of
+# entry.  sdbootutil opens the devices with the password in
+# %user:cryptenroll.  It is asked here, and removed at the end
+uki_reenroll() {
+	local method=tpm2 pin="" keyid="" dev r=0
+	while read -r dev; do
+		cryptsetup luksDump --dump-json-metadata "$dev" 2> /dev/null | \
+			jq -e 'any(.tokens[]; .type == "systemd-tpm2" and (.["tpm2-pin"] // false))' > /dev/null && method=tpm2+pin
+	done < <(sdbootutil list-devices 2> /dev/null)
+
+	if ! keyctl id %user:cryptenroll &> /dev/null; then
+		while true; do
+			d --insecure --passwordbox $"The TPM2 opens the disks only for one kind of boot entry, so it is enrolled again.  Enter the password of the disks" 0 0
+			[ -n "$result" ] || return 0
+			while read -r dev; do
+				cryptsetup luksOpen --test-passphrase --disable-external-tokens "$dev" <<<"$result" &> /dev/null && break 2
+			done < <(sdbootutil list-devices 2> /dev/null)
+			d_styled --yesno $"The password does not open the disks.  Retry?" 0 0 || return 0
+		done
+		keyid="$(echo -n "$result" | keyctl padd user cryptenroll @u 2> /dev/null)" || return 0
+	fi
+	if [ "$method" = tpm2+pin ]; then
+		while true; do
+			d --insecure --passwordbox $"Enter the new TPM2 PIN" 0 0
+			pin="$result"
+			[ -n "$pin" ] || { r=1; break; }
+			d --insecure --passwordbox $"Confirm the PIN" 0 0
+			[ "$pin" != "$result" ] || break
+			d --msgbox $"The PINs do not match.  Try again" 0 0
+		done
+	fi
+
+	if [ "$r" = 0 ]; then
+		d --infobox $"Enrolling the TPM2 ..." 3 40
+		PIN="$pin" uki_run enroll --method="$method" || :
+	fi
+	[ -z "$keyid" ] || keyctl unlink "$keyid" @u &> /dev/null || :
 }
 
 # Enroll the certificate of the key in MOK, and show the steps
@@ -141,11 +187,14 @@ uki_systemd_firstboot() {
 # After the root password is set: install-mok uses it for MokManager
 uki_post() {
 	[ -n "$uki_choice" ] || uki_choice="$(uki_current)"
+	local changed=""
 	if [ "$uki_choice" != "$(uki_current)" ]; then
 		uki_apply || return 0
+		changed=1
 	fi
-	[ "$uki_choice" != no ] && uki_secure_boot || return 0
-	uki_enroll
+	# MOK first: the one-time password is shown only here
+	! { [ "$uki_choice" != no ] && uki_secure_boot; } || uki_enroll
+	[ -z "$changed" ] || ! uki_tpm2_enrolled || uki_reenroll
 }
 
 uki_jeos_config() {
