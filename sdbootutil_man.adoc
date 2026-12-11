@@ -156,9 +156,10 @@ disabled.  MokManager waits 10 seconds for a key, then boots and
 drops the request.  If the certificate was not enrolled (skipped,
 timed out, wrong password), run *install-mok* again to import it
 again, also during an *update-mok*.  At first boot, the jeos-firstboot
-module *secureboot* (package sdbootutil-jeos-firstboot-secureboot)
-runs it, and explains the reboots.  Later, *jeos-config secureboot*
-does the same.
+module *uki* (package sdbootutil-jeos-firstboot-uki) asks for the kind
+of boot entry (*UKI*), runs it, and explains the reboots.  The
+credential *sdbootutil-jeos-firstboot.uki* (*no*, *yes* or *local*)
+answers without a dialog.  Later, *jeos-config uki* does the same.
 
 *list-mok*::
 List the certificate of the key and its state in MOK: enrolled, waits

@@ -129,17 +129,18 @@ JEOS module for full disk encryption enrollment. The module
 present the different options and delegate into sdbootutil-enroll
 service the effective enrollment.
 
-%package jeos-firstboot-secureboot
-Summary:        JEOS module for the Secure Boot key of the UKIs
+%package jeos-firstboot-uki
+Summary:        JEOS module for the kind of boot entry and the key of the UKIs
 Requires:       %{name} = %{version}
 Requires:       jeos-firstboot
 Requires:       mokutil
 BuildArch:      noarch
 
-%description jeos-firstboot-secureboot
-JEOS module that enrolls in MOK the key that signs the UKIs, with
-Secure Boot.  It explains the reboots, and shows what to do in
-MokManager.
+%description jeos-firstboot-uki
+JEOS module that chooses between the kernel and the initrd, the UKIs
+of the kernel packages and the UKIs built on the machine.  With Secure
+Boot it enrolls in MOK the key that signs them, explains the reboots,
+and shows what to do in MokManager.
 
 %package bash-completion
 Summary:        Bash completions for sdbootutil
@@ -196,7 +197,9 @@ install -D -m 644 %{name}-enroll.service %{buildroot}/%{_unitdir}/%{name}-enroll
 install -D -m 644 jeos-firstboot-enroll-override.conf \
 	%{buildroot}%{_prefix}/lib/systemd/system/jeos-firstboot.service.d/jeos-firstboot-enroll-override.conf
 install -D -m 644 jeos-firstboot-enroll %{buildroot}%{_datadir}/jeos-firstboot/modules/enroll
-install -D -m 644 jeos-firstboot-secureboot %{buildroot}%{_datadir}/jeos-firstboot/modules/secureboot
+install -D -m 644 jeos-firstboot-uki %{buildroot}%{_datadir}/jeos-firstboot/modules/uki
+install -D -m 644 jeos-firstboot-uki-override.conf \
+	%{buildroot}%{_prefix}/lib/systemd/system/jeos-firstboot.service.d/jeos-firstboot-uki-override.conf
 
 # Snapper
 install -D -m 755 10-%{name}.snapper %{buildroot}%{_prefix}/lib/snapper/plugins/10-%{name}.snapper
@@ -338,10 +341,12 @@ install -d -m 755 %{buildroot}%{_prefix}/lib/%{name}/entries.d
 %dir %{_unitdir}/jeos-firstboot.service.d
 %{_unitdir}/jeos-firstboot.service.d/jeos-firstboot-enroll-override.conf
 
-%files jeos-firstboot-secureboot
+%files jeos-firstboot-uki
 %dir %{_datadir}/jeos-firstboot
 %dir %{_datadir}/jeos-firstboot/modules
-%{_datadir}/jeos-firstboot/modules/secureboot
+%{_datadir}/jeos-firstboot/modules/uki
+%dir %{_unitdir}/jeos-firstboot.service.d
+%{_unitdir}/jeos-firstboot.service.d/jeos-firstboot-uki-override.conf
 
 %files bash-completion
 %dir %{_datadir}/bash-completion

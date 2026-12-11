@@ -1,0 +1,158 @@
+# shellcheck shell=bash
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
+
+# shellcheck disable=SC2034
+uki_title=$"Boot entries"
+# shellcheck disable=SC2034
+uki_description=$"Choose the kind of boot entry, and enroll the key of the UKIs"
+# Before the enroll module: the TPM2 slots follow the kind of entry
+# shellcheck disable=SC2034
+uki_priority=40
+
+# The answer of the dialog: no, yes or local
+uki_choice=""
+
+# Only systemd-boot boots the UKIs
+uki_wanted() {
+	[ -x /usr/bin/sdbootutil ] && [ "$(sdbootutil bootloader 2> /dev/null)" = "systemd-boot" ]
+}
+
+# Exit early without defining any helper functions when the module has
+# nothing to do
+uki_wanted || return 0
+
+# UKI in /etc/sysconfig/bootloader
+uki_current() {
+	local uki
+	uki="$(. /etc/sysconfig/bootloader 2> /dev/null; echo "${UKI:-}")"
+	echo "${uki:-no}"
+}
+
+uki_secure_boot() {
+	[ -x /usr/bin/mokutil ] && mokutil --sb-state 2> /dev/null | grep -q "SecureBoot enabled"
+}
+
+# Ask for the kind of entry.  The credential sdbootutil-jeos-firstboot.uki
+# answers it without a dialog
+uki_ask() {
+	local current list=() text
+	if get_credential uki_choice sdbootutil-jeos-firstboot.uki; then
+		case "$uki_choice" in
+			no|yes|local) return 0 ;;
+		esac
+	fi
+	current="$(uki_current)"
+	uki_choice="$current"
+	list+=(no $"Kernel and initrd" "$([ "$current" = no ] && echo on || echo off)")
+	if compgen -G "/usr/lib/modules/*/vmlinuz-*.efi" > /dev/null; then
+		list+=(yes $"UKIs of the kernel packages" "$([ "$current" = yes ] && echo on || echo off)")
+	fi
+	list+=(local $"UKIs built on this machine" "$([ "$current" = local ] && echo on || echo off)")
+	text=$"How does this system boot its kernels?
+
+A unified kernel image (UKI) is one signed file with the kernel and the initrd.  The UKIs of the kernel packages are signed by the distribution.  The UKIs built on this machine have an initrd made here.  In both cases, a key made on this machine signs the small files (addons) that name the disks and the snapshot."
+	if uki_secure_boot; then
+		text+=$"
+
+With Secure Boot and UKIs, MokManager asks at the next boot to enroll the certificate of that key.  At the boot after that, the UKI entries are made.  The UKIs boot from the boot after that one.  Until then, the system boots the kernel and the initrd."
+	fi
+	d_with_result --no-tags --radiolist "$text" 0 0 3 "${list[@]}" || return 0
+	[ -z "$result" ] || uki_choice="$result"
+}
+
+# Run sdbootutil.  It writes the one-time password in stdout, and every
+# diagnostic in stderr, so the two are captured apart (see the enroll
+# module).  On a failure, stderr is shown.  Stdout is in $uki_out
+uki_out=""
+uki_run() {
+	local errfile errs r=0
+	errfile="$(mktemp -t jeos-firstboot-uki.XXXXXX)"
+	uki_out="$(run sdbootutil "$@" 2> "$errfile")" || r=$?
+	errs="$(cat "$errfile")"
+	rm -f "$errfile"
+	[ "$r" -ne 0 ] || return 0
+	d_styled --msgbox "$(printf $"'sdbootutil %s' failed:\n\n%s\n\nUse 'jeos-config uki' to try again." "$*" "$errs")" 0 0
+	return 1
+}
+
+# The steps in MokManager.  "$1" is what to type as the password
+uki_steps() {
+	printf $"At the next boot, MokManager asks to enroll the key:
+  1. Press a key, and select \"Enroll MOK\", \"Continue\" and \"Yes\"
+  2. Type %s (MokManager uses a US keyboard)
+  3. Select \"Reboot\"
+At the boot after that, the UKI entries are made.  The UKIs boot from the boot after that one." "$1"
+}
+
+# Show the steps, and keep them on the console until the next boot.
+# The issue file is in /run, a tmpfs: the one-time password is never
+# written to a disk
+uki_show_steps() {
+	local steps="$1"
+	d_styled --msgbox "$steps" 0 0
+	mkdir -p /run/issue.d
+	local issuefile=/run/issue.d/92-secureboot-mok.issue
+	[ ! -x /usr/sbin/issue-generator ] || issuefile=/run/issue.d/92-secureboot-mok.conf
+	echo "$steps" > "$issuefile"
+	if [ -x /usr/sbin/issue-generator ]; then
+		run issue-generator
+	fi
+}
+
+# Write the choice, and make the entries again.  sdbootutil makes UKIs
+# only when they can boot.  With Secure Boot and a certificate not in
+# MOK yet, sdbootutil-sync-mok.service makes them later
+uki_apply() {
+	local problem file=/etc/sysconfig/bootloader
+	if grep -qs '^UKI=' "$file"; then
+		run sed -i "s/^UKI=.*/UKI=\"$uki_choice\"/" "$file"
+	elif [ -s "$file" ]; then
+		run sed -i "\$a UKI=\"$uki_choice\"" "$file"
+	else
+		run tee "$file" <<<"UKI=\"$uki_choice\"" > /dev/null
+	fi
+	uki_run add-all-kernels || return 1
+	[ "$uki_choice" = yes ] || return 0
+	problem="$(sdbootutil status 2> /dev/null | sed -n 's/^ *Root discovery: *no, //p')"
+	[ -z "$problem" ] || d_styled --msgbox "$(printf $"The boot cannot find the root file system by itself: %s.  The UKIs of the packages have no \"root=\", so an addon signed on this machine gives it." "${problem%%;*}")" 0 0
+}
+
+# Enroll the certificate of the key in MOK, and show the steps
+uki_enroll() {
+	uki_run install-mok || return 0
+	sdbootutil list-mok 2> /dev/null | grep -q '^current key.*: waits for MokManager' || return 0
+	local password
+	password="$(sed -n 's/^MOK password: //p' <<<"$uki_out")"
+	if [ -n "$password" ]; then
+		uki_show_steps "$(uki_steps "$(printf $"the password %s" "$password")")"
+	elif [ -n "${MOK_PW:-}" ] || keyctl id %user:sdbootutil-mok-pw &> /dev/null; then
+		# The same sources as mok_password in sdbootutil
+		uki_show_steps "$(uki_steps $"the MOK password")"
+	else
+		uki_show_steps "$(uki_steps $"the root password")"
+	fi
+}
+
+uki_systemd_firstboot() {
+	uki_ask
+}
+
+# After the root password is set: install-mok uses it for MokManager
+uki_post() {
+	[ -n "$uki_choice" ] || uki_choice="$(uki_current)"
+	if [ "$uki_choice" != "$(uki_current)" ]; then
+		uki_apply || return 0
+	fi
+	[ "$uki_choice" != no ] && uki_secure_boot || return 0
+	uki_enroll
+}
+
+uki_jeos_config() {
+	local state
+	uki_ask
+	uki_post
+	uki_secure_boot && [ "$uki_choice" != no ] || return 0
+	state="$(sdbootutil list-mok 2> /dev/null)"
+	[ -z "$state" ] || d_styled --msgbox "$(printf $"The key of the UKIs in MOK:\n\n%s" "$state")" 0 0
+}

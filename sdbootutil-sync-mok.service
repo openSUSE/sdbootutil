@@ -2,6 +2,9 @@
 Description=Bring the key that signs the UKIs and MOK in line
 ConditionSecurity=tpm2
 After=local-fs.target tpm2.target
+# At first boot, jeos-firstboot sets the root password and the kind of
+# boot entry first
+After=jeos-firstboot.service
 
 [Service]
 Type=oneshot
