@@ -1,0 +1,78 @@
+#!/bin/bash
+# combustion: prepare
+#
+# Make /var and /home partitions after the root, and encrypt the three.
+# The TPM2 opens them, with a password as the fallback.  See README.md.
+
+DISK=/dev/vda
+ROOT_PART=3
+# Sizes in GiB.  /home takes the rest of the space that is freed
+VAR_SIZE=4
+HOME_SIZE=4
+# The fallback password of the disks
+PASSWORD="SECRET_PASSWORD"
+# The root password, made with "openssl passwd -6"
+ROOT_HASH='SECRET_HASH'
+
+# The device of the partition "$1" of $DISK
+part() {
+	case "$DISK" in
+		*[0-9]) echo "${DISK}p$1" ;;
+		*) echo "$DISK$1" ;;
+	esac
+}
+
+if [ "${1-}" = "--prepare" ]; then
+	# Free the space for the new partitions at the end of the root
+	extra="$((VAR_SIZE + HOME_SIZE))G"
+	mkdir -p /mnt
+	mount "$(part "$ROOT_PART")" /mnt && btrfs filesystem resize "-$extra" /mnt && umount /mnt
+	echo "size=-$extra" | sfdisk -q -N "$ROOT_PART" --no-reread "$DISK"
+	echo -e "size=${VAR_SIZE}G, type=linux\n size=+, type=linux" | sfdisk --lock --no-reread -a "$DISK"
+	partx -u "$DISK"
+
+	# Encrypt in the initrd, without the countdown.  The initrd opens
+	# /var too: disk-encryption-tool adds x-initrd.attach only to the
+	# root
+	mkdir -p /run/credstore
+	echo "force" > /run/credstore/disk-encryption-tool-dracut.encrypt
+	{
+		echo "root $(part "$ROOT_PART")"
+		echo "var $(part $((ROOT_PART + 1))) x-initrd.attach"
+		echo "home $(part $((ROOT_PART + 2)))"
+	} > /run/credstore/disk-encryption-tool-dracut.partitions
+	exit 0
+fi
+
+exec > >(exec tee -a /dev/tty0) 2>&1
+
+# Format the new partitions.  disk-encryption-tool encrypts them later,
+# with their content
+var="$(part $((ROOT_PART + 1)))"
+home="$(part $((ROOT_PART + 2)))"
+mkfs.btrfs "$var"
+sed -i '\,/var,d' /etc/fstab
+echo "$(blkid -o export "$var" | grep ^UUID=) /var btrfs defaults 0 0" >> /etc/fstab
+mkfs.btrfs "$home"
+sed -i '\,/home,d' /etc/fstab
+echo "$(blkid -o export "$home" | grep ^UUID=) /home btrfs defaults 0 0" >> /etc/fstab
+
+# Store a secret for sdbootutil-enroll.service.  It is encrypted with
+# the TPM2 and the host key, so /var must be mounted.  This is the new
+# /var
+store() {
+	printf '%s' "$2" | systemd-creds encrypt --name="$1" - "/etc/credstore.encrypted/$1"
+}
+
+systemd-machine-id-setup
+was_mounted=
+mountpoint -q /var && umount /var && was_mounted=1
+mount /var
+mkdir -p /etc/credstore.encrypted
+store sdbootutil-enroll.tpm2 1
+store sdbootutil-enroll.pw "$PASSWORD"
+[ -n "$was_mounted" ] || umount /var
+
+echo "root:$ROOT_HASH" | chpasswd -e
+
+exec 1>&- 2>&-; wait

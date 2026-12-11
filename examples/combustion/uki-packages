@@ -1,0 +1,31 @@
+#!/bin/bash
+# combustion: network
+#
+# Boot the UKIs of the kernel packages.  The distribution signs them.
+# sdbootutil-sync-mok.service makes a key on this machine for the
+# addons, the small files that name the disks and the snapshot.  With
+# Secure Boot, MokManager asks at the next boot to enroll its
+# certificate, with the MOK password below.  See README.md.
+
+# The package with the UKI of the kernel
+UKI_PACKAGE=kernel-default-uki-virt
+# The password to type in MokManager
+MOK_PASSWORD="SECRET_PASSWORD"
+# The root password, made with "openssl passwd -6"
+ROOT_HASH='SECRET_HASH'
+
+exec > >(exec tee -a /dev/tty0) 2>&1
+
+# The package with the UKI
+zypper --non-interactive install "$UKI_PACKAGE"
+
+sed -i '/^UKI=/d' /etc/sysconfig/bootloader
+echo 'UKI="yes"' >> /etc/sysconfig/bootloader
+systemctl enable sdbootutil-sync-mok.service
+
+# The service reads the MOK password from the kernel keyring
+printf '%s' "$MOK_PASSWORD" | keyctl padd user sdbootutil-mok-pw @u > /dev/null
+
+echo "root:$ROOT_HASH" | chpasswd -e
+
+exec 1>&- 2>&-; wait

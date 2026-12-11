@@ -1,0 +1,39 @@
+#!/bin/bash
+# Boot UKIs built on this machine, signed with your own key.  Put
+# key.pem and certificate.pem next to this script.  sdbootutil uses
+# them instead of making a key.  With Secure Boot, the certificate
+# must be in MOK, or MokManager asks at the next boot to enroll it with
+# the MOK password below.  See README.md.
+
+# The password to type in MokManager
+MOK_PASSWORD="SECRET_PASSWORD"
+# The root password, made with "openssl passwd -6"
+ROOT_HASH='SECRET_HASH'
+
+exec > >(exec tee -a /dev/tty0) 2>&1
+
+# The key is encrypted with the TPM2 and the host key, so /var must be
+# mounted
+systemd-machine-id-setup
+umount_var=
+mountpoint -q /var || { mount /var && umount_var=1; }
+mkdir -p /etc/credstore.encrypted
+systemd-creds encrypt --name=secureboot-private-key.pem key.pem \
+	/etc/credstore.encrypted/secureboot-private-key.pem
+# With FDE, the key that signs the PCR 11 policy is stored the same way
+# systemd-creds encrypt --name=tpm2-pcr-initrd-private-key.pem pcr-key.pem \
+# 	/etc/credstore.encrypted/tpm2-pcr-initrd-private-key.pem
+# cp pcr-public-key.pem /etc/systemd/tpm2-pcr-initrd-public-key.pem
+[ -z "$umount_var" ] || umount /var
+cp certificate.pem /etc/kernel/secureboot-certificate.pem
+
+sed -i '/^UKI=/d' /etc/sysconfig/bootloader
+echo 'UKI="local"' >> /etc/sysconfig/bootloader
+systemctl enable sdbootutil-sync-mok.service
+
+# The service reads the MOK password from the kernel keyring
+printf '%s' "$MOK_PASSWORD" | keyctl padd user sdbootutil-mok-pw @u > /dev/null
+
+echo "root:$ROOT_HASH" | chpasswd -e
+
+exec 1>&- 2>&-; wait

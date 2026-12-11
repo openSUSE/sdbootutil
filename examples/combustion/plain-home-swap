@@ -1,0 +1,52 @@
+#!/bin/bash
+# combustion: prepare
+#
+# Make /home and swap partitions after the root, without encryption.
+# See README.md.
+
+DISK=/dev/vda
+ROOT_PART=3
+# Sizes in GiB.  The swap takes the rest of the space that is freed
+HOME_SIZE=4
+SWAP_SIZE=4
+# The root password, made with "openssl passwd -6"
+ROOT_HASH='SECRET_HASH'
+
+# The device of the partition "$1" of $DISK
+part() {
+	case "$DISK" in
+		*[0-9]) echo "${DISK}p$1" ;;
+		*) echo "$DISK$1" ;;
+	esac
+}
+
+if [ "${1-}" = "--prepare" ]; then
+	# Free the space for the new partitions at the end of the root
+	extra="$((HOME_SIZE + SWAP_SIZE))G"
+	mkdir -p /mnt
+	mount "$(part "$ROOT_PART")" /mnt && btrfs filesystem resize "-$extra" /mnt && umount /mnt
+	echo "size=-$extra" | sfdisk -q -N "$ROOT_PART" --no-reread "$DISK"
+	echo -e "size=${HOME_SIZE}G, type=linux\n size=+, type=swap" | sfdisk --lock --no-reread -a "$DISK"
+	partx -u "$DISK"
+
+	# Without this, disk-encryption-tool encrypts the root after a
+	# countdown
+	mkdir -p /run/credstore
+	echo "no" > /run/credstore/disk-encryption-tool-dracut.encrypt
+	exit 0
+fi
+
+exec > >(exec tee -a /dev/tty0) 2>&1
+
+home="$(part $((ROOT_PART + 1)))"
+swap="$(part $((ROOT_PART + 2)))"
+mkfs.btrfs "$home"
+sed -i '\,/home,d' /etc/fstab
+echo "$(blkid -o export "$home" | grep ^UUID=) /home btrfs defaults 0 0" >> /etc/fstab
+mkswap "$swap"
+sed -i '\,swap,d' /etc/fstab
+echo "$(blkid -o export "$swap" | grep ^UUID=) swap swap defaults 0 0" >> /etc/fstab
+
+echo "root:$ROOT_HASH" | chpasswd -e
+
+exec 1>&- 2>&-; wait

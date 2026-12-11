@@ -1,0 +1,77 @@
+#!/bin/bash
+# combustion: prepare
+#
+# Make /home and swap partitions after the root, and encrypt the three.
+# The TPM2 opens them, with a password and a recovery key as the
+# fallbacks.  See README.md.
+
+DISK=/dev/vda
+ROOT_PART=3
+# Sizes in GiB
+HOME_SIZE=4
+SWAP_SIZE=4
+# The fallback password of the disks
+PASSWORD="SECRET_PASSWORD"
+# The root password, made with "openssl passwd -6"
+ROOT_HASH='SECRET_HASH'
+
+# The device of the partition "$1" of $DISK
+part() {
+	case "$DISK" in
+		*[0-9]) echo "${DISK}p$1" ;;
+		*) echo "$DISK$1" ;;
+	esac
+}
+
+if [ "${1-}" = "--prepare" ]; then
+	# Free the space for the new partitions at the end of the root
+	extra="$((HOME_SIZE + SWAP_SIZE))G"
+	mkdir -p /mnt
+	mount "$(part "$ROOT_PART")" /mnt && btrfs filesystem resize "-$extra" /mnt && umount /mnt
+	echo "size=-$extra" | sfdisk -q -N "$ROOT_PART" --no-reread "$DISK"
+	echo -e "size=${HOME_SIZE}G, type=linux\n size=+, type=swap" | sfdisk --lock --no-reread -a "$DISK"
+	partx -u "$DISK"
+
+	# Encrypt in the initrd, without the countdown.  The volume names
+	# follow the Discoverable Partitions Specification
+	mkdir -p /run/credstore
+	echo "force" > /run/credstore/disk-encryption-tool-dracut.encrypt
+	{
+		echo "root $(part "$ROOT_PART")"
+		echo "home $(part $((ROOT_PART + 1)))"
+		echo "swap $(part $((ROOT_PART + 2)))"
+	} > /run/credstore/disk-encryption-tool-dracut.partitions
+	exit 0
+fi
+
+exec > >(exec tee -a /dev/tty0) 2>&1
+
+# Format the new partitions.  disk-encryption-tool encrypts them later,
+# with their content
+home="$(part $((ROOT_PART + 1)))"
+swap="$(part $((ROOT_PART + 2)))"
+mkfs.btrfs "$home"
+sed -i '\,/home,d' /etc/fstab
+echo "$(blkid -o export "$home" | grep ^UUID=) /home btrfs defaults 0 0" >> /etc/fstab
+mkswap "$swap"
+sed -i '\,swap,d' /etc/fstab
+echo "$(blkid -o export "$swap" | grep ^UUID=) swap swap defaults 0 0" >> /etc/fstab
+
+# Store a secret for sdbootutil-enroll.service.  It is encrypted with
+# the TPM2 and the host key, so /var must be mounted
+store() {
+	printf '%s' "$2" | systemd-creds encrypt --name="$1" - "/etc/credstore.encrypted/$1"
+}
+
+systemd-machine-id-setup
+umount_var=
+mountpoint -q /var || { mount /var && umount_var=1; }
+mkdir -p /etc/credstore.encrypted
+store sdbootutil-enroll.tpm2 1
+store sdbootutil-enroll.pw "$PASSWORD"
+store sdbootutil-enroll.rk 1
+[ -z "$umount_var" ] || umount /var
+
+echo "root:$ROOT_HASH" | chpasswd -e
+
+exec 1>&- 2>&-; wait

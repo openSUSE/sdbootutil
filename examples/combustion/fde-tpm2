@@ -1,0 +1,40 @@
+#!/bin/bash
+# combustion: prepare
+#
+# Encrypt the root, and open it with the TPM2.  A password and a
+# recovery key are the fallbacks.  See README.md.
+
+# The fallback password of the disk
+PASSWORD="SECRET_PASSWORD"
+# The root password, made with "openssl passwd -6"
+ROOT_HASH='SECRET_HASH'
+
+if [ "${1-}" = "--prepare" ]; then
+	# Encrypt in the initrd, without the countdown
+	mkdir -p /run/credstore
+	echo "force" > /run/credstore/disk-encryption-tool-dracut.encrypt
+	exit 0
+fi
+
+exec > >(exec tee -a /dev/tty0) 2>&1
+
+# Store a secret for sdbootutil-enroll.service.  It is encrypted with
+# the TPM2 and the host key, so /var must be mounted
+store() {
+	printf '%s' "$2" | systemd-creds encrypt --name="$1" - "/etc/credstore.encrypted/$1"
+}
+
+systemd-machine-id-setup
+umount_var=
+mountpoint -q /var || { mount /var && umount_var=1; }
+mkdir -p /etc/credstore.encrypted
+store sdbootutil-enroll.tpm2 1
+store sdbootutil-enroll.pw "$PASSWORD"
+store sdbootutil-enroll.rk 1
+# For a PIN, use this line instead of the tpm2 one
+# store sdbootutil-enroll.tpm2+pin "SECRET_PIN"
+[ -z "$umount_var" ] || umount /var
+
+echo "root:$ROOT_HASH" | chpasswd -e
+
+exec 1>&- 2>&-; wait

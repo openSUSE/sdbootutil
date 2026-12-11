@@ -292,7 +292,7 @@ install -d -m 755 %{buildroot}%{_prefix}/lib/%{name}/entries.d
 
 %files
 %license LICENSE
-%doc README.md
+%doc README.md examples
 %{_bindir}/%{name}
 %{_mandir}/man8/%{name}.8%{?ext_man}
 %{_unitdir}/%{name}-update-predictions.service
