@@ -3624,7 +3624,7 @@ t_bootctl_cleanup_records()
 t_entries_linked()
 {
 	load
-	local entryfile="$workdir/entries.json" entry_token=opensuse-tumbleweed subvol_prefix=@ have_snapshots=1
+	local entryfile="$workdir/entries.json" entry_token=opensuse-tumbleweed subvol_prefix=@ have_snapshots=1 all_rootfs_cache=
 	get_all_rootfs() { echo "/dev/mapper/cr_root"; }
 	bootctl_entries()
 	{
@@ -3646,6 +3646,7 @@ t_entries_linked()
 	update_entries_for_this_system
 	is "this system" "4" "$(jq length "$entryfile")"
 	is "snapshot of a linked entry" "50" "$(entry_snapshot opensuse-tumbleweed-commit_50.6.2.0-1-default.conf < "$entryfile")"
+	is "root devices kept" /dev/mapper/cr_root "$all_rootfs_cache"
 	return 0
 }
 
@@ -5532,7 +5533,7 @@ done <<-'EOF'
 	t_stage_initrd_uki          the initrd of a UKI has no crypttab nor command line of the disks
 	t_install_local_uki_kept    the UKI that reusable_uki finds is linked again, as a copy; a UKI keeps its inputs record
 	t_bootctl_cleanup_records   bootctl_cleanup removes the records of the files that left the ESP
-	t_entries_linked            the entries of a snapshot include the ones made by bootctl link
+	t_entries_linked            the entries of a snapshot include the ones made by bootctl link; the root devices are read once
 	t_find_conf_file            find_conf_file finds an entry by its name, with a boot counter too
 	t_update_entries_for_snapshot the entries of a snapshot, or of this system without one
 	t_uki_keys_exposed          uki_keys_exposed warns with Secure Boot and no encryption under /var/lib/systemd

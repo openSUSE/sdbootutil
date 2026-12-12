@@ -2055,13 +2055,13 @@ update_entries()
 	dbg_cat "$entryfile"
 }
 
-# The root devices of this system, see `get_all_rootfs`.  They do not
-# change during a run, so they are computed only once
+# Read the root devices of this system into $all_rootfs_cache (see
+# `get_all_rootfs`).  They do not change during a run, so they are read
+# only once.  Call it as a command: in "$(...)" the cache is lost
 all_rootfs_cache=
 all_rootfs()
 {
 	[ -n "$all_rootfs_cache" ] || all_rootfs_cache="$(get_all_rootfs)"
-	echo "$all_rootfs_cache"
 }
 
 # The jq function "has_root": the options of the entry have a "root="
@@ -2086,14 +2086,16 @@ update_entries_for_snapshot()
 
 	# "root=" and "rootflags=" can be in any order.  Each one must
 	# match a whole option
-	update_entries jq --arg roots "$(all_rootfs)" "$jq_has_root
+	all_rootfs
+	update_entries jq --arg roots "$all_rootfs_cache" "$jq_has_root
 		[.[]|select((has_root and (.options | test(\"(^| )rootflags=subvol=${subvol_prefix}/.snapshots/$n/snapshot( |$)\")))
 			   or (.type == \"type1\" and (.id|test(\"^${entry_token}-commit_${n}[.@+]\"))))]"
 }
 
 update_entries_for_this_system()
 {
-	update_entries jq --arg roots "$(all_rootfs)" "$jq_has_root
+	all_rootfs
+	update_entries jq --arg roots "$all_rootfs_cache" "$jq_has_root
 		[.[]|select(has_root
 			   or (.type == \"type1\" and (.id|startswith(\"${entry_token}-commit_\"))))]"
 }
