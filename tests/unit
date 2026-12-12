@@ -3574,10 +3574,13 @@ t_list_mok()
 	says_not "no others" "$out" "Vendor CA"
 	t_state=pending
 	says "pending" "$(list_mok)" "waits for MokManager"
+	# jeos-firstboot-uki looks for this line (uki_enroll)
+	list_mok | grep -q "^current key.*: waits for MokManager" || fail "jeos-firstboot-uki does not see the import"
 	t_state=missing
 	says "missing" "$(list_mok)" "not enrolled"
 	t_state=enrolled t_del=1
 	says "deletion" "$(list_mok)" "its deletion waits for MokManager"
+	list_mok | grep -q "^current key.*: waits for MokManager" && fail "jeos-firstboot-uki sees a deletion as an import"
 	local secureboot_certificate_next="$workdir/lm-next.pem"
 	openssl req -x509 -newkey rsa:2048 -noenc -keyout /dev/null -out "$secureboot_certificate_next" -subj "/CN=SecureBoot next key" -days 1 2> /dev/null
 	says "next key" "$(list_mok)" "next key     SecureBoot next key, SHA256"

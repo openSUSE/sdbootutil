@@ -167,6 +167,7 @@ uki_reenroll() {
 # Enroll the certificate of the key in MOK, and show the steps
 uki_enroll() {
 	uki_run install-mok || return 0
+	# tests/unit (t_list_mok) checks this line of list-mok
 	sdbootutil list-mok 2> /dev/null | grep -q '^current key.*: waits for MokManager' || return 0
 	local password
 	password="$(sed -n 's/^MOK password: //p' <<<"$uki_out")"
