@@ -61,6 +61,18 @@ URL:            https://github.com/openSUSE/sdbootutil
 Source:         %{name}-%{version}.tar
 BuildRequires:  rubygem(asciidoctor)
 BuildRequires:  systemd-rpm-macros
+# For tests/unit
+BuildRequires:  binutils
+BuildRequires:  cpio
+BuildRequires:  cryptsetup
+BuildRequires:  jq
+BuildRequires:  keyutils
+BuildRequires:  libtss2-tcti-device0
+BuildRequires:  openssl
+BuildRequires:  systemd
+BuildRequires:  systemd-boot
+BuildRequires:  tpm2.0-tools
+BuildRequires:  udev
 Requires:       %{name}-dracut-measure-pcr
 Requires:       (%{name}-snapper if (snapper and btrfsprogs))
 Requires:       (%{name}-tukit if read-only-root-fs)
@@ -246,6 +258,9 @@ install -d -m 700 %{buildroot}%{_sharedstatedir}/%{name}
 # owned here, and not only by whoever drops a file in it, because it
 # is the interface and because the file trigger below watches it
 install -d -m 755 %{buildroot}%{_prefix}/lib/%{name}/entries.d
+
+%check
+tests/unit
 
 %transfiletriggerin -- %{_prefix}/lib/systemd/boot/efi %{_datadir}/grub2/%{_build_arch}-efi %{_datadir}/efi/%{_build_arch} %{_prefix}/lib/%{name}/entries.d
 %sdbootutil_update_trigger
