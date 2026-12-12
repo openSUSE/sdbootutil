@@ -1488,7 +1488,7 @@ grub2_bls_pcrlock_stubs()
 # The calls, and the records of the merged component, in one line each
 grub2_bls_locks()
 {
-	paste -sd '|' "$workdir/locks"
+	paste -sd '|' "$workdir/locks" 2> /dev/null
 	rm -f "$workdir/locks"
 }
 
