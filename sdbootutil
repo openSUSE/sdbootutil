@@ -1,6 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: Copyright 2023 SUSE LLC
+# pipefail is set only inside escrow_record, with "local -".  The pipes
+# into "grep -q" never run there
+# shellcheck disable=SC2337
 set -e
 shopt -s nullglob
 

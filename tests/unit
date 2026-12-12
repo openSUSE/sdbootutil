@@ -2922,7 +2922,7 @@ t_shift()
 	# Nothing matches the event log.  Then the old variations are also
 	# removed.  Otherwise the variations of entries that are gone would
 	# stay in the policy
-	rm -f "$d"/*
+	rm -f "${d:?}"/*
 	pcrlock_variation "$LEAVE" > "$d/generated.pcrlock"
 	shift_component 641-test
 	is "no match" "" "$(ls "$d")"
@@ -2946,7 +2946,7 @@ t_shift_limit()
 	restore_shifts
 	is "full: the last goes" "cmdline-initrd-1.pcrlock cmdline-initrd-2.pcrlock cmdline-initrd-3.pcrlock shift-cmdline-initrd-1.pcrlock" "$(cd "$d" && echo *)"
 
-	rm -f "$d"/*
+	rm -f "${d:?}"/*
 	echo 1 > "$d/cmdline-initrd-1.pcrlock"
 	mkdir -p "$tmpdir/shift/$c.pcrlock.d"
 	echo "boot" > "$tmpdir/shift/$c.pcrlock.d/shift-cmdline-initrd-1.pcrlock"
@@ -3693,7 +3693,7 @@ t_install_local_uki_kept()
 	build_uki() { :; }
 	stage_hashed() { touch "$tmpdir/u.efi"; echo "$tmpdir/u.efi"; }
 	# t_free: freeing space removed the records
-	link_uki() { [ -z "$t_free" ] || rm -f "$initrd_inputs_dir"/*; [ -e "$4" ] && echo "link $4"; }
+	link_uki() { [ -z "$t_free" ] || rm -f "${initrd_inputs_dir:?}"/*; [ -e "$4" ] && echo "link $4"; }
 	t_reused=1
 	is "reused" "link $tmpdir/uki.efi" "$(install_local_uki 5 @/.snapshots/5/snapshot 7.3.4-1-default "$workdir/vmlinuz" 2> /dev/null)"
 	t_reused=
