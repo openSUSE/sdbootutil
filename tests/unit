@@ -1325,6 +1325,122 @@ t_bootloader_version()
 	return 0
 }
 
+# The ESP of a grub2-bls installation, and the binaries of the system
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+grub2_bls_install_setup()
+{
+	local f
+	# The files of the cases before are in "$workdir"
+	workdir="$(mktemp -d -p "$workdir")"
+	load
+	[ -d /etc/kernel ] || skip "/etc/kernel is needed as a mount point"
+	scratch_dir /etc/kernel
+	esp_root="$workdir/esp" boot_root="$workdir/esp" esp_dst=/EFI/opensuse firmware_arch=x64
+	shimdir="$workdir/shim" entry_token=t have_snapshots="" os_release_NAME="openSUSE Tumbleweed"
+	arg_no_variables=1 arg_portable="" arg_secure_boot="" arg_force="" TRANSACTIONAL_UPDATE=""
+	mkdir -p "$esp_root" "$shimdir" "$workdir/sys"
+	printf 'xxGNU GRUB  version %%s\0%s\0yy' 2.14 > "$workdir/sys/grubbls.efi"
+	for f in shim MokManager fallback; do echo "UEFI SHIM $f" > "$shimdir/$f.efi"; done
+	is_sdboot() { false; }
+	is_grub2_bls() { true; }
+	find_bootloader() { echo "$workdir/sys/grubbls.efi"; }
+	settle_entry_token() { :; }
+	update_random_seed() { :; }
+	record_esp_file() { :; }
+	efibootmgr() { fail "efibootmgr was called"; }
+}
+
+# `install_bootloader` puts grubbls.efi in the ESP, alone or behind shim, without loader.conf
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_grub2_bls_install()
+{
+	grub2_bls_install_setup
+	local sys="$workdir/sys/grubbls.efi" e="$workdir/esp"
+
+	install_bootloader > /dev/null 2>&1
+	cmp -s "$sys" "$e/EFI/opensuse/grubbls.efi" || fail "no grubbls.efi"
+	cmp -s "$sys" "$e/EFI/BOOT/BOOTX64.EFI" || fail "no grubbls.efi in /EFI/BOOT"
+	is "boot.csv" "grubbls.efi,openSUSE Boot Manager" "$(tail -c +3 "$e/EFI/opensuse/boot.csv" | iconv -f ucs-2le)"
+	is "installed by" t "$(cat "$e/EFI/opensuse/installed_by_sdbootutil")"
+	is "entry token" t "$(cat /etc/kernel/entry-token)"
+	[ -e "$e/loader/loader.conf" ] && fail "a loader.conf for grub2-bls"
+	[ -e "$e/loader/entries.srel" ] && fail "an entries.srel for grub2-bls"
+
+	rm -rf "$e"
+	arg_secure_boot=1
+	install_bootloader > /dev/null 2>&1
+	cmp -s "$sys" "$e/EFI/opensuse/grub.efi" || fail "grubbls.efi is not grub.efi behind shim"
+	cmp -s "$shimdir/shim.efi" "$e/EFI/opensuse/shim.efi" || fail "no shim.efi"
+	cmp -s "$shimdir/shim.efi" "$e/EFI/BOOT/BOOTX64.EFI" || fail "no shim in /EFI/BOOT"
+	[ -e "$e/EFI/BOOT/fallback.efi" ] || fail "no fallback.efi"
+	is "boot.csv with shim" "shim.efi,openSUSE Boot Manager" "$(tail -c +3 "$e/EFI/opensuse/boot.csv" | iconv -f ucs-2le)"
+
+	rm -rf "$e"
+	TRANSACTIONAL_UPDATE=1
+	install_bootloader > /dev/null 2>&1
+	[ -e "$e/EFI" ] && fail "installed inside a transaction"
+	return 0
+}
+
+# `bootloader_needs_update` compares the grub2-bls version with the time, then the binary
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_grub2_bls_needs_update()
+{
+	grub2_bls_install_setup
+	local t_shim=1 sys="$workdir/sys/grubbls.efi" esp="$workdir/esp/EFI/opensuse/grubbls.efi" rc
+	shim_needs_update() { return "$t_shim"; }
+	mkdir -p "${esp%/*}"
+	needs() { rc=0; bootloader_needs_update > /dev/null 2>&1 || rc=$?; echo "$rc"; }
+
+	cp "$sys" "$esp"
+	touch -d "2026-12-01 10:00" "$esp"
+	touch -d "2026-12-11 10:00" "$sys"
+	is "older" 0 "$(needs)"
+	touch -d "2026-12-11 10:00" "$esp"
+	is "same" 1 "$(needs)"
+	t_shim=0
+	is "same, new shim" 0 "$(needs)"
+	t_shim=1
+	printf 'xxGNU GRUB  version %%s\0%s\0zz' 2.14 > "$esp"
+	touch -d "2026-12-11 10:00" "$esp"
+	is "same version, other binary" 0 "$(needs)"
+	cp "$sys" "$esp"
+	touch -d "2026-12-20 10:00" "$esp"
+	is "newer" 2 "$(needs)"
+
+	# Behind shim, the boot loader in the ESP is grub.efi
+	mv "$esp" "${esp%/*}/grub.efi"
+	echo "UEFI SHIM" > "${esp%/*}/shim.efi"
+	touch -d "2026-12-01 10:00" "${esp%/*}/grub.efi"
+	is "older, behind shim" 0 "$(needs)"
+	return 0
+}
+
+# `bootloader_update` installs a newer boot loader, and an older one only with --sync
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_bootloader_update()
+{
+	load
+	local t_status TRANSACTIONAL_UPDATE="" arg_force="" arg_sync="" root_snapshot=5
+	bootloader_needs_update() { return "$t_status"; }
+	# shellcheck disable=SC2120  # the stub prints its argument
+	install_bootloader() { echo "install $1"; }
+	install_extra_entries() { :; }
+	rewrite_old_entry_versions() { :; }
+
+	t_status=0
+	is "needs update" "install 5" "$(bootloader_update 2> /dev/null)"
+	t_status=1
+	is "up to date" "" "$(bootloader_update 2> /dev/null)"
+	t_status=2
+	is "newer in the ESP" "" "$(bootloader_update 2> /dev/null)"
+	arg_sync=1
+	is "newer in the ESP, --sync" "install 5" "$(bootloader_update 2> /dev/null)"
+	arg_sync="" t_status=0 TRANSACTIONAL_UPDATE=1
+	is "in a transaction" "" "$(bootloader_update 2> /dev/null)"
+	return 0
+}
+
 # The pcrlock helpers of grub2-bls record what they lock, and each
 # record says which file it came from
 # shellcheck disable=SC2329  # called by the sourced library
@@ -5452,6 +5568,9 @@ done <<-'EOF'
 	t_entry_complete            entry_is_complete wants every file, an initrd and the kernel just installed
 	t_find_grub2_bls            find_grub2_bls maps the architecture to the GRUB2 one, in the snapshot
 	t_bootloader_version        bootloader_version reads the version embedded in the boot loader
+	t_grub2_bls_install         install_bootloader puts grubbls.efi in the ESP, alone or behind shim, without loader.conf
+	t_grub2_bls_needs_update    bootloader_needs_update compares the grub2-bls versions with the time, and the binaries
+	t_bootloader_update         bootloader_update installs a newer boot loader, and an older one only with --sync
 	t_pcrlock_grub2_bls_710     grub2-bls: the merged 710 component follows the measure order of each version
 	t_pcrlock_grub2_bls_entries grub2-bls: PCR 8 has the lines of the entry, PCR 9 the entry files
 	t_pcrlock_grub2_bls         grub2-bls: the drive prefix only before 2.13, and at most 2 kernels in 710
