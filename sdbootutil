@@ -642,10 +642,10 @@ load_config_file()
 	set_default_config_values
 
 	# The variables of /etc/sysconfig/bootloader come from there only.
-	# They are already in use here.  A copy of one in these files
-	# would change it halfway
-	local loader_type="${LOADER_TYPE-}" secure_boot="${SECURE_BOOT-}"
-	local update_nvram="${UPDATE_NVRAM-}" uki="${UKI-}"
+	# They are already in use here.  A copy of one in these files goes
+	# into these locals, and is dropped
+	local LOADER_TYPE="${LOADER_TYPE-}" SECURE_BOOT="${SECURE_BOOT-}"
+	local UPDATE_NVRAM="${UPDATE_NVRAM-}" UKI="${UKI-}"
 
 	# Prioritize sdbootutil configuration file, and use fde-tools
 	# as a fallback
@@ -661,8 +661,6 @@ load_config_file()
 			dbg_cat "$f"
 		}
 	done
-	LOADER_TYPE="$loader_type" SECURE_BOOT="$secure_boot"
-	UPDATE_NVRAM="$update_nvram" UKI="$uki"
 
 	# Force back "device" for ROOTFS if the root is encrypted.  This
 	# is not a user error.  The config file is generated before
@@ -1338,23 +1336,20 @@ certificate_name()
 
 # The SHA256 fingerprints of the certificates in the signatures of the
 # PE file "$1", one per line, with their chains.  The certificate table
-# is in the data directory 4 of the optional header.  Each entry is a
+# is the data directory 4 ("Entry 4" in objdump).  Each entry is a
 # length (4 bytes), 4 more bytes and a PKCS#7, padded to 8 bytes
 pe_signers()
 {
-	local file="$1" pe magic off size end len line pem=""
-	pe="$(od -A n -t u4 -j 60 -N 4 "$file")" || return 0
-	magic="$(od -A n -t u2 -j "$((pe + 24))" -N 2 "$file")"
-	# 0x20b is PE32+, 0x10b is PE32
-	read -r off size < <(od -A n -t u4 -j "$((pe + 24 + (magic == 0x20b ? 112 : 96) + 32))" -N 8 "$file")
-	end=$((off + size))
-	while [ "${off:-0}" -gt 0 ] && [ "$off" -lt "$end" ]; do
+	local file="$1" off size end len line pem=""
+	read -r _ _ off size _ < <(objdump -p "$file" 2> /dev/null | grep '^Entry 4 ')
+	off=$((0x${off:-0})) end=$((off + 0x${size:-0}))
+	while [ "$off" -gt 0 ] && [ "$off" -lt "$end" ]; do
 		len="$(od -A n -t u4 -j "$off" -N 4 "$file")"
 		[ "$len" -gt 8 ] || break
 		while IFS= read -r line; do
 			pem+="$line"$'\n'
 			[ "$line" = "-----END CERTIFICATE-----" ] || continue
-			openssl x509 -noout -fingerprint -sha256 <<< "$pem" | cut -d= -f2
+			certificate_fingerprint /dev/stdin <<< "$pem"
 			pem=""
 		done < <(tail -c "+$((off + 9))" "$file" | head -c "$((len - 8))" | \
 			 openssl pkcs7 -inform DER -print_certs 2> /dev/null)
@@ -1372,8 +1367,8 @@ signed_only_by()
 	current="$(certificate_fingerprint "$secureboot_certificate")"
 	while read -r file; do
 		[ -f "$boot_root$file" ] || continue
-		signers="$(pe_signers "$boot_root$file")"
-		if grep -qxF "$fp" <<< "$signers" && ! grep -qxF "$current" <<< "$signers"; then
+		signers=$'\n'"$(pe_signers "$boot_root$file")"$'\n'
+		if [[ "$signers" == *$'\n'"$fp"$'\n'* && "$signers" != *$'\n'"$current"$'\n'* ]]; then
 			echo "$file"
 		fi
 	done < <(bootctl list --json=short 2> /dev/null | \
@@ -1560,7 +1555,7 @@ update_mok()
 # certificate of a rotation, once the UKIs are signed with the new key
 remove_mok()
 {
-	local cert="${1:-$secureboot_certificate_old}" name der
+	local cert="${1:-$secureboot_certificate_old}" name der files
 	[ -e "$cert" ] || err "There is no old certificate to remove.  Give the PEM file of the certificate to remove"
 	name="$(certificate_name "$cert")"
 	if [ -e "$secureboot_certificate" ] && [ "$(certificate_fingerprint "$cert")" = "$(certificate_fingerprint "$secureboot_certificate")" ]; then
@@ -1570,7 +1565,6 @@ remove_mok()
 	if uki_resign_pending && [ "$(certificate_fingerprint "$cert")" = "$(certificate_fingerprint "$secureboot_certificate_old")" ]; then
 		err "The UKIs are not signed with the new key yet: $(uki_rotation_text)"
 	fi
-	local files
 	files="$(signed_only_by "$cert")"
 	[ -z "$files" ] || \
 		err "These files are signed only with the certificate \"$name\", so they do not boot without it: ${files//$'\n'/ }.  Make their entries again with 'sdbootutil add-kernel', or remove them"
@@ -1657,8 +1651,8 @@ uki_key_sync()
 	# The work left: a rotation, or a certificate that MokManager did
 	# not enroll yet.  An old certificate waits for `remove-mok`, run
 	# by a person, that enables the unit again
-	if [ ! -e "$secureboot_certificate_next" ] && \
-	   ! { [ -e "$secureboot_certificate_old" ] && { uki_resign_pending || mok_deletion_pending "$secureboot_certificate_old"; }; } && \
+	if [ ! -e "$secureboot_certificate_next" ] && ! uki_resign_pending && \
+	   ! { [ -e "$secureboot_certificate_old" ] && mok_deletion_pending "$secureboot_certificate_old"; } && \
 	   ! { uki_selected && is_secure_boot && [ "$(mok_state)" != "enrolled" ]; }; then
 		systemctl --quiet disable sdbootutil-sync-mok.service 2> /dev/null || :
 	fi
@@ -3425,8 +3419,7 @@ update_dps_addon()
 	# Without a key there are no UKI entries yet, so no addon
 	uki_keys || return 0
 	if [ -z "$dps" ]; then
-		cmdline="$(get_rootfs)" || return
-		cmdline="root=$cmdline"
+		cmdline="root=$(get_rootfs)" || return
 	fi
 	crypttab_cpio "$tmpdir/dps.cpio" "$lines"
 	# The same content and the same key make the same file.  So when
@@ -4542,8 +4535,7 @@ bootloader_version()
 		# down to the minutes.  Not seconds, because FAT stores
 		# dates differently than other file systems
 		read -r _ _ _ v _ < <(grep -aoP 'GNU GRUB  version %s\x00+[^\x00]+\x00' "$fn")
-		v="${v:2}"
-		[ -z "$v" ] || v+="-$(date -r "$fn" +'%Y%m%d%H%M')"
+		[ -z "$v" ] || v="${v:2}-$(date -r "$fn" +'%Y%m%d%H%M')"
 	fi
 	[ -n "$v" ] || return 1
 
@@ -8515,12 +8507,8 @@ device_number()
 	local -n dn_number="${2:?}"
 	local dev
 
-	# An empty name cannot be a key of the array.  bash would stop
-	# the shell.  It is no device
-	if [ -z "$name" ]; then
-		dn_number=""
-		return 0
-	fi
+	# An empty name is no device, and not a valid key of the array
+	[ -n "$name" ] || { dn_number=""; return 0; }
 	if [ -z "${device_numbers["$name"]+set}" ]; then
 		dev="$(device_path "$name")"
 		# A name that does not resolve into a block device is not the same
@@ -9868,7 +9856,8 @@ status_service()
 # /etc/sysconfig/bootloader comes first.  It has LOADER_TYPE, SECURE_BOOT
 # and UPDATE_NVRAM.  The sdbootutil and fde-tools files come after it, in
 # the order of `load_config_file`.  All of them are sourced, so the last
-# assignment of a name wins
+# assignment of a name wins.  Not for the variables of
+# /etc/sysconfig/bootloader, that come only from there
 status_config_files=(/etc/sysconfig/bootloader
 		     /usr/etc/default/sdbootutil
 		     /etc/default/sdbootutil
@@ -9883,9 +9872,14 @@ status_config_files=(/etc/sysconfig/bootloader
 # again would run their code a second time, and "status" only reads
 status_config_origin()
 {
-	local name="${1:?}" f origin=""
+	local name="${1:?}" f origin="" files=("${status_config_files[@]}")
 
-	for f in "${status_config_files[@]}"; do
+	# These come only from /etc/sysconfig/bootloader (see
+	# `load_config_file`)
+	case "$name" in
+		LOADER_TYPE|SECURE_BOOT|UPDATE_NVRAM|UKI) files=(/etc/sysconfig/bootloader) ;;
+	esac
+	for f in "${files[@]}"; do
 		[ -e "$f" ] || continue
 		grep -qE "^[[:space:]]*(export[[:space:]]+)?$name=" "$f" 2> /dev/null || continue
 		origin="$f"
@@ -10824,11 +10818,10 @@ esac
 # Once per command, not per kernel: it reads every entry
 [ -z "$cleanup_pending" ] || bootctl_cleanup
 
-# One command per line.  In a "&&" list, `set -e` is off inside the
-# functions.  Then a failed policy did not stop the script, and the
-# slots were changed after it
-[ -z "$update_predictions" ] || [ -n "$arg_disable_predictions" ] || {
+# One command per line: in a "&&" list, `set -e` is off inside the
+# functions
+if [ -n "$update_predictions" ] && [ -z "$arg_disable_predictions" ]; then
 	generate_tpm2_predictions
 	rebind_tpm2_slots
 	drop_type1_tpm2_slots
-}
+fi

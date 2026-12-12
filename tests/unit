@@ -886,16 +886,9 @@ t_grubenv_full()
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 grub2_bls_setup()
 {
-	# The files of the cases before are in "$workdir"
-	workdir="$(mktemp -d -p "$workdir")"
-	load
-	esp_root="$workdir" esp_dst="" arg_no_variables=
-	t_version=2.14-202612111200 t_efivars=1 t_var_fails=
+	sdboot_setup
+	esp_dst="" t_version=2.14-202612111200
 	bootloader_version() { echo "$t_version"; }
-	has_efivars() { [ -n "$t_efivars" ]; }
-	bli_efi_var_set() { echo "$1=$2" >> "$workdir/efivars"; [ -z "$t_var_fails" ]; }
-	bli_efi_var_get() { sed -n "s/^$1=//p" "$workdir/efivars" 2> /dev/null | tail -1; }
-	get_default_bootctl() { echo "from-bootctl"; }
 	loader_conf_set() { echo "$*" >> "$workdir/loader.conf"; }
 	loader_conf_get() { echo "from-loader-conf"; }
 }
@@ -3349,6 +3342,8 @@ t_config_bootloader_vars()
 {
 	load
 	scratch_dir /etc/default
+	scratch_dir /etc/sysconfig
+	echo "UKI=\"yes\"" > /etc/sysconfig/bootloader
 	printf '%s\n' 'UKI="local"' 'LOADER_TYPE="grub2-bls"' 'SECURE_BOOT="yes"' \
 	       'UPDATE_NVRAM="no"' 'ESP_FREE_SPACE="5"' > /etc/default/sdbootutil
 	local UKI=yes LOADER_TYPE=systemd-boot SECURE_BOOT="" UPDATE_NVRAM="" arg_esp_free_space=""
@@ -3360,6 +3355,11 @@ t_config_bootloader_vars()
 	is "SECURE_BOOT" "" "$SECURE_BOOT"
 	is "UPDATE_NVRAM" "" "$UPDATE_NVRAM"
 	is "a variable of the file" 5 "$ESP_FREE_SPACE"
+	# `status` says where each value comes from
+	is "origin of UKI" /etc/sysconfig/bootloader "$(status_config_origin UKI)"
+	is "origin of LOADER_TYPE" "" "$(status_config_origin LOADER_TYPE)"
+	is "origin of ESP_FREE_SPACE" /etc/default/sdbootutil "$(status_config_origin ESP_FREE_SPACE)"
+	return 0
 }
 
 # The initrd of a UKI is always made new.  It has no crypttab and no
@@ -5101,7 +5101,7 @@ done <<-'EOF'
 	t_dps_addon_others          the UKIs of other systems that the addon of the root reaches
 	t_dps_addon_crypttab        the addon of the root is current while it has the crypttab of now
 	t_root_not_mounted          without a mount on /, no empty "root=" and no DPS
-	t_config_bootloader_vars    /etc/default/sdbootutil does not change the variables of /etc/sysconfig/bootloader
+	t_config_bootloader_vars    /etc/default/sdbootutil does not change the variables of /etc/sysconfig/bootloader, nor their origin in status
 	t_stage_initrd_uki          the initrd of a UKI has no crypttab nor command line of the disks
 	t_install_local_uki_kept    the UKI that reusable_uki finds is linked again, as a copy
 	t_entries_linked            the entries of a snapshot include the ones made by bootctl link
