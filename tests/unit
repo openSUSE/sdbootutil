@@ -25,16 +25,21 @@
 # Usage:
 #   tests/unit [-h]
 #
-# Needs root, for losetup and for the keyring.  The tests use the real
-# keyring entries, because the names are in the code.  So the tests
-# refuse to start when one of these entries is already there.  This is
-# because the entry can hold a secret that an installer or an
+# As root, all the cases run, in a mount namespace and with a loop
+# device.  Without root, the cases that need a mount, a loop device or
+# root itself are skipped.
+#
+# The tests use the real keyring entries, because the names are in the
+# code.  So the tests refuse to start when one of these entries is
+# already there.  The entry can hold a secret that an installer or an
 # interrupted enrollment left behind, and the tests must not overwrite
 # it.
 
 set -e
 shopt -s nullglob
 
+# cryptsetup and losetup are in /usr/sbin, out of the PATH of a user
+PATH="$PATH:/usr/sbin"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 top="$(dirname "$here")"
 
@@ -68,14 +73,19 @@ die()
 	exit 1
 }
 
-[ "$(id -u)" = 0 ] || skip "needs root for losetup and the keyring"
-for cmd in cryptsetup systemd-cryptenroll keyctl losetup jq; do
+# Without root there is no loop device and no mount.  The LUKS2 header
+# goes to a plain file, and the cases that mount are skipped
+as_root=
+[ "$(id -u)" != 0 ] || as_root=1
+for cmd in cryptsetup systemd-cryptenroll keyctl jq ${as_root:+losetup}; do
 	command -v "$cmd" > /dev/null || skip "$cmd is not installed"
 done
 # Without a login (pam_keyinit), the user keyring is not in the session.
 # Then the user does not possess the keys that it adds, and cannot read
 # them.  This is also the case of root in a container
 keyctl link @u @s
+# Without root, a case that mounts over a file of the host is skipped
+[ -n "$as_root" ] || mount() { skip "needs root to mount"; }
 for key in "${KEYS[@]}"; do
 	keyctl id %user:"$key" &> /dev/null && \
 		die "%user:$key is in the keyring. Purge it first: keyctl purge user $key"
@@ -85,7 +95,7 @@ done
 # /var/lib/sdbootutil, /var/lib/pcrlock.d, the measurement log).  They
 # put scratch mounts over these paths.  So everything runs in a mount
 # namespace of its own, and nothing reaches the host
-if [ -z "${SDBOOTUTIL_UNIT_NS:-}" ]; then
+if [ -n "$as_root" ] && [ -z "${SDBOOTUTIL_UNIT_NS:-}" ]; then
 	command -v unshare > /dev/null || skip "unshare is not installed"
 	exec env SDBOOTUTIL_UNIT_NS=1 unshare --mount --propagation private "${BASH_SOURCE[0]}" "$@"
 fi
@@ -140,6 +150,7 @@ format_device()
 setup_device()
 {
 	truncate -s 32M "$workdir/luks.img"
+	[ -n "$as_root" ] || { dev="$workdir/luks.img"; return; }
 	dev="$(losetup --find --show "$workdir/luks.img")"
 }
 
@@ -633,6 +644,7 @@ t_erk_replace()
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_can_unlock_bound()
 {
+	[ -b "$dev" ] || skip "needs a loop device"
 	load
 	local binding the_anchor initrd
 	tpm2_slot_binding() { echo "$binding"; }
@@ -2855,6 +2867,7 @@ t_p15_bound()
 # initrd
 t_p15_slot_value()
 {
+	[ -b "$dev" ] || skip "needs a loop device"
 	load
 	local anchor=/dev/sdbootutil-unit-anchor
 	pcr15_bound_value() { echo "phase=$2"; }
@@ -3167,6 +3180,7 @@ t_uki_keys()
 {
 	command -v openssl > /dev/null || skip "openssl is not installed"
 	systemd-creds has-tpm2 &> /dev/null || skip "no TPM2 for systemd-creds"
+	[ -w /dev/tpmrm0 ] || skip "no access to the TPM2"
 	load
 	local UKI=local credstore="$workdir/credstore"
 	local secureboot_certificate="$workdir/kernel/secureboot-certificate.pem"
@@ -3507,6 +3521,8 @@ t_link_uki_addon()
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_update_dps_addon()
 {
+	# The addon is installed with "install -o root"
+	[ -n "$as_root" ] || skip "needs root"
 	load
 	local boot_root="$workdir/esp" entry_token=t tmpdir="$workdir/tmp" UKI=yes t_problem="not DPS" t_key=key1
 	local t_ct="root UUID=1 none x-initrd.attach"
