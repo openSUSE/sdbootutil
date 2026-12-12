@@ -659,6 +659,7 @@ t_top_entry_install()
 {
 	load
 	local entryfile="$workdir/entries.json" installed=''
+	bootctl_entries() { :; }
 	update_entries_for_snapshot()
 	{
 		if [ -n "$installed" ]; then echo '[{"id": "t-6.2.1-1-default-5.conf"}]'; else echo '[]'; fi > "$entryfile"
@@ -3207,9 +3208,12 @@ t_mok()
 {
 	command -v openssl > /dev/null || skip "openssl is not installed"
 	load
+	# The marker of the import is a fixed path of the host
+	mkdir -p /var/lib/sdbootutil 2> /dev/null
+	scratch_dir /var/lib/sdbootutil
 	local tmpdir="$workdir/tmp" state=missing imports=0
 	local secureboot_certificate="$workdir/sb.pem"
-	mkdir -p "$tmpdir" /var/lib/sdbootutil
+	mkdir -p "$tmpdir"
 	openssl req -new -x509 -nodes -newkey rsa:2048 -keyout /dev/null -subj /CN=test \
 		-out "$secureboot_certificate" 2> /dev/null
 	local shadow=""
