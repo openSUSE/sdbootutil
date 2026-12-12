@@ -72,6 +72,10 @@ die()
 for cmd in cryptsetup systemd-cryptenroll keyctl losetup jq; do
 	command -v "$cmd" > /dev/null || skip "$cmd is not installed"
 done
+# Without a login (pam_keyinit), the user keyring is not in the session.
+# Then the user does not possess the keys that it adds, and cannot read
+# them.  This is also the case of root in a container
+keyctl link @u @s
 for key in "${KEYS[@]}"; do
 	keyctl id %user:"$key" &> /dev/null && \
 		die "%user:$key is in the keyring. Purge it first: keyctl purge user $key"
@@ -101,6 +105,8 @@ cleanup_unit()
 	purge_keys
 }
 trap cleanup_unit EXIT
+# A signal must also purge the keys of the tests (see `cleanup_unit`)
+trap "exit 1" INT TERM HUP
 
 purge_keys()
 {

@@ -77,6 +77,8 @@ cleanup()
 	fi
 }
 trap cleanup EXIT
+# A signal must also clean up: the keyring and the loop devices are the ones of the host
+trap "exit 1" INT TERM HUP
 
 fail()
 {
