@@ -310,6 +310,7 @@ reset()
 	cp -a "$workdir/efivars/." /sys/firmware/efi/efivars/
 	fresh_etc
 	luks_format "$loop"
+	# Not the DPS names ("root", "swap"): those are the volumes of the machine
 	echo "cr_swtpm $loop none tpm2-device=auto" > /etc/crypttab
 	: > "$workdir/userspace.log"
 }

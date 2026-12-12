@@ -2932,9 +2932,9 @@ t_addons_crypttab()
 	load
 	local boot_root="$workdir/esp" tmpdir="$workdir/tmp"
 	mkdir -p "$boot_root" "$tmpdir"
-	crypttab_cpio "$boot_root/c.addon.efi.initrd" "cr_root UUID=1111 none x-initrd.attach,tpm2-measure-pcr=yes"
+	crypttab_cpio "$boot_root/c.addon.efi.initrd" "root UUID=1111 none x-initrd.attach,tpm2-measure-pcr=yes"
 	objcopy() { if [ -e "$4.initrd" ]; then cp "$4.initrd" "$5"; else : > "$5"; fi; }
-	is "crypttab" "cr_root UUID=1111 none x-initrd.attach,tpm2-measure-pcr=yes" "$(addons_crypttab /r.addon.efi /c.addon.efi)"
+	is "crypttab" "root UUID=1111 none x-initrd.attach,tpm2-measure-pcr=yes" "$(addons_crypttab /r.addon.efi /c.addon.efi)"
 	is "none" "" "$(addons_crypttab /r.addon.efi)"
 	return 0
 }
@@ -3215,10 +3215,10 @@ t_addon()
 
 	# With an initrd
 	head -c 1000 /dev/urandom > "$workdir/addon-initrd"
-	build_addon "root=/dev/mapper/cr_root" "$addon" "$workdir/addon-initrd" || fail "build_addon with an initrd failed"
+	build_addon "root=/dev/mapper/root" "$addon" "$workdir/addon-initrd" || fail "build_addon with an initrd failed"
 	objcopy -O binary --only-section=.initrd "$addon" "$workdir/section"
 	cmp -s "$workdir/section" "$workdir/addon-initrd" || fail "the initrd is not the one given"
-	is "command line with an initrd" "root=/dev/mapper/cr_root" "$(pe_section_text "$addon" .cmdline)"
+	is "command line with an initrd" "root=/dev/mapper/root" "$(pe_section_text "$addon" .cmdline)"
 	return 0
 }
 
@@ -3383,12 +3383,12 @@ t_update_dps_addon()
 {
 	load
 	local boot_root="$workdir/esp" entry_token=t tmpdir="$workdir/tmp" UKI=yes t_problem="not DPS" t_key=key1
-	local t_ct="cr_root UUID=1 none x-initrd.attach"
+	local t_ct="root UUID=1 none x-initrd.attach"
 	local out="$workdir/esp/loader/addons/t-dps.addon.efi"
 	mkdir -p "$boot_root" "$tmpdir"
 	uki_keys() { :; }
 	dps_root_problem() { echo "$t_problem"; }
-	get_rootfs() { echo /dev/mapper/cr_root; }
+	get_rootfs() { echo /dev/mapper/root; }
 	dracut_crypttab() { echo "$t_ct"; }
 	crypttab_cpio() { echo "$2" > "$1"; }
 	# Here the addon is the command line, the initrd and the key
@@ -3396,23 +3396,23 @@ t_update_dps_addon()
 	record_esp_file() { echo written >> "$workdir/dps-written"; }
 
 	dps_addon_done='' update_dps_addon > /dev/null 2>&1
-	is "made" "$(printf 'root=/dev/mapper/cr_root\ncr_root UUID=1 none x-initrd.attach\nkey1')" "$(cat "$out" 2> /dev/null)"
+	is "made" "$(printf 'root=/dev/mapper/root\nroot UUID=1 none x-initrd.attach\nkey1')" "$(cat "$out" 2> /dev/null)"
 	dps_addon_done='' update_dps_addon > /dev/null 2>&1
 	is "not written again" 1 "$(wc -l < "$workdir/dps-written")"
-	t_ct="$(printf 'cr_root UUID=1 none x-initrd.attach\ncr_new UUID=2 none x-initrd.attach')"
+	t_ct="$(printf 'root UUID=1 none x-initrd.attach\ncr_new UUID=2 none x-initrd.attach')"
 	dps_addon_done='' update_dps_addon > /dev/null 2>&1
-	is "a new disk" "$(printf 'root=/dev/mapper/cr_root\n%s\nkey1' "$t_ct")" "$(cat "$out" 2> /dev/null)"
+	is "a new disk" "$(printf 'root=/dev/mapper/root\n%s\nkey1' "$t_ct")" "$(cat "$out" 2> /dev/null)"
 	t_key=key2
 	dps_addon_done='' update_dps_addon > /dev/null 2>&1
-	is "a new key" "$(printf 'root=/dev/mapper/cr_root\n%s\nkey2' "$t_ct")" "$(cat "$out" 2> /dev/null)"
+	is "a new key" "$(printf 'root=/dev/mapper/root\n%s\nkey2' "$t_ct")" "$(cat "$out" 2> /dev/null)"
 
 	# With DPS, the discovery opens "root" and "usr"
 	t_problem="" t_ct="$(printf 'root UUID=1 none x-initrd.attach\nusr UUID=3 none x-initrd.attach')"
 	dps_addon_done='' update_dps_addon > /dev/null 2>&1
 	[ -e "$out" ] && fail "the addon stays with DPS and no other device"
-	t_ct="$(printf 'root UUID=1 none x-initrd.attach\ncr_swap UUID=4 none x-initrd.attach')"
+	t_ct="$(printf 'root UUID=1 none x-initrd.attach\nswap UUID=4 none x-initrd.attach')"
 	dps_addon_done='' update_dps_addon > /dev/null 2>&1
-	is "DPS and another device" "$(printf '\ncr_swap UUID=4 none x-initrd.attach\nkey2')" "$(cat "$out" 2> /dev/null)"
+	is "DPS and another device" "$(printf '\nswap UUID=4 none x-initrd.attach\nkey2')" "$(cat "$out" 2> /dev/null)"
 
 	UKI=""
 	dps_addon_done='' update_dps_addon > /dev/null 2>&1
@@ -3448,7 +3448,7 @@ t_dps_addon_others()
 t_dps_addon_crypttab()
 {
 	load
-	local boot_root="$workdir/esp" entry_token=t tmpdir="$workdir/tmp" t_ct="cr_root UUID=1 none"
+	local boot_root="$workdir/esp" entry_token=t tmpdir="$workdir/tmp" t_ct="root UUID=1 none"
 	local out="$boot_root/loader/addons/t-dps.addon.efi"
 	mkdir -p "${out%/*}" "$tmpdir"
 	rm -f "$out"
@@ -3457,9 +3457,9 @@ t_dps_addon_crypttab()
 	addons_crypttab() { cat "$boot_root$1"; }
 
 	dps_addon_crypttab_current "" && fail "current without the addon"
-	echo "cr_root UUID=1 none" > "$out"
+	echo "root UUID=1 none" > "$out"
 	dps_addon_crypttab_current "" || fail "not current with the same crypttab"
-	t_ct="$(printf 'cr_root UUID=1 none\ncr_new UUID=2 none')"
+	t_ct="$(printf 'root UUID=1 none\ncr_new UUID=2 none')"
 	dps_addon_crypttab_current "" && fail "current after a new device"
 
 	t_ct="root UUID=1 none"
@@ -3545,13 +3545,13 @@ t_uki_addon_cmdline()
 {
 	load
 	local UKI_CMDLINE
-	get_rootfs() { echo /dev/mapper/cr_root; }
-	kernel_cmdline() { echo "quiet resume=/dev/mapper/cr_swap"; }
+	get_rootfs() { echo /dev/mapper/root; }
+	kernel_cmdline() { echo "quiet resume=/dev/mapper/swap"; }
 
 	UKI_CMDLINE=yes
-	is "options" "quiet resume=/dev/mapper/cr_swap rootflags=subvol=@/.snapshots/5/snapshot" \
+	is "options" "quiet resume=/dev/mapper/swap rootflags=subvol=@/.snapshots/5/snapshot" \
 		"$(uki_addon_cmdline @/.snapshots/5/snapshot)"
-	is "options, no snapshots" "quiet resume=/dev/mapper/cr_swap" "$(uki_addon_cmdline "")"
+	is "options, no snapshots" "quiet resume=/dev/mapper/swap" "$(uki_addon_cmdline "")"
 	UKI_CMDLINE=no
 	is "no options" "rootflags=subvol=@/.snapshots/5/snapshot" "$(uki_addon_cmdline @/.snapshots/5/snapshot)"
 	is "no options, no snapshots" "" "$(uki_addon_cmdline "")"
@@ -3625,12 +3625,12 @@ t_entries_linked()
 {
 	load
 	local entryfile="$workdir/entries.json" entry_token=opensuse-tumbleweed subvol_prefix=@ have_snapshots=1 all_rootfs_cache=
-	get_all_rootfs() { echo "/dev/mapper/cr_root"; }
+	get_all_rootfs() { echo "/dev/mapper/root"; }
 	bootctl_entries()
 	{
 		jq -n '[
 			{id: "opensuse-tumbleweed-6.1.0-1-default-5.conf",
-			 options: "root=/dev/mapper/cr_root rootflags=subvol=@/.snapshots/5/snapshot"},
+			 options: "root=/dev/mapper/root rootflags=subvol=@/.snapshots/5/snapshot"},
 			{id: "opensuse-tumbleweed-commit_5.6.2.0-1-default.conf", type: "type1", uki: "/opensuse-tumbleweed/uki-a.efi"},
 			{id: "opensuse-tumbleweed-commit_50.6.2.0-1-default.conf", type: "type1", uki: "/opensuse-tumbleweed/uki-a.efi"},
 			{id: "other-commit_5.6.2.0-1-default.conf", type: "type1", uki: "/other/uki-b.efi"},
@@ -3646,7 +3646,7 @@ t_entries_linked()
 	update_entries_for_this_system
 	is "this system" "4" "$(jq length "$entryfile")"
 	is "snapshot of a linked entry" "50" "$(entry_snapshot opensuse-tumbleweed-commit_50.6.2.0-1-default.conf < "$entryfile")"
-	is "root devices kept" /dev/mapper/cr_root "$all_rootfs_cache"
+	is "root devices kept" /dev/mapper/root "$all_rootfs_cache"
 	return 0
 }
 
@@ -4566,8 +4566,8 @@ t_pcrlock_addons_cmdline()
 	local tmpdir="$workdir/tmp" sum d=/var/lib/pcrlock.d/710-kernel-cmdline-boot-loader.pcrlock.d
 	mkdir -p "$tmpdir"
 	scratch_dir /var/lib/pcrlock.d
-	pcrlock_addons_cmdline 1 "root=/dev/mapper/cr_root" "quiet rootflags=subvol=@/.snapshots/5/snapshot"
-	read -r sum _ < <(echo -ne "root=/dev/mapper/cr_root quiet rootflags=subvol=@/.snapshots/5/snapshot\x00" | iconv -t UTF-16LE | sha256sum)
+	pcrlock_addons_cmdline 1 "root=/dev/mapper/root" "quiet rootflags=subvol=@/.snapshots/5/snapshot"
+	read -r sum _ < <(echo -ne "root=/dev/mapper/root quiet rootflags=subvol=@/.snapshots/5/snapshot\x00" | iconv -t UTF-16LE | sha256sum)
 	is "one record" "12 $sum" "$(jq -r '.records[] | "\(.pcr) \(.digests[] | select(.hashAlg == "sha256") | .digest)"' "$d/addons-1.pcrlock")"
 	pcrlock_addons_cmdline 2
 	is "no addons" '{"records": []}' "$(cat "$d/zz-empty.pcrlock")"
@@ -4662,8 +4662,8 @@ t_dracut_crypttab()
 	luks_uuid="$(cryptsetup luksUUID "$dev")"
 	cat > "$workdir/crypttab" <<-EOF
 	# a comment
-	cr_swap $dev none tpm2-device=auto
-	cr_root UUID=1111 none x-initrd.attach,tpm2-device=auto
+	swap $dev none tpm2-device=auto
+	root UUID=1111 none x-initrd.attach,tpm2-device=auto
 	cr_force UUID=2222 none force
 	cr_late UUID=3333 none tpm2-device=auto
 
@@ -4677,14 +4677,14 @@ t_dracut_crypttab()
 	# local variable with that name
 	local t_loop="$dev"
 	blkid() { [ "${*: -1}" != LABEL=data ] || echo "$t_loop"; }
-	is "lines" "cr_swap $dev none tpm2-device=auto|cr_root UUID=1111 none x-initrd.attach,tpm2-device=auto|cr_force UUID=2222 none force|cr_byuuid UUID=$luks_uuid none|cr_bylabel LABEL=data none" \
+	is "lines" "swap $dev none tpm2-device=auto|root UUID=1111 none x-initrd.attach,tpm2-device=auto|cr_force UUID=2222 none force|cr_byuuid UUID=$luks_uuid none|cr_bylabel LABEL=data none" \
 		"$(dracut_crypttab | paste -sd '|')"
 
 	# dracut is asked only for a line without "x-initrd.attach" or
 	# "force"
-	echo "cr_root UUID=1111 none x-initrd.attach" > "$workdir/crypttab"
+	echo "root UUID=1111 none x-initrd.attach" > "$workdir/crypttab"
 	dracut() { echo asked >> "$workdir/dracut-asked"; }
-	is "only initrd lines" "cr_root UUID=1111 none x-initrd.attach" "$(dracut_crypttab)"
+	is "only initrd lines" "root UUID=1111 none x-initrd.attach" "$(dracut_crypttab)"
 	[ ! -e "$workdir/dracut-asked" ] || fail "dracut was asked"
 
 	# Without /etc/crypttab, there is nothing to copy
@@ -4706,12 +4706,12 @@ t_crypttab_cpio()
 	load
 	local tmpdir="$workdir/tmp"
 	mkdir -p "$tmpdir"
-	crypttab_cpio "$workdir/a.cpio" "cr_root UUID=1111 none x-initrd.attach"
+	crypttab_cpio "$workdir/a.cpio" "root UUID=1111 none x-initrd.attach"
 	sleep 1
-	crypttab_cpio "$workdir/b.cpio" "cr_root UUID=1111 none x-initrd.attach"
+	crypttab_cpio "$workdir/b.cpio" "root UUID=1111 none x-initrd.attach"
 	cmp -s "$workdir/a.cpio" "$workdir/b.cpio" || fail "two archives of the same crypttab differ"
-	is "content" "cr_root UUID=1111 none x-initrd.attach" "$(cpio --quiet -i --to-stdout etc/crypttab < "$workdir/a.cpio")"
-	crypttab_cpio "$workdir/c.cpio" "cr_root UUID=1111 none"
+	is "content" "root UUID=1111 none x-initrd.attach" "$(cpio --quiet -i --to-stdout etc/crypttab < "$workdir/a.cpio")"
+	crypttab_cpio "$workdir/c.cpio" "root UUID=1111 none"
 	cmp -s "$workdir/a.cpio" "$workdir/c.cpio" && fail "two crypttabs give the same archive"
 	return 0
 }
@@ -4751,11 +4751,11 @@ t_uki_cmdline_text()
 {
 	load
 	local UKI=local UKI_CMDLINE=yes
-	kernel_cmdline() { echo "root=/dev/mapper/cr_root quiet resume=/dev/mapper/cr_swap"; }
+	kernel_cmdline() { echo "root=/dev/mapper/root quiet resume=/dev/mapper/swap"; }
 	is "yes" "yes, in the addon of each entry" "$(uki_cmdline_text)"
 	UKI_CMDLINE=no
-	is "local" "no, not used: quiet resume=/dev/mapper/cr_swap" "$(uki_cmdline_text)"
-	kernel_cmdline() { echo "root=/dev/mapper/cr_root ro"; }
+	is "local" "no, not used: quiet resume=/dev/mapper/swap" "$(uki_cmdline_text)"
+	kernel_cmdline() { echo "root=/dev/mapper/root ro"; }
 	is "nothing lost" "no" "$(uki_cmdline_text)"
 	return 0
 }
@@ -5170,8 +5170,8 @@ t_initrd_inputs()
 	load
 	local a="$workdir/root-a" b="$workdir/root-b" first
 	mkdir -p "$a/etc/dracut.conf.d" "$b/etc/dracut.conf.d"
-	echo "cr_root UUID=1 none" > "$a/etc/crypttab"
-	echo "cr_root UUID=1 none" > "$b/etc/crypttab"
+	echo "root UUID=1 none" > "$a/etc/crypttab"
+	echo "root UUID=1 none" > "$b/etc/crypttab"
 	first="$(initrd_inputs "$a" 7.3.5-1-default)"
 	is "same files" "$first" "$(initrd_inputs "$b" 7.3.5-1-default)"
 	[ "$first" != "$(initrd_inputs "$a" 7.3.4-1-default)" ] || fail "another kernel gives the same hash"
@@ -5180,7 +5180,7 @@ t_initrd_inputs()
 	echo 'add_drivers+=" nvme "' > "$b/etc/dracut.conf.d/50-x.conf"
 	[ "$first" != "$(initrd_inputs "$b" 7.3.5-1-default)" ] || fail "a new dracut configuration gives the same hash"
 	rm "$b/etc/dracut.conf.d/50-x.conf"
-	echo "cr_root UUID=1 none tpm2-device=auto" > "$b/etc/crypttab"
+	echo "root UUID=1 none tpm2-device=auto" > "$b/etc/crypttab"
 	[ "$first" != "$(initrd_inputs "$b" 7.3.5-1-default)" ] || fail "a new crypttab gives the same hash"
 	return 0
 }
@@ -5196,7 +5196,7 @@ t_reuse_initrd_inputs()
 	mkdir -p "$boot_root/t" "$initrd_inputs_dir" "$root/etc"
 	touch "$boot_root/t/initrd-1"
 	echo "initrd /t/initrd-1" > "$workdir/parent.conf"
-	echo "cr_root UUID=1 none" > "$root/etc/crypttab"
+	echo "root UUID=1 none" > "$root/etc/crypttab"
 	settle_entry_token() { :; }
 	find_conf_file() { [ "$2" = 5 ] && echo "$workdir/parent.conf"; }
 	detect_parent() { parent_subvol=@/.snapshots/5/snapshot parent_snapshot=5; }
@@ -5206,7 +5206,7 @@ t_reuse_initrd_inputs()
 	dstinitrd=()
 	reuse_initrd 6 "@$root" 7.3.5-1-default > /dev/null || fail "an initrd with the same inputs is not reused"
 	is "initrd" "/t/initrd-1" "${dstinitrd[*]}"
-	echo "cr_root UUID=1 none tpm2-device=auto" > "$root/etc/crypttab"
+	echo "root UUID=1 none tpm2-device=auto" > "$root/etc/crypttab"
 	dstinitrd=()
 	reuse_initrd 6 "@$root" 7.3.5-1-default > /dev/null && fail "an initrd with another crypttab is reused"
 	is "no initrd" "" "${dstinitrd[*]}"
