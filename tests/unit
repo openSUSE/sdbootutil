@@ -154,6 +154,12 @@ setup_device()
 	dev="$(losetup --find --show "$workdir/luks.img")"
 }
 
+# systemd-cryptenroll opens /run/systemd/ask-password even for a cached password
+needs_ask_password()
+{
+	[ -n "$as_root" ] || [ -d /run/systemd/ask-password ] || skip "needs /run/systemd/ask-password"
+}
+
 ####### the assertions #######
 #
 # They report a failure and continue.  So one case shows all its
@@ -515,6 +521,7 @@ t_recovery_key_escrowed()
 # entry that holds the PIN is not rewritten
 t_erk_recovery_pin_env()
 {
+	needs_ask_password
 	CURRENT_PW="$BOOTSTRAP" RECOVERY_PIN="the-recovery-pin" load
 
 	out="$(enroll_recovery_key "$dev" 2>&1)"
@@ -528,6 +535,7 @@ t_erk_recovery_pin_env()
 # The difference is reported
 t_erk_diverging()
 {
+	needs_ask_password
 	CURRENT_PW="$BOOTSTRAP" KEY="the-recovery-key" RECOVERY_PIN="the-recovery-pin" load
 
 	out="$(enroll_recovery_key "$dev" 2>&1)"
@@ -544,6 +552,7 @@ t_erk_diverging()
 # because the answer must not depend on having a TPM2
 t_erk_unreachable_pin()
 {
+	needs_ask_password
 	CURRENT_PW="$BOOTSTRAP" KEY="the-recovery-key" load
 
 	# Called by enroll_recovery_key, from the sourced library
@@ -2729,6 +2738,7 @@ t_tr_run_with_secret()
 
 t_tr_enroll_password()
 {
+	needs_ask_password
 	CURRENT_PW="$BOOTSTRAP" PW="$SECRET" load
 	# shellcheck disable=SC2034  # read by the sourced library
 	arg_method=password
@@ -2751,6 +2761,7 @@ t_tr_enroll_password()
 
 t_tr_enroll_recovery_key()
 {
+	needs_ask_password
 	CURRENT_PW="$BOOTSTRAP" KEY="$SECRET" load
 
 	traced enroll_recovery_key "$dev" &> /dev/null
@@ -2762,6 +2773,7 @@ t_tr_enroll_recovery_key()
 # The generated recovery key is printed once.  It appears nowhere else
 t_tr_generated_key()
 {
+	needs_ask_password
 	CURRENT_PW="$BOOTSTRAP" load
 	local key
 
@@ -3425,7 +3437,8 @@ t_uki()
 	head -c 4096 /dev/urandom > "$workdir/linux"
 	head -c 4096 /dev/urandom > "$workdir/initrd"
 
-	build_uki "$workdir/linux" "$workdir/initrd" "root=UUID=1 quiet" /usr/lib/os-release 7.3.4-1-default "$uki" || \
+	echo "ID=test" > "$workdir/os-release"
+	build_uki "$workdir/linux" "$workdir/initrd" "root=UUID=1 quiet" "$workdir/os-release" 7.3.4-1-default "$uki" || \
 		fail "build_uki failed"
 	is "command line" "root=UUID=1 quiet" "$(pe_section_text "$uki" .cmdline)"
 	is "uname" "7.3.4-1-default" "$(pe_section_text "$uki" .uname)"
