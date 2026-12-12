@@ -3735,6 +3735,8 @@ t_remove_mok()
 	mok_deletion_pending() { [ -n "$t_pending" ]; }
 	mok_request() { echo "$*" > "$workdir/rm-request"; }
 	uki_rotation_text() { echo "ROTATION STATE"; }
+	signed_only_by() { :; }
+	systemctl() { echo "$*" >> "$workdir/rm-systemctl"; }
 	out="$( (remove_mok "$secureboot_certificate") 2>&1)" && fail "the current key removed"
 	says "current key" "$out" "signs the UKIs of this system"
 	out="$( (remove_mok) 2>&1)" && fail "the old key removed before the UKIs are signed again"
@@ -3745,6 +3747,7 @@ t_remove_mok()
 	certificate_fingerprint "$secureboot_certificate" > "$mok_resigned"
 	remove_mok > /dev/null 2>&1 || fail "remove_mok failed"
 	says "deletion requested" "$(cat "$workdir/rm-request")" "--delete $tmpdir/remove-mok.der"
+	says "the next boot finishes" "$(cat "$workdir/rm-systemctl")" "enable sdbootutil-sync-mok.service"
 	t_pending=1
 	says "already requested" "$(remove_mok 2>&1)" "waits for MokManager"
 	t_pending="" t_old_state=missing
@@ -3758,7 +3761,7 @@ t_uki_key_sync()
 {
 	load
 	local secureboot_certificate="$workdir/sy-cert.pem" secureboot_certificate_old="$workdir/sy-cert.old.pem" mok_resigned="$workdir/sy-resigned"
-	local secureboot_certificate_next="$workdir/sy-cert.next.pem" UKI=local uki_config=local t_new t_old t_next
+	local secureboot_certificate_next="$workdir/sy-cert.next.pem" UKI=local uki_config=local t_new t_old t_next t_del=""
 	echo "new" > "$secureboot_certificate"
 	echo "next" > "$secureboot_certificate_next"
 	is_secure_boot() { true; }
@@ -3771,6 +3774,7 @@ t_uki_key_sync()
 		esac
 	}
 	certificate_fingerprint() { echo "FP-$(cat "$1")"; }
+	mok_deletion_pending() { [ -n "$t_del" ]; }
 	uki_key_promote() { echo "promote" >> "$workdir/sy-calls"; echo "old" > "$secureboot_certificate_old"; rm "$secureboot_certificate_next"; }
 	resign_all_ukis() { echo "resign" >> "$workdir/sy-calls"; }
 	systemctl() { echo "$2" >> "$workdir/sy-calls"; }
@@ -3781,11 +3785,16 @@ t_uki_key_sync()
 	: > "$workdir/sy-calls"
 	t_next=enrolled t_old=enrolled
 	uki_key_sync > /dev/null 2>&1
-	is "the next key takes over, and signs again" "promote resign" "$(paste -sd ' ' "$workdir/sy-calls")"
+	is "the next key takes over, signs again, and waits for remove-mok" "promote resign disable" "$(paste -sd ' ' "$workdir/sy-calls")"
 	is "recorded" "FP-new" "$(cat "$mok_resigned")"
 	: > "$workdir/sy-calls"
 	uki_key_sync > /dev/null 2>&1
-	is "once, waits for remove-mok" "" "$(paste -sd ' ' "$workdir/sy-calls")"
+	is "once, waits for remove-mok" "disable" "$(paste -sd ' ' "$workdir/sy-calls")"
+	: > "$workdir/sy-calls"
+	t_del=1
+	uki_key_sync > /dev/null 2>&1
+	is "the deletion waits for MokManager" "" "$(paste -sd " " "$workdir/sy-calls")"
+	t_del=""
 	# MOK cannot be read: both certificates look missing
 	t_new=missing t_old=missing
 	uki_key_sync > /dev/null 2>&1

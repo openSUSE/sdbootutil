@@ -1574,6 +1574,9 @@ remove_mok()
 	files="$(signed_only_by "$cert")"
 	[ -z "$files" ] || \
 		err "These files are signed only with the certificate \"$name\", so they do not boot without it: ${files//$'\n'/ }.  Make their entries again with 'sdbootutil add-kernel', or remove them"
+	# The next boot deletes the old certificate file, once it is out of
+	# MOK (see `uki_key_sync`)
+	systemctl --quiet enable sdbootutil-sync-mok.service 2> /dev/null || :
 	if [ "$(mok_state "$cert")" != "enrolled" ]; then
 		echo "The certificate \"$name\" is not in MOK" >&2
 		return 0
@@ -1609,8 +1612,9 @@ uki_key_promote()
 # `mok_request`), and the deletion of the old certificate is
 # `remove-mok`, run by a person, as its password must not go to the
 # journal.  sdbootutil-sync-mok.service runs it at boot.  The unit is
-# enabled when there is work for the next boot (see `uki_keys` and
-# `mok_enroll`), and it disables itself when there is none left
+# enabled when there is work for the next boot (see `uki_keys`,
+# `mok_enroll` and `remove_mok`), and it disables itself when there is
+# none left
 uki_key_sync()
 {
 	# The next key takes over once MOK has it.  When MOK cannot be read,
@@ -1651,8 +1655,10 @@ uki_key_sync()
 		fi
 	fi
 	# The work left: a rotation, or a certificate that MokManager did
-	# not enroll yet
-	if [ ! -e "$secureboot_certificate_next" ] && [ ! -e "$secureboot_certificate_old" ] && \
+	# not enroll yet.  An old certificate waits for `remove-mok`, run
+	# by a person, that enables the unit again
+	if [ ! -e "$secureboot_certificate_next" ] && \
+	   ! { [ -e "$secureboot_certificate_old" ] && { uki_resign_pending || mok_deletion_pending "$secureboot_certificate_old"; }; } && \
 	   ! { uki_selected && is_secure_boot && [ "$(mok_state)" != "enrolled" ]; }; then
 		systemctl --quiet disable sdbootutil-sync-mok.service 2> /dev/null || :
 	fi

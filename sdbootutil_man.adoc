@@ -212,6 +212,7 @@ instead, that makes the slots and the entries for the UKIs.  It never
 prints a password, so the deletion of the old
 certificate is left to *remove-mok*.  The unit is enabled when there is
 work for the next boot, and it disables itself when there is none left.
+An old certificate is not work for it: *remove-mok* enables it again.
 
 == Other commands
 
