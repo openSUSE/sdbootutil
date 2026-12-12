@@ -1,0 +1,76 @@
+# The tests of every commit: shellcheck, and tests/unit as root and
+# without root.  They run in Tumbleweed, as the code needs its systemd
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  commits:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      # The commits of the pull request, or the ones that the push added.
+      # A new branch, or a force push, is compared with the default branch
+      - id: list
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          BEFORE: ${{ github.event.before }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            range="$BASE..$HEAD"
+          elif git cat-file -e "$BEFORE^{commit}" 2> /dev/null; then
+            range="$BEFORE..$HEAD"
+          else
+            range="origin/$DEFAULT..$HEAD"
+          fi
+          commits="$(git rev-list --reverse "$range")"
+          [ -n "$commits" ] || commits="$HEAD"
+          echo "list=$(echo "$commits" | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: commits
+    strategy:
+      fail-fast: false
+      matrix:
+        commit: ${{ fromJSON(needs.commits.outputs.list) }}
+    runs-on: ubuntu-latest
+    # A case that waits for a password never ends.  Stop it
+    timeout-minutes: 20
+    # Root needs loop devices, mounts and the keyring
+    container:
+      image: registry.opensuse.org/opensuse/tumbleweed:latest
+      options: --privileged
+    steps:
+      - name: Install
+        run: |
+          zypper -n --gpg-auto-import-keys in --no-recommends \
+            git-core ShellCheck jq keyutils cryptsetup openssl cpio binutils \
+            diffutils findutils gawk util-linux util-linux-systemd \
+            systemd systemd-boot systemd-experimental udev libtss2-tcti-device0 tpm2.0-tools
+          # The paths that the tests mount over.  A real system has them
+          mkdir -p /var/lib/systemd /var/lib/pcrlock.d /var/lib/sdbootutil \
+            /etc/kernel /etc/default /etc/sysconfig /.snapshots
+          touch /etc/crypttab
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.commit }}
+      - name: shellcheck
+        run: |
+          shellcheck -S style sdbootutil
+          shellcheck -S warning tests/unit tests/swtpm
+      - name: unit, as root
+        run: tests/unit
+      # 77: the tests skipped themselves (an older commit needs root)
+      - name: unit, without root
+        run: |
+          chmod -R a+rX .
+          runuser -u nobody -- env HOME=/tmp tests/unit || [ "$?" = 77 ]
