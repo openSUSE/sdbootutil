@@ -1146,8 +1146,7 @@ t_sdboot_timeout()
 	is "--no-variables" -1 "$(get_timeout_sdboot)"
 }
 
-# `entry_is_complete`: an entry is kept only when all its files are in
-# the ESP, it has an initrd, and it points to the kernel just installed
+# `entry_is_complete` needs all the files, an initrd and the new kernel
 # shellcheck disable=SC2034  # read by the sourced library
 t_entry_complete()
 {
@@ -1193,8 +1192,7 @@ t_find_grub2_bls()
 	is "other snapshot" /.snapshots/3/snapshot/usr/share/grub2/x86_64-efi/grubbls.efi "$(find_grub2_bls 3)"
 }
 
-# `bootloader_version` reads the version that the binary embeds.  For
-# grub2-bls the time of the file is appended
+# `bootloader_version` reads the embedded version, grub2-bls adds the file time
 # shellcheck disable=SC2329  # called by the sourced library
 t_bootloader_version()
 {
@@ -1250,9 +1248,7 @@ grub2_bls_locks()
 	rm -f "$workdir/locks"
 }
 
-# The order of the merged 710 component follows the version of GRUB2.
-# 2.16 measures the initrd after the cmdline.  2.12 sends the cmdline
-# without the null termination
+# The order and the null of the 710 component follow the GRUB2 version
 # shellcheck disable=SC2034  # read by the sourced library
 t_pcrlock_grub2_bls_710()
 {
@@ -1286,8 +1282,7 @@ t_pcrlock_grub2_bls_710()
 	is "temporary files" "" "$(ls "$tmpdir")"
 }
 
-# PCR 8 has the lines of the entry that GRUB2 runs, and PCR 9 the
-# files of the entries
+# PCR 8 has the lines of the entry that GRUB2 runs, PCR 9 the entry files
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_pcrlock_grub2_bls_entries()
 {
@@ -1322,8 +1317,7 @@ t_pcrlock_grub2_bls_entries()
 	[ -s "$d/643-grub2-bls-entry-files.pcrlock.d/generated-0.pcrlock" ] || fail "no initial variation"
 }
 
-# `pcrlock_grub2_bls`: the drive prefix only before 2.13, missing files
-# skip the entry, and the merged 710 component keeps 2 variations
+# `pcrlock_grub2_bls`: drive prefix before 2.13, missing files, 2 variations
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_pcrlock_grub2_bls()
 {
@@ -3314,8 +3308,7 @@ t_dps_addon_crypttab()
 	return 0
 }
 
-# In a chroot, "/" can be a directory and not a mount point.  Then
-# nothing is written with an empty "root=", and DPS is not assumed
+# Without a mount on "/", no empty "root=" is written and DPS is not assumed
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_root_not_mounted()
 {
@@ -3335,8 +3328,7 @@ t_root_not_mounted()
 	return 0
 }
 
-# The variables of /etc/sysconfig/bootloader are not taken from
-# /etc/default/sdbootutil.  sdbootutil already used them
+# /etc/default/sdbootutil does not change the variables of /etc/sysconfig/bootloader
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_config_bootloader_vars()
 {
@@ -3738,7 +3730,7 @@ t_remove_mok()
 	mok_deletion_pending() { [ -n "$t_pending" ]; }
 	mok_request() { echo "$*" > "$workdir/rm-request"; }
 	uki_rotation_text() { echo "ROTATION STATE"; }
-	signed_only_by() { :; }
+	signed_only_by() { echo "${t_files:-}"; }
 	systemctl() { echo "$*" >> "$workdir/rm-systemctl"; }
 	out="$( (remove_mok "$secureboot_certificate") 2>&1)" && fail "the current key removed"
 	says "current key" "$out" "signs the UKIs of this system"
@@ -3755,6 +3747,11 @@ t_remove_mok()
 	says "already requested" "$(remove_mok 2>&1)" "waits for MokManager"
 	t_pending="" t_old_state=missing
 	says "not in MOK" "$(remove_mok 2>&1)" "is not in MOK"
+	local t_files=/a.efi
+	says "not in MOK, with files" "$(remove_mok 2>&1)" "is not in MOK"
+	t_old_state=enrolled
+	out="$( (remove_mok) 2>&1)" && fail "removed while a file needs it"
+	says "a file needs it" "$out" "signed only with the certificate"
 	return 0
 }
 
@@ -3990,6 +3987,11 @@ CERT
 	! uki_signer_changed || fail "the certificate is in the event log"
 	t_uki=""
 	uki_signer_changed || fail "a kernel follows a UKI"
+	bootctl() { return 1; }
+	! uki_signer_changed || fail "no default entry"
+	bootctl() { echo "[{\"isDefault\": true, \"type\": \"type2\", \"linux\": \"/EFI/Linux/u.efi\"}]"; }
+	! uki_signer_changed || fail "a type 2 UKI follows a UKI"
+	bootctl() { echo "[{\"isDefault\": true${t_uki:+, \"uki\": \"$t_uki\"}}]"; }
 	unset 'eventlog[1127e1da9cb649284d726ac1b94b964d07603ecc8d977da7020e66ef185c1182]'
 	! uki_signer_changed || fail "a kernel follows a kernel"
 	t_uki=uki.efi

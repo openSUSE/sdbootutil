@@ -1364,6 +1364,7 @@ signed_only_by()
 {
 	local fp current file signers
 	fp="$(certificate_fingerprint "$1")"
+	[ -n "$fp" ] || err "Cannot read the certificate $1"
 	current="$(certificate_fingerprint "$secureboot_certificate")"
 	while read -r file; do
 		[ -f "$boot_root$file" ] || continue
@@ -1372,7 +1373,8 @@ signed_only_by()
 			echo "$file"
 		fi
 	done < <(bootctl list --json=short 2> /dev/null | \
-		jq -r '.[] | (.uki // empty), (.addons[]? | .globalAddon // .localAddon // empty)' | sort -u)
+		jq -r '.[] | (.uki // (select(.type == "type2") | .linux) // empty),
+			(.addons[]? | .globalAddon // .localAddon // empty)' | sort -u)
 }
 
 # Make the key that signs the UKIs if it is missing, and import the
@@ -1431,7 +1433,9 @@ list_mok()
 # MokManager
 mok_deletion_pending()
 {
-	mokutil --list-delete 2> /dev/null | grep -qiF "$(openssl x509 -in "$1" -noout -fingerprint -sha1 2> /dev/null | cut -d= -f2)"
+	local fp
+	fp="$(openssl x509 -in "$1" -noout -fingerprint -sha1 2> /dev/null | cut -d= -f2)"
+	[ -n "$fp" ] && mokutil --list-delete 2> /dev/null | grep -qiF "$fp"
 }
 
 # Whether the UKIs in the ESP still have to be signed with the new key:
@@ -1565,9 +1569,6 @@ remove_mok()
 	if uki_resign_pending && [ "$(certificate_fingerprint "$cert")" = "$(certificate_fingerprint "$secureboot_certificate_old")" ]; then
 		err "The UKIs are not signed with the new key yet: $(uki_rotation_text)"
 	fi
-	files="$(signed_only_by "$cert")"
-	[ -z "$files" ] || \
-		err "These files are signed only with the certificate \"$name\", so they do not boot without it: ${files//$'\n'/ }.  Make their entries again with 'sdbootutil add-kernel', or remove them"
 	# The next boot deletes the old certificate file, once it is out of
 	# MOK (see `uki_key_sync`)
 	systemctl --quiet enable sdbootutil-sync-mok.service 2> /dev/null || :
@@ -1575,6 +1576,9 @@ remove_mok()
 		echo "The certificate \"$name\" is not in MOK" >&2
 		return 0
 	fi
+	files="$(signed_only_by "$cert")"
+	[ -z "$files" ] || \
+		err "These files are signed only with the certificate \"$name\", so they do not boot without it: ${files//$'\n'/ }.  Make their entries again with 'sdbootutil add-kernel', or remove them"
 	if mok_deletion_pending "$cert"; then
 		echo "The deletion of the certificate \"$name\" waits for MokManager at the next boot" >&2
 		return 0
@@ -3339,15 +3343,16 @@ create_boot_options()
 # when it is needed (see `update_dps_addon`)
 uki_addon_cmdline()
 {
-	local subvol="$1" param params=()
+	local subvol="$1" param params=() options
 	if [ "$UKI_CMDLINE" = "no" ]; then
 		[ -z "$subvol" ] || echo "rootflags=subvol=$subvol"
 		return 0
 	fi
+	options="$(create_boot_options "$subvol")" || return
 	while read -r param; do
 		[[ "$param" != root=* ]] || continue
 		params+=("$param")
-	done < <(cmdline_params "$(create_boot_options "$subvol")")
+	done < <(cmdline_params "$options")
 	echo "${params[*]}"
 }
 
@@ -4319,7 +4324,8 @@ update_all_entries()
 		local kv
 		find_kernels "$snapshot"
 		for kv in "${!found_kernels[@]}"; do
-			[ -z "$(linked_entry_ids "$kv" "$snapshot")" ] || install_kernel "$snapshot" "$kv"
+			[ -n "$(linked_entry_ids "$kv" "$snapshot")" ] || continue
+			install_kernel "$snapshot" "$kv"
 		done
 	fi
 
@@ -4524,7 +4530,7 @@ deployed_bootloader()
 
 bootloader_version()
 {
-	local fn="$1"
+	local fn="$1" v
 	[ -n "$fn" ] || fn="$(deployed_bootloader)"
 	[ -e "$fn" ] || return 1
 	if is_sdboot; then
@@ -7029,16 +7035,17 @@ shim_changed()
 }
 
 # shim measures into PCR 7 the certificate that verifies the default
-# entry.  A UKI has our certificate, a kernel the one of shim.  So PCR 7
-# changes when our certificate is the next one and not in this boot, or
-# the other way.  The event is the MokListRT variable data: the name,
-# and the owner GUID with the certificate
+# entry: ours for a UKI, the one of shim for a kernel.  PCR 7 changes
+# when the default is a UKI and our certificate is not in this boot, or
+# the other way.  The event has the name MokListRT, the owner and the DER
 uki_signer_changed()
 {
 	local guid='\x50\xab\x5d\x60\x46\xe0\x00\x43\xab\xb6\x3d\xd8\x10\xdd\x8b\x23'
-	local der="$tmpdir/uki-signer.der" size digest uki
+	local der="$tmpdir/uki-signer.der" size digest kind
 	is_secure_boot && [ -e "$secureboot_certificate" ] || return 1
-	uki="$(bootctl list --json=short 2> /dev/null | jq -r 'first(.[] | select(.isDefault)) | .uki // empty')"
+	kind="$(bootctl list --json=short 2> /dev/null | \
+		jq -r 'first(.[] | select(.isDefault)) | if .uki or .type == "type2" then "uki" else "kernel" end')"
+	[ -n "$kind" ] || return 1
 	openssl x509 -in "$secureboot_certificate" -outform DER -out "$der" 2> /dev/null || return 1
 	size="$(( $(stat -c %s "$der") + 16 ))"
 	read -r digest _ < <({
@@ -7048,7 +7055,7 @@ uki_signer_changed()
 		cat "$der"
 	} | sha256sum)
 	parse_eventlog
-	if [ -n "$uki" ]; then
+	if [ "$kind" = "uki" ]; then
 		[ -z "${eventlog["$digest"]+_}" ]
 	else
 		[ -n "${eventlog["$digest"]+_}" ]
@@ -8232,7 +8239,7 @@ rebind_tpm2_slots()
 		[ "$dev" = "$anchor" ] || \
 			[[ "$(crypttab_field "$dev" options)" != *"tpm2-measure-pcr=yes"* ]] || \
 			remove_crypttab_option "$dev" 'tpm2-measure-pcr=yes'
-		bindings["$dev"]="$(tpm2_slot_binding "$dev")"
+		bindings["$dev"]="$(tpm2_slot_binding "$dev")" || continue
 		[ "${bindings["$dev"]}" = "plain" ] || continue
 		# Read the crypttab of the initrd only when a slot needs it.  This is
 		# because this function runs after every update of the predictions
@@ -8293,7 +8300,7 @@ drop_type1_tpm2_slots()
 		! pcr15_unbound_device "$dev" "$anchor" || uki='(bound | not)'
 		slots="$(luks_header "$dev" | jq -r "$jq_tpm2_token_defs"'
 			[.tokens[] | select(pcrlock)] | select(any('"$uki"'))
-			| [.[] | select('"$uki"' | not) | .keyslots[]] | join(",")')"
+			| [.[] | select('"$uki"' | not) | .keyslots[]] | join(",")')" || continue
 		[ -n "$slots" ] || continue
 		info "Removing the TPM2 slots $slots of $dev, made for the kernel and the initrd"
 		# Removing a slot does not need to open the device
