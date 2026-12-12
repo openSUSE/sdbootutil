@@ -66,8 +66,11 @@ Requires:       (%{name}-snapper if (snapper and btrfsprogs))
 Requires:       (%{name}-tukit if read-only-root-fs)
 # objcopy and objdump, to build, read and sign the UKIs and addons
 Requires:       binutils
+Requires:       cpio
 # 2.4.0 for --disable-external-tokens, used to validate a password
 Requires:       cryptsetup >= 2.4.0
+Requires:       diffutils
+Requires:       dracut
 Requires:       dracut-pcr-signature
 Requires:       e2fsprogs
 Requires:       efibootmgr
@@ -79,6 +82,7 @@ Requires:       sed
 Requires:       tpm2.0-tools
 # For bootctl and systemd-pcrlock
 Requires:       udev
+Requires:       util-linux-systemd
 Supplements:    ((grub2-x86_64-efi-bls and shim) unless (grub2-x86_64-efi or grub2-arm64-efi or grub2-riscv64-efi))
 Supplements:    ((systemd-boot and shim) unless (grub2-x86_64-efi or grub2-arm64-efi or grub2-riscv64-efi))
 # Removes the dropped kernel-install plugin from installed systems
@@ -162,6 +166,7 @@ Summary:        Dracut module to measure PCR 15
 BuildRequires:  pkgconfig
 BuildRequires:  rpm-config-SUSE
 BuildRequires:  pkgconfig(dracut)
+Requires:       dracut
 BuildArch:      noarch
 
 %description dracut-measure-pcr
