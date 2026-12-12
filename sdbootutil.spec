@@ -62,6 +62,8 @@ Source:         %{name}-%{version}.tar
 BuildRequires:  rubygem(asciidoctor)
 BuildRequires:  systemd-rpm-macros
 Requires:       %{name}-dracut-measure-pcr
+Requires:       (%{name}-snapper if (snapper and btrfsprogs))
+Requires:       (%{name}-tukit if read-only-root-fs)
 # objcopy and objdump, to build, read and sign the UKIs and addons
 Requires:       binutils
 # 2.4.0 for --disable-external-tokens, used to validate a password
@@ -71,12 +73,10 @@ Requires:       e2fsprogs
 Requires:       efibootmgr
 Requires:       jq
 Requires:       keyutils
+Requires:       libtss2-tcti-device0
 Requires:       qrencode
 Requires:       sed
-Requires:       (%{name}-snapper if (snapper and btrfsprogs))
-Requires:       (%{name}-tukit if read-only-root-fs)
 Requires:       tpm2.0-tools
-Requires:       libtss2-tcti-device0
 # For bootctl and systemd-pcrlock
 Requires:       udev
 Supplements:    ((grub2-x86_64-efi-bls and shim) unless (grub2-x86_64-efi or grub2-arm64-efi or grub2-riscv64-efi))
@@ -193,23 +193,23 @@ install -D -m 644 pcrlock-service-override.conf \
 
 # Enrollment service
 install -m 755 %{name}-enroll %{buildroot}%{_bindir}/%{name}-enroll
-install -D -m 644 %{name}-enroll.service %{buildroot}/%{_unitdir}/%{name}-enroll.service
+install -D -m 644 %{name}-enroll.service %{buildroot}%{_unitdir}/%{name}-enroll.service
 
 # Jeos module
 install -D -m 644 jeos-firstboot-enroll-override.conf \
-	%{buildroot}%{_prefix}/lib/systemd/system/jeos-firstboot.service.d/jeos-firstboot-enroll-override.conf
+	%{buildroot}%{_unitdir}/jeos-firstboot.service.d/jeos-firstboot-enroll-override.conf
 install -D -m 644 jeos-firstboot-enroll %{buildroot}%{_datadir}/jeos-firstboot/modules/enroll
 install -D -m 644 jeos-firstboot-uki %{buildroot}%{_datadir}/jeos-firstboot/modules/uki
 install -D -m 644 jeos-firstboot-uki-override.conf \
-	%{buildroot}%{_prefix}/lib/systemd/system/jeos-firstboot.service.d/jeos-firstboot-uki-override.conf
+	%{buildroot}%{_unitdir}/jeos-firstboot.service.d/jeos-firstboot-uki-override.conf
 
 # Snapper
 install -D -m 755 10-%{name}.snapper %{buildroot}%{_prefix}/lib/snapper/plugins/10-%{name}.snapper
 install -D -m 644 snapper-override.conf \
-	%{buildroot}%{_prefix}/lib/systemd/system/snapperd.service.d/sdbootutil-override.conf
+	%{buildroot}%{_unitdir}/snapperd.service.d/sdbootutil-override.conf
 for service in backup boot cleanup timeline; do
 	install -D -m 644 snapper-override.conf \
-		%{buildroot}%{_prefix}/lib/systemd/system/snapper-"$service".service.d/sdbootutil-override.conf
+		%{buildroot}%{_unitdir}/snapper-"$service".service.d/sdbootutil-override.conf
 done
 
 # Tukit
@@ -222,8 +222,8 @@ install -D -m 644 completions/bash_sdbootutil %{buildroot}%{_datadir}/bash-compl
 # Dracut module
 install -D -m 755 module-setup.sh %{buildroot}%{_prefix}/lib/dracut/modules.d/50measure-pcr/module-setup.sh
 install -D -m 755 measure-pcr-generator.sh %{buildroot}%{_prefix}/lib/dracut/modules.d/50measure-pcr/measure-pcr-generator.sh
-install -D -m 644 measure-pcr-boundary.service %{buildroot}/%{_prefix}/lib/dracut/modules.d/50measure-pcr/measure-pcr-boundary.service
-install -D -m 644 measure-pcr-pcrextend.conf %{buildroot}/%{_prefix}/lib/dracut/modules.d/50measure-pcr/measure-pcr-pcrextend.conf
+install -D -m 644 measure-pcr-boundary.service %{buildroot}%{_prefix}/lib/dracut/modules.d/50measure-pcr/measure-pcr-boundary.service
+install -D -m 644 measure-pcr-pcrextend.conf %{buildroot}%{_prefix}/lib/dracut/modules.d/50measure-pcr/measure-pcr-pcrextend.conf
 
 # kernel-install must not touch the entries of sdbootutil
 install -D -m 644 kernel-install.conf %{buildroot}%{_prefix}/lib/kernel/install.conf.d/50-%{name}.conf
