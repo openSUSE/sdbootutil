@@ -67,10 +67,6 @@ Unlike standard systemd-boot which assumes one OS instance per kernel version, s
 With the layout `bls`, `kernel-install remove` deletes the entries of every
 snapshot for that kernel, and the directory they share.
 
-**`kernelhooks.lua`** - the old rpm file trigger. Still in the tree, but **not
-shipped**: the spec stopped installing it in `70013d1` (2023-07-26) and nothing
-references it. Kept for future work; it is not part of any current code path.
-
 **Transactional vs Non-Transactional:**
 - **Transactional (MicroOS):** Kernel entries added in `set-default-snapshot-post` after transaction completes
 - **Non-Transactional (Tumbleweed):** Kernel entries added immediately in `create-snapshot-post`
