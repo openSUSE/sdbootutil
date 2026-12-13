@@ -147,6 +147,31 @@ List the encrypted devices that sdbootutil manages.
 Copy to the ESP a policy that the *systemd-pcrlock* service made for
 fwupd.  The service calls it; you do not need to.
 
+=== Methods
+
+*tpm2*::
+The TPM2 opens the disks, during the boot only.
+
+*tpm2+pin*::
+The same, with a PIN at every boot.
+
+*tpm2+fido2*::
+The TPM2 and a FIDO2 key together.  The key must be plugged in at
+every boot.  It asks for its own PIN, if it has one.  This needs
+systemd 263 in every boot entry.
+
+*tpm2+pin+fido2*::
+The same, with a TPM2 PIN.  When the key has a PIN, this is the same
+PIN.
+
+*fido2*::
+A FIDO2 key alone.
+
+*password*, *recovery-key*::
+A password, or a recovery key made by systemd.
+
+A TPM2 method replaces the slots of the other TPM2 methods.
+
 == Secure Boot commands
 
 These commands are for the key that signs the UKIs and their addons
@@ -243,7 +268,7 @@ a bug report.  With *--full*, show every detail.
 *--secure-boot*:: With *install*, install shim too.
 *--only-default*:: List only the default entry.
 *--default-snapshot*:: Use the default snapshot, not the running one.
-*--method* _METHOD_:: The way to open the disks: *tpm2*, *tpm2+pin*, *fido2*, *password* or *recovery-key*.
+*--method* _METHOD_:: The way to open the disks: *tpm2*, *tpm2+pin*, *tpm2+fido2*, *tpm2+pin+fido2*, *fido2*, *password* or *recovery-key*.  See *Methods*.
 *--devices* _DEVICES_:: Comma separated list of devices to enroll or unenroll.
 *--pcr* _PCRS_:: Comma separated list of PCRs for the TPM2 policy.  PCRs that cannot be predicted are left out.
 *--strict*:: Use all the PCRs of *--pcr*, or nothing.
@@ -542,6 +567,20 @@ that you will type at every boot, and for the recovery PIN:
 
 ----
 sdbootutil enroll --method tpm2+pin --ask-pin
+----
+
+Open the disks with the TPM2 and a FIDO2 key together.  The key must
+be plugged in at every boot.  It asks for its PIN, if it has one:
+
+----
+sdbootutil enroll --method tpm2+fido2
+----
+
+The same, with a PIN that the TPM2 checks too.  If the key has a PIN,
+give that one:
+
+----
+sdbootutil enroll --method tpm2+pin+fido2 --ask-pin
 ----
 
 Add a password to one device.  sdbootutil asks for a password that
