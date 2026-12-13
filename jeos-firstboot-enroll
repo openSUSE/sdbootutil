@@ -6,9 +6,11 @@ enroll_description=$"Enroll a device using TPM2 or FIDO2 key"
 crypt_keyid=""
 crypt_pw=""
 crypt_tpm_pin=""
+crypt_fido2_pin=""
 
 with_fido2=
 with_tpm2=
+with_tpm2_fido2=
 with_recovery_key=
 
 luks2_devices=()
@@ -75,6 +77,11 @@ enroll_systemd_firstboot() {
 
 	[ -z "$(systemd-cryptenroll --fido2-device=list 2>/dev/null)" ] || has_fido2=1
 	[ ! -e '/sys/class/tpm/tpm0' ] || has_tpm2=lock
+	# One slot for the TPM2 and the FIDO2 key needs systemd 263
+	local has_tpm2_fido2=
+	if [ -n "$has_tpm2" ] && [ -n "$has_fido2" ] && grep -qsa tpm2_fido2 /usr/lib*/systemd/libsystemd-shared-*.so; then
+		has_tpm2_fido2=1
+	fi
 
 	while true; do
 		local list=()
@@ -87,6 +94,8 @@ enroll_systemd_firstboot() {
 		fi
 		if [ -z "$with_tpm2" ] && [ -z "$with_fido2" ] && [ -n "$has_tpm2" ]; then
 			list+=('TPM2' $'Enroll TPM2 based token' 'TPM2_interactive' 'Enroll TPM2 based token with PIN')
+			[ -z "$has_tpm2_fido2" ] || list+=('TPM2_FIDO2' $'Enroll TPM2 and FIDO2 token together'
+			                                   'TPM2_FIDO2_interactive' $'Enroll TPM2 and FIDO2 token together, with PIN')
 		fi
 		if [ -z "$crypt_pw" ]; then
 			if [ -n "$password" ]; then
@@ -106,19 +115,29 @@ enroll_systemd_firstboot() {
 			fi
 			break;
 		elif [ "$result" = 'FIDO2' ]; then
+			d --insecure --passwordbox $"Enter the PIN of the FIDO2 token (empty if it has none)" 0 0
+			crypt_fido2_pin="$result"
 			with_fido2=1
 		elif [ "$result" = 'TPM2' ]; then
 			with_tpm2="$has_tpm2"
-		elif [ "$result" = 'TPM2_interactive' ]; then
+		elif [ "$result" = 'TPM2_FIDO2' ]; then
+			d --insecure --passwordbox $"Enter the PIN of the FIDO2 token (empty if it has none)" 0 0
+			crypt_fido2_pin="$result"
+			with_tpm2="$has_tpm2"
+			with_tpm2_fido2=1
+		elif [ "$result" = 'TPM2_interactive' ] || [ "$result" = 'TPM2_FIDO2_interactive' ]; then
+			local fido2='' pin='' prompt=$"Enter new PIN (actually just passphrase)"
+			[ "$result" = 'TPM2_interactive' ] || { fido2=1; prompt=$"Enter new PIN.  If the FIDO2 token has a PIN, enter that one"; }
 			while true; do
-				d --insecure --passwordbox  $"Enter new PIN (actually just passphrase)" 0 0
+				d --insecure --passwordbox "$prompt" 0 0
 				if [ -z "$result" ]; then
 					d_styled --yesno $"Retry?" 0 0 || break
 					continue
 				fi
-				crypt_tpm_pin="$result"
+				# Kept only once confirmed
+				pin="$result"
 				d --insecure --passwordbox  $"Confirm PIN" 0 0
-				[ "$crypt_tpm_pin" != "$result" ] || { with_tpm2="$has_tpm2"; break; }
+				[ "$pin" != "$result" ] || { crypt_tpm_pin="$pin"; with_tpm2="$has_tpm2"; with_tpm2_fido2="$fido2"; break; }
 				d --msgbox $"PINs don't match. Try again" 0 0
 			done
 		elif [ "$result" = 'recovery-key' ]; then
@@ -264,7 +283,7 @@ do_enroll() {
 	# What was chosen, so that the journal can answer "was anything
 	# enrolled at all, and what" without the person who ran firstboot
 	# having to remember the menu
-	log_enroll info "Enrolling:${with_recovery_key:+ recovery-key}${crypt_pw:+ password}${with_tpm2:+ tpm2}${crypt_tpm_pin:+ (with PIN)}${with_fido2:+ fido2}"
+	log_enroll info "Enrolling:${with_recovery_key:+ recovery-key}${crypt_pw:+ password}${with_tpm2:+ tpm2}${crypt_tpm_pin:+ (with PIN)}${with_tpm2_fido2:+ (with FIDO2)}${with_fido2:+ fido2}"
 
 	[ -z "$with_recovery_key" ] || {
 		# Note that if --no-reuse-initrd is used, then a new
@@ -305,26 +324,23 @@ do_enroll() {
 	}
 
 	if [ -n "$with_tpm2" ]; then
-		if [ -n "$crypt_tpm_pin" ]; then
-			d --infobox "Enrolling TPM2+PIN ..." 3 40
-			out="$(SDB_ADD_INITIAL_COMPONENT=1 PIN="$crypt_tpm_pin" run sdbootutil enroll --method=tpm2+pin 2> "$errfile")"
-			r="$?"
-			if [ $r -ne 0 ]; then
-				report_error "Error (TPM2+PIN): $(cat "$errfile")"
-				error=1
-			else
-				write_recovery_pin "$out"
-			fi
+		local method=tpm2
+		[ -z "$crypt_tpm_pin" ] || method+="+pin"
+		[ -z "$with_tpm2_fido2" ] || method+="+fido2"
+		local label="${method^^}"
+		if [ -n "$with_tpm2_fido2" ]; then
+			d --infobox "Enrolling $label ...\n\nConfirm the presence on the security token when it blinks" 6 60
 		else
-			d --infobox "Enrolling TPM2 ..." 3 40
-			out="$(SDB_ADD_INITIAL_COMPONENT=1 run sdbootutil enroll --method=tpm2 2> "$errfile")"
-			r="$?"
-			if [ $r -ne 0 ]; then
-				report_error "Error (TPM2): $(cat "$errfile")"
-				error=1
-			else
-				write_recovery_pin "$out"
-			fi
+			d --infobox "Enrolling $label ..." 3 40
+		fi
+		out="$(SDB_ADD_INITIAL_COMPONENT=1 PIN="$crypt_tpm_pin" FIDO2_PIN="$crypt_fido2_pin" \
+		       run sdbootutil enroll --method="$method" 2> "$errfile")"
+		r="$?"
+		if [ $r -ne 0 ]; then
+			report_error "Error ($label): $(cat "$errfile")"
+			error=1
+		else
+			write_recovery_pin "$out"
 		fi
 	fi
 
@@ -334,7 +350,7 @@ do_enroll() {
 		# the output that is captured here, so the user needs
 		# to be warned in advance
 		d --infobox "Enrolling FIDO2 ...\n\nConfirm the presence on the security token when it blinks" 6 60
-		out="$(run sdbootutil enroll --method=fido2 2> "$errfile")"
+		out="$(FIDO2_PIN="$crypt_fido2_pin" run sdbootutil enroll --method=fido2 2> "$errfile")"
 		r="$?"
 		[ $r -eq 0 ] || {
 			report_error "Error (FIDO2): $(cat "$errfile")"
