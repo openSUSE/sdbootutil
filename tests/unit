@@ -747,7 +747,7 @@ t_entry_snapshot_id()
 
 # `update_entry_conf` writes the options in one line.  This works when
 # the options have "&" or "|", and when the entry had more than one
-# options line
+# options line.  The new entry is recorded
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_update_entry_conf()
 {
@@ -756,8 +756,10 @@ t_update_entry_conf()
 	mkdir -p "$tmpdir"
 	printf 'title T\noptions root=UUID=1 quiet\noptions splash\nlinux /t/linux-1\n' > "$workdir/e.conf"
 	create_boot_options() { echo 'root=UUID=1 a=x&y b=c|d'; }
+	record_esp_file() { echo "$1" > "$workdir/recorded"; }
 	update_entry_conf "$workdir/e.conf" 5
 	is "entry" "$(printf 'title T\noptions    root=UUID=1 a=x&y b=c|d\nlinux /t/linux-1')" "$(cat "$workdir/e.conf")"
+	is "recorded" "$workdir/e.conf" "$(cat "$workdir/recorded")"
 	return 0
 }
 

@@ -4349,6 +4349,7 @@ update_entry_conf()
 		echo "$line"
 	done < "$conf" > "$tmpdir/entry.conf"
 	cp "$tmpdir/entry.conf" "$conf"
+	record_esp_file "$conf"
 }
 
 update_entry()
