@@ -33,6 +33,11 @@ store sdbootutil-enroll.pw "$PASSWORD"
 store sdbootutil-enroll.rk 1
 # For a PIN, use this line instead of the tpm2 one
 # store sdbootutil-enroll.tpm2+pin "SECRET_PIN"
+# For the TPM2 and a FIDO2 key together (systemd 263), the PIN of the
+# key, or 1 for a key without PIN
+# store sdbootutil-enroll.tpm2+fido2 "KEY_PIN"
+# The same with a PIN, that is also the PIN of the key
+# store sdbootutil-enroll.tpm2+pin+fido2 "SECRET_PIN"
 [ -z "$umount_var" ] || umount /var
 
 echo "root:$ROOT_HASH" | chpasswd -e
