@@ -82,8 +82,9 @@ for cmd in cryptsetup systemd-cryptenroll keyctl jq ${as_root:+losetup}; do
 done
 # Without a login (pam_keyinit), the user keyring is not in the session.
 # Then the user does not possess the keys that it adds, and cannot read
-# them.  This is also the case of root in a container
-keyctl link @u @s
+# them.  This is also the case of root in a container.  qemu-user (the
+# riscv64 builds of OBS) has no keyring at all
+keyctl link @u @s 2> /dev/null || skip "no kernel keyring"
 # Without root, a case that mounts over a file of the host is skipped
 [ -n "$as_root" ] || mount() { skip "needs root to mount"; }
 for key in "${KEYS[@]}"; do
