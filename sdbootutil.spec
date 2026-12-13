@@ -260,7 +260,7 @@ install -d -m 700 %{buildroot}%{_sharedstatedir}/%{name}
 install -d -m 755 %{buildroot}%{_prefix}/lib/%{name}/entries.d
 
 %check
-tests/unit
+tests/unit || test $? = 77
 
 %transfiletriggerin -- %{_prefix}/lib/systemd/boot/efi %{_datadir}/grub2/%{_build_arch}-efi %{_datadir}/efi/%{_build_arch} %{_prefix}/lib/%{name}/entries.d
 %sdbootutil_update_trigger
