@@ -51,7 +51,8 @@ BOOTSTRAP="bootstrap-password"
 # between cases, so that a case does not inherit what the case before
 # it left
 KEYS=(cryptenroll sdbootutil sdbootutil-key sdbootutil-pw sdbootutil-pin
-      sdbootutil-recovery-pin sdbootutil-tpm2-pin sdbootutil-mok-pw)
+      sdbootutil-recovery-pin sdbootutil-tpm2-pin sdbootutil-mok-pw
+      sdbootutil-fido2-pin fido2-pin)
 
 # A boot entry ID as `bootctl` reports it, for the entry_key cases
 ENTRY="opensuse-microos-7.2.3-1-default-10"
@@ -2954,6 +2955,49 @@ t_fido2_has_pin()
 	return 0
 }
 
+# The FIDO2 PIN reaches systemd-cryptenroll in %user:fido2-pin, only for the run
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_fido2_pin()
+{
+	FIDO2_PIN=env-pin load
+	local pin has_pin=1
+	fido2_has_pin() { [ -n "$has_pin" ]; }
+	seen() { keyctl pipe %user:fido2-pin > "$workdir/seen" 2> /dev/null || : > "$workdir/seen"; return "${1:-0}"; }
+	get_fido2_pin pin
+	is "from FIDO2_PIN" "env-pin" "$pin"
+	run_with_fido2_pin seen
+	is "given to the command" "env-pin" "$(cat "$workdir/seen")"
+	no_key fido2-pin
+	run_with_fido2_pin seen 3 && fail "the status of the command was lost"
+	no_key fido2-pin
+	(require_fido2_pin) < /dev/null || fail "FIDO2_PIN was not taken as the PIN"
+
+	env_fido2_pin=
+	printf '%s' "keyring-pin" | keyctl padd user sdbootutil-fido2-pin @u > /dev/null
+	get_fido2_pin pin
+	is "from the keyring" "keyring-pin" "$pin"
+	keyctl purge user sdbootutil-fido2-pin > /dev/null
+
+	get_fido2_pin pin
+	is "no PIN" "" "$pin"
+	run_with_fido2_pin seen
+	is "no PIN for the command" "" "$(cat "$workdir/seen")"
+	says "a key with a PIN needs a terminal" "$( (require_fido2_pin) < /dev/null 2>&1)" "no terminal"
+	has_pin=
+	(require_fido2_pin) < /dev/null || fail "a key without a PIN needs no terminal"
+
+	printf '%s' "own-pin" | keyctl padd user fido2-pin @u > /dev/null
+	env_fido2_pin=env-pin
+	run_with_fido2_pin seen
+	is "an entry already there is kept" "own-pin" "$(cat "$workdir/seen")"
+	key_is fido2-pin "own-pin"
+	keyctl purge user fido2-pin > /dev/null
+
+	arg_ask_fido2_pin=1
+	says "--ask-fido2-pin needs a terminal" "$( (get_fido2_pin pin) < /dev/null 2>&1)" "no terminal"
+	return 0
+}
+
 # The TPM2+FIDO2 slots need a systemd that knows them, also in every initrd
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_tpm2_fido2_support()
@@ -5801,6 +5845,7 @@ done <<-'EOF'
 	t_p15_binding               tpm2_slot_binding and unbound_tpm2_keyslots classify the TPM2 slots
 	t_have_slot                 have_slot matches the whole slot type
 	t_fido2_has_pin             fido2_has_pin reads the PIN column of the FIDO2 keys
+	t_fido2_pin                 the FIDO2 PIN reaches systemd-cryptenroll only for the run
 	t_tpm2_fido2_support        knows_tpm2_fido2, tpm2_slot_kinds and entries_without_tpm2_fido2 check the systemd version
 	t_unattended_tpm2_fido2     slot_is_unattended refuses a TPM2+FIDO2 slot
 	t_enrolled_tpm2_method      enrolled_tpm2_method names the TPM2 methods, also with FIDO2

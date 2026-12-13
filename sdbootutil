@@ -32,7 +32,8 @@ env_pw="$PW"
 env_pin="$PIN"
 env_recovery_pin="$RECOVERY_PIN"
 env_mok_pw="$MOK_PW"
-unset CURRENT_PW KEY PW PIN RECOVERY_PIN MOK_PW
+env_fido2_pin="$FIDO2_PIN"
+unset CURRENT_PW KEY PW PIN RECOVERY_PIN MOK_PW FIDO2_PIN
 
 DEBUG_LOG="/var/log/sdbootutil.log"
 verbose=
@@ -90,6 +91,7 @@ arg_ask_recovery_pin=
 arg_ask_pw=
 arg_ask_current_pw=
 arg_ask_mok_pw=
+arg_ask_fido2_pin=
 arg_method=
 arg_no_measure_pcr=
 arg_pcr=
@@ -278,6 +280,7 @@ helpandquit()
 		  --ask-pw		Ask the new password
 		  --ask-current-pw	Ask the password that already opens the devices
 		  --ask-mok-pw		Ask the password to type in MokManager
+		  --ask-fido2-pin	Ask the PIN of the FIDO2 key
 		  --method		"tpm2", "tpm2+pin", "tpm2+fido2", "tpm2+pin+fido2", "fido2",
 		                        "password", "recovery-key"
 		  --no-measure-pcr	Do not bind the TPM2 slots to the initrd (PCR 15); they
@@ -468,6 +471,7 @@ helpandquit()
 		                  parameter          variable      keyring (%u)
 		Current password  --ask-current-pw   CURRENT_PW    cryptenroll
 		Recovery PIN      --ask-recovery-pin RECOVERY_PIN  sdbootutil-recovery-pin
+		FIDO2 PIN         --ask-fido2-pin    FIDO2_PIN     sdbootutil-fido2-pin
 
 		Enrolled, as the new secret:
 
@@ -478,6 +482,9 @@ helpandquit()
 		Typed in MokManager, to enroll or delete a certificate:
 
 		MOK password      --ask-mok-pw       MOK_PW        sdbootutil-mok-pw
+
+		The FIDO2 PIN is the PIN of the FIDO2 key (--method=fido2,
+		tpm2+fido2).  With tpm2+pin+fido2, it is the TPM2 PIN.
 
 		The TPM2 PIN is typed at every boot; the recovery PIN
 		re-authorizes the pcrlock NVIndex, and PIN also names it when
@@ -7890,7 +7897,7 @@ get_device_password()
 	# Ask for the password only as a last resort, and only with
 	# --ask-current-pw.  Any other --ask-* option also means that
 	# someone is at a terminal and can type it
-	if [ -z "$pw" ] && [ -n "$arg_ask_key$arg_ask_pin$arg_ask_recovery_pin$arg_ask_pw$arg_ask_current_pw" ]; then
+	if [ -z "$pw" ] && [ -n "$arg_ask_key$arg_ask_pin$arg_ask_recovery_pin$arg_ask_pw$arg_ask_current_pw$arg_ask_fido2_pin" ]; then
 		ask_password "Password for $dev" pw
 		valid_password "$dev" pw || {
 			warn "The password does not unlock $dev"
@@ -8469,6 +8476,51 @@ fido2_has_pin()
 	return 1
 }
 
+# The PIN of the FIDO2 key, from --ask-fido2-pin, FIDO2_PIN or the
+# keyring entry %user:sdbootutil-fido2-pin, in the variable named $1.
+# It is asked only once
+asked_fido2_pin=
+get_fido2_pin()
+{
+	local -; set +x
+	local -n gfp_pin="$1"
+	[ -z "$arg_ask_fido2_pin" ] || [ -n "$asked_fido2_pin" ] || \
+		ask_password "PIN of the FIDO2 key" asked_fido2_pin
+	gfp_pin="${asked_fido2_pin:-$env_fido2_pin}"
+	[ -n "$gfp_pin" ] || gfp_pin="$(keyctl pipe %user:sdbootutil-fido2-pin 2> /dev/null)" || gfp_pin=
+}
+
+# systemd-cryptenroll asks for the PIN of the FIDO2 key.  Without a
+# terminal, it waits forever.  Fail when this would happen
+require_fido2_pin()
+{
+	local -; set +x
+	local pin
+	get_fido2_pin pin
+	[ -t 0 ] || [ -n "$pin" ] || keyctl id %user:fido2-pin &> /dev/null || ! fido2_has_pin || \
+		err "The FIDO2 key has a PIN, and there is no terminal to ask for it.  Give it in FIDO2_PIN or %user:sdbootutil-fido2-pin"
+}
+
+# Run "$@" with the PIN of the FIDO2 key in %user:fido2-pin.  There
+# systemd-cryptenroll reads it.  The entry is removed after the run.
+# An entry that is already there is left alone
+run_with_fido2_pin()
+{
+	local -; set +x
+	local pin keyid rc=0
+	get_fido2_pin pin
+	if [ -z "$pin" ] || keyctl id %user:fido2-pin &> /dev/null; then
+		"$@"
+		return
+	fi
+	keyid="$(echo -n "$pin" | keyctl padd user fido2-pin @s)" || return 1
+	# Only a backstop, for a run that is killed
+	keyctl timeout "$keyid" "$keyctl_timeout" || :
+	"$@" || rc=$?
+	keyctl unlink "$keyid" @s > /dev/null || warn "Failed to remove the key fido2-pin"
+	return "$rc"
+}
+
 # Whether the systemd in the root "$1" knows the TPM2 slots that also
 # need a FIDO2 token (systemd 263).  Older versions take them for plain
 # TPM2 slots, and fail to open them without saying why
@@ -8903,18 +8955,19 @@ enroll_tpm2()
 {
 	local dev="$1"
 	local pin_name="$2"
-	local extra_args=() kind=tpm2 what=TPM2
+	local extra_args=() kind=tpm2 what=TPM2 with_fido2_pin=()
 
 	if [ -n "${!pin_name:+set}" ]; then
 		what+="+PIN"
 		extra_args+=(--tpm2-with-pin=1)
 	fi
-	# With a PIN, the PIN of the FIDO2 key is the same PIN.  A key
-	# without a PIN asks for a touch only
+	# With a PIN, the PIN of the FIDO2 key is the same PIN.  Without
+	# one, it comes from `get_fido2_pin`
 	if [[ "$arg_method" == *fido2 ]]; then
 		what+="+FIDO2"
 		extra_args+=(--fido2-device=auto)
 		kind="tpm2-fido2"
+		[ -n "${!pin_name:+set}" ] || with_fido2_pin=(run_with_fido2_pin)
 	fi
 	info "Enrolling with $what: $dev"
 
@@ -8956,7 +9009,7 @@ enroll_tpm2()
 
 		# Only PCR 15, when bound, is stored in the LUKS2 header.  The
 		# other PCRs are in the pcrlock policy
-		run_with_secret NEWPIN "$pin_name" systemd-cryptenroll \
+		run_with_secret NEWPIN "$pin_name" "${with_fido2_pin[@]}" systemd-cryptenroll \
 		       "${wipe[@]}" \
 		       --tpm2-device=auto \
 		       "${public_key_args[@]}" \
@@ -8985,7 +9038,7 @@ enroll_fido2()
 	local header
 	header="$(luks_header "$dev")"
 
-	systemd-cryptenroll --wipe-slot=fido2 --fido2-device=auto "${extra_args[@]}" "$dev" || return 1
+	run_with_fido2_pin systemd-cryptenroll --wipe-slot=fido2 --fido2-device=auto "${extra_args[@]}" "$dev" || return 1
 	check_enrolled "$dev" "fido2" "$header" || return 1
 }
 
@@ -9422,13 +9475,8 @@ enroll()
 			if [[ "$arg_method" == *fido2 ]]; then
 				knows_tpm2_fido2 || err "This systemd does not know the TPM2+FIDO2 slots: systemd 263 is needed"
 				have_fido2 || err "No FIDO2 key found"
-				# systemd-cryptenroll asks for the PIN of the key.  Without a
-				# terminal, it waits forever.  With tpm2+pin+fido2, PIN is
-				# also the PIN of the key
-				if [ "$arg_method" = "tpm2+fido2" ] && [ ! -t 0 ] && \
-				   ! keyctl id %user:fido2-pin &> /dev/null && fido2_has_pin; then
-					err "The FIDO2 key has a PIN, and there is no terminal to ask for it.  Put it in the %user:fido2-pin kernel keyring entry"
-				fi
+				# With tpm2+pin+fido2, PIN is also the PIN of the key
+				[ "$arg_method" != "tpm2+fido2" ] || require_fido2_pin
 			fi
 			! in_lockout || err "The TPM2 is in lockout. Use 'tpm2_dictionarylockout -c [ -p passwd ]' to continue"
 			# Only the anchor measures its volume key, see
@@ -9451,6 +9499,7 @@ enroll()
 
 		"fido2")
 			have_fido2 || err "No FIDO2 key found"
+			require_fido2_pin
 			for dev in "${tracked_devices[@]}"; do
 				add_crypttab_option "$dev" 'fido2-device=auto'
 			done
@@ -10914,6 +10963,7 @@ define_options() {
 		[ask-pw]=""
 		[ask-current-pw]=""
 		[ask-mok-pw]=""
+		[ask-fido2-pin]=""
 		[method]="_method"
 		[no-measure-pcr]=""
 		[pcr]="_none"
@@ -10998,6 +11048,7 @@ while true ; do
 		--ask-pw) arg_ask_pw=1; shift ;;
 		--ask-current-pw) arg_ask_current_pw=1; shift ;;
 		--ask-mok-pw) arg_ask_mok_pw=1; shift ;;
+		--ask-fido2-pin) arg_ask_fido2_pin=1; shift ;;
 		--method) arg_method="$2"; shift 2 ;;
 		--no-measure-pcr) arg_no_measure_pcr=1; shift ;;
 		--pcr) arg_pcr="$2"; shift 2 ;;

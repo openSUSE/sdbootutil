@@ -157,15 +157,16 @@ The same, with a PIN at every boot.
 
 *tpm2+fido2*::
 The TPM2 and a FIDO2 key together.  The key must be plugged in at
-every boot.  It asks for its own PIN, if it has one.  This needs
+every boot.  It asks for its own PIN, if it has one (see
+*Secrets*).  This needs
 systemd 263 in every boot entry.
 
 *tpm2+pin+fido2*::
 The same, with a TPM2 PIN.  When the key has a PIN, this is the same
-PIN.
+PIN, and the FIDO2 PIN is not read.
 
 *fido2*::
-A FIDO2 key alone.
+A FIDO2 key alone.  It asks for its PIN, if it has one.
 
 *password*, *recovery-key*::
 A password, or a recovery key made by systemd.
@@ -273,7 +274,7 @@ a bug report.  With *--full*, show every detail.
 *--pcr* _PCRS_:: Comma separated list of PCRs for the TPM2 policy.  PCRs that cannot be predicted are left out.
 *--strict*:: Use all the PCRs of *--pcr*, or nothing.
 *--no-measure-pcr*:: Do not bind the TPM2 slots to the initrd (PCR 15).  Then the TPM2 can also open the disks after boot.
-*--ask-key*, *--ask-pin*, *--ask-recovery-pin*, *--ask-pw*, *--ask-current-pw*, *--ask-mok-pw*:: Ask for a secret.  See *Secrets*.
+*--ask-key*, *--ask-pin*, *--ask-recovery-pin*, *--ask-pw*, *--ask-current-pw*, *--ask-mok-pw*, *--ask-fido2-pin*:: Ask for a secret.  See *Secrets*.
 *--rootfs* _KIND_:: With *install*, how the command line names the root: *uuid*, *partuuid*, *label*, *partlabel* or *device*.
 *--rootfs-data* _DATA_:: Extra value for *--rootfs*.
 *--esp-free-space* _PERCENT_:: Free space to keep in the ESP.
@@ -299,6 +300,7 @@ entries expire.
 | Secret | Option | Variable | Keyring entry
 | Current password | --ask-current-pw | CURRENT_PW | cryptenroll
 | Recovery PIN | --ask-recovery-pin | RECOVERY_PIN | sdbootutil-recovery-pin
+| FIDO2 PIN | --ask-fido2-pin | FIDO2_PIN | sdbootutil-fido2-pin
 | Recovery key | --ask-key | KEY | sdbootutil-key
 | Password | --ask-pw | PW | sdbootutil-pw
 | TPM2 PIN | --ask-pin | PIN | sdbootutil-tpm2-pin
@@ -313,6 +315,11 @@ is better to choose the recovery PIN yourself with *--ask-recovery-pin*
 (see *Troubleshooting*).  Keep it in a safe place.  With escrow
 certificates, the secrets that sdbootutil makes are escrowed instead,
 and not shown (see *Escrow*).
+
+The FIDO2 PIN is the PIN of the FIDO2 key.  Without it,
+systemd-cryptenroll asks for it on the terminal.  Without a terminal,
+sdbootutil stops.  Without a terminal, a wrong FIDO2 PIN makes
+systemd-cryptenroll wait for a password agent.
 
 == Escrow
 
