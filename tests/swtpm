@@ -32,7 +32,7 @@ sdbootutil="$top/sdbootutil"
 # end.  A key that is there before is somebody else's, so the test does
 # not start
 KEYS=(cryptenroll sdbootutil sdbootutil-key sdbootutil-pw sdbootutil-pin
-      sdbootutil-recovery-pin sdbootutil-tpm2-pin)
+      sdbootutil-recovery-pin sdbootutil-tpm2-pin sdbootutil-fido2-pin fido2-pin)
 
 # Run again in a private mount namespace, once
 if [ -z "${SWTPM_TEST_NS:-}" ]; then
@@ -560,8 +560,25 @@ t_uki()
 	! unseals "$loop" "$sig" || fail "the TPM2 opens the anchor after it was measured"
 }
 
+# The TPM2 and a FIDO2 key in one slot (systemd 263).  It needs a FIDO2
+# key, and SWTPM_TEST_FIDO2_PIN when the key has a PIN
+t_tpm2_fido2()
+{
+	local pin="${SWTPM_TEST_FIDO2_PIN:-}"
+	[ -n "$(systemd-cryptenroll --fido2-device=list 2> /dev/null)" ] || { case_skipped="no FIDO2 key"; return; }
+	grep -qsa tpm2_fido2 /usr/lib*/systemd/libsystemd-shared-*.so || { case_skipped="systemd does not know the TPM2+FIDO2 slots"; return; }
+	reset
+	start_tpm
+	PW=linux RECOVERY_PIN=1234 FIDO2_PIN="$pin" sdb enroll --method tpm2+fido2 --devices "$loop" < /dev/null || \
+		{ fail "enroll failed: $(tail -n 5 "$workdir/out")"; return; }
+	cryptsetup luksDump --dump-json-metadata "$loop" | jq -e 'any(.tokens[]; .tpm2_fido2 == true)' > /dev/null || \
+		fail "there is no TPM2+FIDO2 slot"
+	PIN="$pin" unseals || fail "the TPM2 and the FIDO2 key do not open the device: $(tail -n 2 "$workdir/attach")"
+	[ -z "$pin" ] || ! unseals || fail "the device opens without the PIN of the FIDO2 key"
+}
+
 setup
-[ "$#" -gt 0 ] || set -- t_enroll t_update t_deadlock t_pcr15 t_uki
+[ "$#" -gt 0 ] || set -- t_enroll t_update t_deadlock t_pcr15 t_uki t_tpm2_fido2
 for case in "$@"; do
 	case_failed=0 case_skipped=
 	cases=$((cases + 1))

@@ -185,8 +185,9 @@ ok   t_update
 ok   t_deadlock
 ok   t_pcr15
 ok   t_uki
+ok   t_tpm2_fido2
 
-5 cases, 0 failed
+6 cases, 0 failed
 ```
 
 - `t_enroll`: the device opens after the enrollment.
@@ -205,6 +206,10 @@ ok   t_uki
   after `enter-initrd` is measured into PCR 11, and while PCR 15 is
   zero. Only PCR 7 is in the pcrlock policy, as three UKIs give PCR 4
   too many values (bsc#1274948).
+- `t_tpm2_fido2`: one slot for the TPM2 and a FIDO2 key (systemd 263).
+  The device opens with the key and its PIN, and not without the PIN.
+  It is skipped without a FIDO2 key. `SWTPM_TEST_FIDO2_PIN` is the PIN
+  of the key.
 
 It needs root, `swtpm`, `libtss2-tcti-swtpm0`, `tpm2.0-tools`, loop
 devices and device-mapper. It runs on a guest, as it describes the boot
