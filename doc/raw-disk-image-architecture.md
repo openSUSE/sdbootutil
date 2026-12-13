@@ -347,7 +347,7 @@ the real root has taken over:
    mkdir -p /etc/credstore.encrypted
    echo "linux" | systemd-creds encrypt --name=sdbootutil-enroll.pw - \
                   /etc/credstore.encrypted/sdbootutil-enroll.pw
-   # ...similarly for sdbootutil-enroll.tpm2, .tpm2+pin, .fido2, .rk, .recovery-pin
+   # ...similarly for sdbootutil-enroll.tpm2, .tpm2+pin, .tpm2+fido2, .tpm2+pin+fido2, .fido2, .rk, .recovery-pin
    ```
    Because this file lands in the plain-text root *before* it is
    converted to LUKS2, it survives the in-place `cryptsetup reencrypt`
@@ -815,7 +815,9 @@ initrd-created keyring survives `switch_root`).
 | `sdbootutil-enroll.rk` | `sdbootutil-enroll` | Enroll a recovery-key keyslot. Implied when no `sdbootutil-enroll.*` method is given and a device is still opened only by the transient enrollment key |
 | `sdbootutil-enroll.tpm2` | `sdbootutil-enroll`, `jeos-firstboot-enroll` | Enroll a TPM2 keyslot (no PIN) |
 | `sdbootutil-enroll.tpm2+pin` | `sdbootutil-enroll`, `jeos-firstboot-enroll` | Enroll a TPM2 keyslot; value is the PIN |
-| `sdbootutil-enroll.fido2` | `sdbootutil-enroll`, `jeos-firstboot-enroll` | Enroll a FIDO2 keyslot |
+| `sdbootutil-enroll.fido2` | `sdbootutil-enroll`, `jeos-firstboot-enroll` | Enroll a FIDO2 keyslot; value is the PIN of the key, or `1` for a key without PIN |
+| `sdbootutil-enroll.tpm2+fido2` | `sdbootutil-enroll` | Enroll one keyslot for the TPM2 and a FIDO2 key (systemd 263); value is the PIN of the key, or `1` for a key without PIN |
+| `sdbootutil-enroll.tpm2+pin+fido2` | `sdbootutil-enroll` | The same, with a TPM2 PIN; value is the PIN, also the PIN of the key if it has one |
 | `sdbootutil-enroll.recovery-pin` | `sdbootutil-enroll` | Recovery PIN for the `systemd-pcrlock` NV-index (lets a recovery-key holder re-authorize/re-lock the pcrlock policy later, e.g. after a key compromise) |
 | `sdbootutil-update-predictions.*` | `sdbootutil-update-predictions.service` | Same import-glob pattern, e.g. to supply a recovery PIN during unattended, scheduled prediction refreshes |
 | `%user:cryptenroll` (kernel keyring, not a systemd credential) | `disk-encryption-tool` → `sdbootutil enroll`, `jeos-firstboot-enroll` | The transient random passphrase generated during Stage 1; consumed by `require_unlock()` to authorize enrolling the first real factor, then the corresponding LUKS2 slot is wiped |

@@ -22,6 +22,15 @@ get_credential() {
 	printf -v "$var" '%s' "${value%$'\n'}"
 }
 
+# The PIN of the FIDO2 key in the credential "$1".  "1", "yes" and
+# "true" mean a key without PIN
+fido2_pin() {
+	case "$1" in
+		1|yes|true) ;;
+		*) printf '%s' "$1" ;;
+	esac
+}
+
 have_luks2() {
 	lsblk --noheadings -o FSTYPE | grep -q crypto_LUKS
 }
@@ -161,8 +170,22 @@ get_credential tpm2_pin "sdbootutil-enroll.tpm2+pin"
 tpm2=
 get_credential tpm2 "sdbootutil-enroll.tpm2"
 
+# The value of ".fido2" and ".tpm2+fido2" is the PIN of the key, or
+# "1" (or "yes"/"true") for a key without PIN
 fido2=
 get_credential fido2 "sdbootutil-enroll.fido2"
+
+# The TPM2 and a FIDO2 key together.  The value of ".tpm2+pin+fido2"
+# is the PIN of the TPM2, and of the key
+tpm2_fido2=
+get_credential tpm2_fido2 "sdbootutil-enroll.tpm2+fido2"
+
+tpm2_pin_fido2=
+get_credential tpm2_pin_fido2 "sdbootutil-enroll.tpm2+pin+fido2"
+
+# The methods with a TPM2 or a FIDO2 key.  Only one TPM2 method is
+# enrolled, as each one replaces the others
+token_methods="$tpm2_pin$tpm2$fido2$tpm2_fido2$tpm2_pin_fido2"
 
 # The recovery PIN re-authorizes the pcrlock NVIndex when the
 # prediction stops matching the system.  Without one systemd-pcrlock
@@ -178,7 +201,7 @@ get_credential recovery_pin "sdbootutil-enroll.recovery-pin"
 # the next boot waits forever for the root device.  Enroll a recovery
 # key as if it was requested: it is shown in the issue file, and the
 # initrd is regenerated
-if [ -z "$rk$pw$tpm2_pin$tpm2$fido2" ]; then
+if [ -z "$rk$pw$token_methods" ]; then
 	while read -r dev; do
 		cryptsetup luksDump --dump-json-metadata "$dev" 2> /dev/null \
 			| jq -e 'any(.tokens[]?; .type == "enrollment-key")' > /dev/null \
@@ -199,7 +222,7 @@ error=0
 	# will be created and will break the measurement of the
 	# initial components if later the TPM2 enrollment is called
 	extra=
-	if [ -z "$tpm2_pin" ] && [ -z "$tpm2" ] && [ -z "$fido2" ]; then
+	if [ -z "$token_methods" ]; then
 		extra="--no-reuse-initrd"
 	fi
 	# Like ".pw" and ".tpm2+pin", this credential can carry the
@@ -232,7 +255,7 @@ error=0
 	# will be created and will break the measurement of the
 	# initial components if later the TPM2 enrollment is called
 	extra=
-	if [ -z "$tpm2_pin" ] && [ -z "$tpm2" ] && [ -z "$fido2" ]; then
+	if [ -z "$token_methods" ]; then
 		extra="--no-reuse-initrd"
 	fi
 	CURRENT_PW="$current_pw" RECOVERY_PIN="$recovery_pin" \
@@ -242,29 +265,31 @@ error=0
 	}
 }
 
-if [ -n "$tpm2_pin" ]; then
-	echo "Enrolling TPM2 with PIN"
-	if out="$(CURRENT_PW="$current_pw" RECOVERY_PIN="$recovery_pin" \
-		  SDB_ADD_INITIAL_COMPONENT=1 PIN="$tpm2_pin" sdbootutil enroll --method=tpm2+pin)"; then
-		write_recovery_pin "$out"
-	else
-		echo "Failed to enroll the TPM2 with PIN" >&2
-		error=1
-	fi
+# An empty PIN or FIDO2_PIN is the same as none
+method='' pin='' key_pin=''
+if [ -n "$tpm2_pin_fido2" ]; then
+	method=tpm2+pin+fido2 pin="$tpm2_pin_fido2"
+elif [ -n "$tpm2_fido2" ]; then
+	method=tpm2+fido2 key_pin="$(fido2_pin "$tpm2_fido2")"
+elif [ -n "$tpm2_pin" ]; then
+	method=tpm2+pin pin="$tpm2_pin"
 elif [ -n "$tpm2" ]; then
-	echo "Enrolling TPM2"
-	if out="$(CURRENT_PW="$current_pw" RECOVERY_PIN="$recovery_pin" \
-		  SDB_ADD_INITIAL_COMPONENT=1 sdbootutil enroll --method=tpm2)"; then
+	method=tpm2
+fi
+[ -z "$method" ] || {
+	echo "Enrolling ${method^^}"
+	if out="$(CURRENT_PW="$current_pw" RECOVERY_PIN="$recovery_pin" PIN="$pin" FIDO2_PIN="$key_pin" \
+		  SDB_ADD_INITIAL_COMPONENT=1 sdbootutil enroll --method="$method")"; then
 		write_recovery_pin "$out"
 	else
-		echo "Failed to enroll the TPM2" >&2
+		echo "Failed to enroll ${method^^}" >&2
 		error=1
 	fi
-fi
+}
 
 [ -z "$fido2" ] || {
 	echo "Enrolling a FIDO2 key"
-	CURRENT_PW="$current_pw" RECOVERY_PIN="$recovery_pin" \
+	CURRENT_PW="$current_pw" RECOVERY_PIN="$recovery_pin" FIDO2_PIN="$(fido2_pin "$fido2")" \
 		sdbootutil enroll --method=fido2 || {
 		echo "Failed to enroll the FIDO2 key" >&2
 		error=1
