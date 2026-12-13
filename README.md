@@ -30,6 +30,8 @@ yourself to do the enrollment or to diagnose issues with FDE.
 - **Sets up full disk encryption (FDE)** for the LUKS2 devices in
   `/etc/crypttab`.  A device can be opened with:
   - the TPM2, with or without a PIN,
+  - the TPM2 and a FIDO2 key together, with or without a PIN
+    (systemd 263),
   - a FIDO2 key,
   - a password,
   - a recovery key.

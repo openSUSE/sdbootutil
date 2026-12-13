@@ -560,7 +560,7 @@ t_erk_unreachable_pin()
 	# shellcheck disable=SC2329
 	have_slot()
 	{
-		[ "$2" = "tpm2" ] && return 0
+		[ "$2" = "tpm2(-fido2)?" ] && return 0
 		grep -q "$2" < <(systemd-cryptenroll "$1")
 	}
 
@@ -585,7 +585,7 @@ t_erk_shared_nvindex()
 	# shellcheck disable=SC2329
 	have_slot()
 	{
-		[ "$1" = /dev/other ] && [ "$2" = "tpm2" ] && return 0
+		[ "$1" = /dev/other ] && [ "$2" = "tpm2(-fido2)?" ] && return 0
 		[ "$1" != /dev/other ] && grep -q "$2" < <(systemd-cryptenroll "$1")
 	}
 
@@ -2431,6 +2431,9 @@ pcr15_c="$(printf 'c%.0s' {1..64})"
 enroll_setup()
 {
 	CURRENT_PW="$BOOTSTRAP" load
+	# The slots do not depend on the systemd of the host
+	# shellcheck disable=SC2329  # called by the sourced library
+	knows_tpm2_fido2() { false; }
 	scratch_dir /var/lib/systemd
 	[ -e /etc/crypttab ] || skip "/etc/crypttab is needed as a mount point"
 	echo "cr_test $dev none x-initrd.attach" > "$workdir/crypttab"
@@ -2905,15 +2908,136 @@ t_p15_binding()
 	local plain='"1":{"type":"systemd-tpm2","tpm2_pcrlock":true,"tpm2-pcrs":[],"keyslots":["1"]}'
 	local pin='"2":{"type":"systemd-tpm2","tpm2_pcrlock":true,"tpm2-pin":true,"keyslots":["2"]}'
 	local signed='"3":{"type":"systemd-tpm2","tpm2_pubkey":"x","keyslots":["3"]}'
+	local fido2='"4":{"type":"systemd-tpm2","tpm2_pcrlock":true,"tpm2_fido2":true,"keyslots":["4"]}'
 
 	is "bound" "bound" "$(tpm2_slot_binding x "{\"tokens\":{$bound}}")"
 	is "bound and plain" "bound+plain" "$(tpm2_slot_binding x "{\"tokens\":{$bound,$plain}}")"
 	is "plain" "plain" "$(tpm2_slot_binding x "{\"tokens\":{$plain,$pin}}")"
 	is "pin" "pin" "$(tpm2_slot_binding x "{\"tokens\":{$pin}}")"
 	is "signed only" "none" "$(tpm2_slot_binding x "{\"tokens\":{$signed}}")"
+	is "fido2" "pin" "$(tpm2_slot_binding x "{\"tokens\":{$fido2}}")"
 
-	luks_header() { echo "{\"tokens\":{$bound,$plain,$pin,$signed}}"; }
+	luks_header() { echo "{\"tokens\":{$bound,$plain,$pin,$signed,$fido2}}"; }
 	is "unbound keyslots" "1" "$(unbound_tpm2_keyslots x)"
+}
+
+# `have_slot` matches the whole type: "tpm2" is not "tpm2-fido2"
+# shellcheck disable=SC2329  # called by the sourced library
+t_have_slot()
+{
+	load
+	systemd-cryptenroll() { printf 'SLOT TYPE\n   0 password\n   2 tpm2-fido2\n'; }
+	have_slot x password || fail "the password slot was not found"
+	have_slot x tpm2 && fail "a TPM2+FIDO2 slot was taken for a TPM2 slot"
+	have_slot x fido2 && fail "a TPM2+FIDO2 slot was taken for a FIDO2 slot"
+	have_slot x "tpm2(-fido2)?" || fail "the TPM2+FIDO2 slot was not found"
+	return 0
+}
+
+# `fido2_has_pin` reads the PIN column also when the product name has spaces
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_fido2_has_pin()
+{
+	load
+	local pin
+	systemd-cryptenroll()
+	{
+		[ "${SYSTEMD_UTF8:-}" = 0 ] || return 1
+		echo "PATH         MANUFACTURER PRODUCT               COMPATIBLE RK CLIENTPIN UP UV ALWAYSUV"
+		echo "/dev/hidraw1 Yubico       YubiKey OTP+FIDO+CCID +          +  $pin         +  -  -"
+		echo "Legend: RK        -> Resident key"
+	}
+	pin="-"
+	fido2_has_pin && fail "a key without a PIN was taken for a key with a PIN"
+	pin="+"
+	fido2_has_pin || fail "the PIN of the key was not found"
+	return 0
+}
+
+# The TPM2+FIDO2 slots need a systemd that knows them, also in every initrd
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_tpm2_fido2_support()
+{
+	load
+	local d root
+	d="$(mktemp -d -p "$workdir")"
+	root="$d/root"
+	mkdir -p "$root/usr/lib64/systemd"
+	echo "old" > "$root/usr/lib64/systemd/libsystemd-shared-262.so"
+	knows_tpm2_fido2 "$root" && fail "an older systemd was accepted"
+	echo "x tpm2_fido2 x" > "$root/usr/lib64/systemd/libsystemd-shared-262.so"
+	knows_tpm2_fido2 "$root" || fail "a systemd with the slots was refused"
+
+	knows_tpm2_fido2() { :; }
+	is "kinds" "tpm2,tpm2-fido2" "$(tpm2_slot_kinds)"
+	knows_tpm2_fido2() { false; }
+	is "older kinds" "tpm2" "$(tpm2_slot_kinds)"
+
+	load
+	local tmpdir="$d/tmp" boot_root="$d/boot" entryfile="$d/entries.json"
+	mkdir -p "$tmpdir"
+	update_entries_for_this_system()
+	{
+		echo '[{"type":"type1","id":"a.conf","initrd":["/new"]},{"type":"type1","id":"b.conf","uki":"/old.efi"},
+		       {"type":"type1","id":"c.conf","initrd":["/new"]},{"type":"type2","id":"d.efi"}]' > "$entryfile"
+	}
+	lsinitrd()
+	{
+		mkdir -p usr/lib64/systemd
+		[ "$2" = "$boot_root/old.efi" ] || echo tpm2_fido2 > usr/lib64/systemd/libsystemd-shared-263.so
+		echo "$2" >> "$d/unpacked"
+	}
+	is "old entries" "b.conf" "$(entries_without_tpm2_fido2)"
+	is "unpacked once" "2" "$(wc -l < "$d/unpacked")"
+}
+
+# A TPM2+FIDO2 slot never opens without somebody in front of the machine
+# shellcheck disable=SC2329  # called by the sourced library
+t_unattended_tpm2_fido2()
+{
+	load
+	luks_header() { echo '{"tokens":{"0":{"type":"systemd-tpm2","tpm2_fido2":true,"keyslots":["0"]}}}'; }
+	slot_is_unattended x tpm2 && fail "a TPM2+FIDO2 slot was taken as unattended"
+	luks_header() { echo '{"tokens":{"0":{"type":"systemd-tpm2","keyslots":["0"]}}}'; }
+	slot_is_unattended x tpm2 || fail "a plain TPM2 slot was not taken as unattended"
+	return 0
+}
+
+# `enrolled_tpm2_method` names the TPM2 method of the header
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_enrolled_tpm2_method()
+{
+	load
+	local tracked_devices=(/dev/x) fields
+	detect_tracked_devices() { :; }
+	luks_header() { echo "{\"tokens\":{\"0\":{\"type\":\"systemd-tpm2\"$fields}}}"; }
+	fields=""
+	is "tpm2" "tpm2" "$(enrolled_tpm2_method)"
+	fields=',"tpm2-pin":true'
+	is "tpm2+pin" "tpm2+pin" "$(enrolled_tpm2_method)"
+	fields=',"tpm2_fido2":true'
+	is "tpm2+fido2" "tpm2+fido2" "$(enrolled_tpm2_method)"
+	fields=',"tpm2-pin":true,"tpm2_fido2":true'
+	is "tpm2+pin+fido2" "tpm2+pin+fido2" "$(enrolled_tpm2_method)"
+}
+
+# measure-pcr-generator starts the FIDO2 devices after the anchor, without a cycle
+t_generator_fido2_order()
+{
+	local d
+	d="$(mktemp -d -p "$workdir")"
+	local gen="$d/gen" out="$d/out"
+	mkdir -p "$d/etc" "$out"
+	sed "s|/etc/|$d/etc/|g" "$top/measure-pcr-generator.sh" > "$gen"
+	touch "$d/etc/initrd-release"
+	printf '%s\n' "data UUID=1 none tpm2-device=auto,fido2-device=auto" \
+		"root UUID=2 none tpm2-device=auto,tpm2-measure-pcr=yes,fido2-device=auto" \
+		"home UUID=3 none fido2-device=auto" > "$d/etc/crypttab"
+	bash "$gen" "$out" || fail "the generator failed"
+	local d="$out/systemd-cryptsetup@"
+	is "root" "" "$(grep '^After=' "${d}root.service.d/measure-pcr.conf")"
+	is "data" "After=systemd-cryptsetup@root.service" "$(grep '^After=' "${d}data.service.d/measure-pcr.conf" | sort -u)"
+	is "home" "After=systemd-cryptsetup@data.service" "$(grep '^After=' "${d}home.service.d/measure-pcr.conf")"
 }
 
 # A pcrlock component with one sha256 digest
@@ -5175,6 +5299,7 @@ t_enroll_tpm2_pending()
 	pcr15_setup
 	local UKI="" enroll_pending_uki enroll_anchor=/dev/a dev
 	touch /var/lib/systemd/pcrlock.json
+	knows_tpm2_fido2() { false; }
 	enroll_unlock_args() { :; }
 	luks_header() { :; }
 	check_enrolled() { :; }
@@ -5253,6 +5378,10 @@ t_enroll_secret()
 	is "password" "pw-env" "$secret"
 	arg_method=tpm2+pin; secret=; enroll_secret secret
 	is "TPM2 PIN" "pin-env" "$secret"
+	arg_method=tpm2+pin+fido2; secret=; enroll_secret secret
+	is "TPM2 PIN with FIDO2" "pin-env" "$secret"
+	arg_method=tpm2+fido2; secret=; enroll_secret secret
+	is "tpm2+fido2 has none" "" "$secret"
 	arg_method=fido2; secret=; enroll_secret secret
 	is "fido2 has none" "" "$secret"
 	return 0
@@ -5266,13 +5395,15 @@ t_unenroll_device()
 	load
 	local arg_method m strict_vars="arg_method"
 	have_slot() { false; }
+	knows_tpm2_fido2() { :; }
 	systemd-cryptenroll() { [ "$1" != /dev/x ] || { printf '  0 password\n  1 tpm2\n'; return 0; }; echo "$*" >> "$workdir/wipe"; }
 	: > "$workdir/wipe"
-	for m in tpm2 tpm2+pin fido2 password recovery-key; do
+	for m in tpm2 tpm2+pin tpm2+fido2 tpm2+pin+fido2 fido2 password recovery-key; do
 		arg_method="$m"
 		unenroll_device /dev/x
 	done
-	is "slots" "--wipe-slot=tpm2 /dev/x|--wipe-slot=tpm2 /dev/x|--wipe-slot=fido2 /dev/x|--wipe-slot=password /dev/x|--wipe-slot=recovery /dev/x" \
+	local t="--wipe-slot=tpm2,tpm2-fido2 /dev/x"
+	is "slots" "$t|$t|$t|$t|--wipe-slot=fido2 /dev/x|--wipe-slot=password /dev/x|--wipe-slot=recovery /dev/x" \
 		"$(paste -sd '|' "$workdir/wipe")"
 	arg_method=bogus
 	says "unknown method" "$(strict unenroll_device /dev/x 2>&1)" "Methods present in /dev/x: password,tpm2"
@@ -5668,6 +5799,12 @@ done <<-'EOF'
 	t_p15_bound                 pcr15_bound_value takes the anchor from the log, only when it explains PCR 15
 	t_p15_slot_value            pcr15_slot_value binds the anchor to zero, the rest in or after the initrd
 	t_p15_binding               tpm2_slot_binding and unbound_tpm2_keyslots classify the TPM2 slots
+	t_have_slot                 have_slot matches the whole slot type
+	t_fido2_has_pin             fido2_has_pin reads the PIN column of the FIDO2 keys
+	t_tpm2_fido2_support        knows_tpm2_fido2, tpm2_slot_kinds and entries_without_tpm2_fido2 check the systemd version
+	t_unattended_tpm2_fido2     slot_is_unattended refuses a TPM2+FIDO2 slot
+	t_enrolled_tpm2_method      enrolled_tpm2_method names the TPM2 methods, also with FIDO2
+	t_generator_fido2_order     measure-pcr-generator orders the FIDO2 devices after the anchor
 	t_shift                     shift_component and restore_shifts keep the current boot only when it differs
 	t_shift_limit               restore_shifts makes room for the current boot in a full component
 	t_entries_bind              entries_bind_pcr15 checks the measurement layout and the devices of every initrd

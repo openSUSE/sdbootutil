@@ -278,7 +278,8 @@ helpandquit()
 		  --ask-pw		Ask the new password
 		  --ask-current-pw	Ask the password that already opens the devices
 		  --ask-mok-pw		Ask the password to type in MokManager
-		  --method		"tpm2", "tpm2+pin", "fido2", "password", "recovery-key"
+		  --method		"tpm2", "tpm2+pin", "tpm2+fido2", "tpm2+pin+fido2", "fido2",
+		                        "password", "recovery-key"
 		  --no-measure-pcr	Do not bind the TPM2 slots to the initrd (PCR 15); they
 		                        also unseal on the running system
 		  --pcr			Comma seperated list of PCRs to enroll
@@ -6979,21 +6980,20 @@ recovery_pin_sources()
 # because both wipe the same slot.  But `enroll` can: only "tpm2+pin"
 # passes `--tpm2-with-pin=1`.  Advising "tpm2" on a machine that asks
 # for a PIN at boot would enroll it without a PIN, and nobody would
-# notice.  Only the LUKS2 header knows the method.  When it cannot be
-# read, the answer is "tpm2".  This is the safe answer, and it is also
-# the method that the machine has
+# notice.  The same goes for the FIDO2 methods.  Only the LUKS2 header knows
+# the method.  When it cannot be read, the answer is "tpm2".  This is
+# the safe answer, and it is also the method that the machine has
 enrolled_tpm2_method()
 {
-	local dev
+	local dev method
 
 	if detect_tracked_devices; then
 		for dev in "${tracked_devices[@]}"; do
-			luks_header "$dev" 2> /dev/null | jq -e '
-				[ (.tokens // {})[]
-				  | select(.type == "systemd-tpm2")
-				  | ."tpm2-pin" // false ] | any' \
-				> /dev/null 2>&1 || continue
-			echo "tpm2+pin"
+			method="$(luks_header "$dev" 2> /dev/null | jq -r "$jq_tpm2_token_defs"'
+				first((.tokens // {})[] | select(.type == "systemd-tpm2")
+				      | tpm2_method | select(. != "tpm2")) // empty' 2> /dev/null)" || continue
+			[ -n "$method" ] || continue
+			echo "$method"
 			return 0
 		done
 	fi
@@ -7271,7 +7271,7 @@ recovery_pin_for_policy()
 	local keyid keyid_int
 	keyid="$(keyctl id %user:sdbootutil 2> /dev/null)" || true
 	keyid_int="$(recovery_pin_keyid)" || true
-	# For "tpm2+pin", PIN and %user:sdbootutil hold the TPM2 PIN
+	# For "tpm2+pin[+fido2]", PIN and %user:sdbootutil hold the TPM2 PIN
 	# that is typed at every boot.  That PIN must not also be the
 	# recovery PIN.  The recovery PIN authorizes the NVIndex again,
 	# so seeing the boot PIN once would be enough to rewrite the
@@ -7281,12 +7281,12 @@ recovery_pin_for_policy()
 	# source left, systemd-pcrlock makes a PIN, and it is printed
 	# later
 	local pin_env="$env_pin"
-	if [ "$arg_method" = "tpm2+pin" ]; then
+	if [[ "$arg_method" == tpm2+pin* ]]; then
 		pin_env=
 		keyid=
 	fi
 	# RECOVERY_PIN has only one meaning, so it wins over PIN, which
-	# has two.  For "tpm2+pin" it is the only environment variable
+	# has two.  For "tpm2+pin[+fido2]" it is the only environment variable
 	# that is read
 	[ -z "$env_recovery_pin" ] || pin_env="$env_recovery_pin"
 	if [ -n "$arg_ask_pin$arg_ask_recovery_pin" ]; then
@@ -7906,13 +7906,15 @@ get_device_password()
 }
 
 # jq definitions for the tokens of a LUKS2 header.  "pcrlock" is a
-# pcrlock TPM2 slot.  "bound" is bound to PCR 15.  "pin" has a PIN.
-# "signed" has a signed PCR policy (the policy of the UKIs, next to
-# pcrlock)
+# pcrlock TPM2 slot.  "bound" is bound to PCR 15.  "person" needs
+# somebody: it has a PIN, or it needs a FIDO2 token.  "signed" has a
+# signed PCR policy (the policy of the UKIs, next to pcrlock)
 jq_tpm2_token_defs='
 	def pcrlock: .type == "systemd-tpm2" and (.tpm2_pcrlock // false);
 	def bound: (.["tpm2-pcrs"] // []) | index(15) != null;
-	def pin: .["tpm2-pin"] // false;
+	def person: (.["tpm2-pin"] // false) or (.tpm2_fido2 // false);
+	def tpm2_method: "tpm2" + (if .["tpm2-pin"] // false then "+pin" else "" end)
+		+ (if .tpm2_fido2 // false then "+fido2" else "" end);
 	def signed: has("tpm2_pubkey");
 '
 
@@ -8234,9 +8236,9 @@ uki_public_key_args()
 # How the pcrlock TPM2 slots of "$1" are bound.  "$2" is the LUKS2
 # header, if the caller has it.  "bound" means that a slot is bound to
 # PCR 15.  "bound+plain" means that an unbound slot is still there too.
-# "plain" means that a slot is not bound and has no PIN.  "pin" means
-# that all the slots need a PIN.  "none" means that there is no pcrlock
-# slot
+# "plain" means that a slot is not bound and needs nobody.  "pin" means
+# that all the slots need a PIN or a FIDO2 token.  "none" means that
+# there is no pcrlock slot
 tpm2_slot_binding()
 {
 	local header="${2:-}"
@@ -8247,7 +8249,7 @@ tpm2_slot_binding()
 		| ($t | length) as $all
 		| if $bound > 0 and $all > $bound then "bound+plain"
 		  elif $bound > 0 then "bound"
-		  elif ($t | map(select(pin | not)) | length) > 0 then "plain"
+		  elif ($t | map(select(person | not)) | length) > 0 then "plain"
 		  elif $all > 0 then "pin"
 		  else "none" end' <<<"$header"
 }
@@ -8321,11 +8323,11 @@ entries_bind_pcr15()
 }
 
 # The keyslots of the pcrlock TPM2 slots of "$1" that are not bound to
-# PCR 15 and have no PIN
+# PCR 15 and need nobody
 unbound_tpm2_keyslots()
 {
 	luks_header "${1:?}" | jq -r "$jq_tpm2_token_defs"'
-		.tokens[] | select(pcrlock and (bound | not) and (pin | not)) | .keyslots[]'
+		.tokens[] | select(pcrlock and (bound | not) and (person | not)) | .keyslots[]'
 }
 
 # The TPM2 slots enrolled before the anchor existed carry only the
@@ -8333,7 +8335,8 @@ unbound_tpm2_keyslots()
 # each of them, add a slot bound to PCR 15, as `enroll_tpm2` does.  The
 # old slot still unseals here, so it unlocks the device and no password
 # is needed.  The old slot stays as the fallback.  A slot with a PIN is
-# left alone, as the new slot would need the PIN too
+# left alone, as the new slot would need the PIN too.  So is a
+# TPM2+FIDO2 slot
 rebind_tpm2_slots()
 {
 	[ -e /var/lib/systemd/pcrlock.json ] || return 0
@@ -8452,11 +8455,66 @@ have_fido2()
 	[ -n "$(systemd-cryptenroll --fido2-device=list 2> /dev/null)" ]
 }
 
+# Whether a FIDO2 key has a PIN.  systemd-cryptenroll has no JSON for
+# the keys, only a table.  The PIN is the fourth column from the right,
+# as the name of the product can have spaces.  SYSTEMD_UTF8=0 prints
+# "+" or "-" there, in any locale
+fido2_has_pin()
+{
+	local cols
+	while read -r -a cols; do
+		[[ "${cols[0]:-}" == /dev/* ]] || continue
+		[ "${cols[-4]}" != "+" ] || return 0
+	done < <(SYSTEMD_UTF8=0 systemd-cryptenroll --fido2-device=list 2> /dev/null)
+	return 1
+}
+
+# Whether the systemd in the root "$1" knows the TPM2 slots that also
+# need a FIDO2 token (systemd 263).  Older versions take them for plain
+# TPM2 slots, and fail to open them without saying why
+knows_tpm2_fido2()
+{
+	grep -qsa tpm2_fido2 "${1:-}"/usr/lib*/systemd/libsystemd-shared-*.so
+}
+
+# The kinds of the TPM2 slots, for --wipe-slot.  A TPM2 slot replaces
+# the TPM2+FIDO2 slot, and the reverse
+tpm2_slot_kinds()
+{
+	if knows_tpm2_fido2; then
+		echo "tpm2,tpm2-fido2"
+	else
+		echo "tpm2"
+	fi
+}
+
+# The boot entries with an initrd whose systemd does not know the
+# TPM2+FIDO2 slots.  lsinitrd also reads the initrd inside a UKI
+entries_without_tpm2_fido2()
+{
+	local id initrd dir _
+	local -A known=()
+	update_entries_for_this_system
+	while IFS=$'\t' read -r id initrd _; do
+		[ -n "$initrd" ] || continue
+		if [ -z "${known["$initrd"]:-}" ]; then
+			dir="$(mktemp -d -p "$tmpdir")"
+			(cd "$dir" && lsinitrd --unpack "$boot_root$initrd" 'usr/lib*/systemd/libsystemd-shared-*.so') &> /dev/null || :
+			known["$initrd"]=no
+			! knows_tpm2_fido2 "$dir" || known["$initrd"]=yes
+			rm -rf "$dir"
+		fi
+		[ "${known["$initrd"]}" = yes ] || echo "$id"
+	done < <(jq -r '.[] | select(.type == "type1") | [.id, (.initrd[0] // .uki // "")] | @tsv' < "$entryfile")
+}
+
+# "$2" is a type in the list of `systemd-cryptenroll`, as an extended
+# regular expression.  "tpm2" does not match "tpm2-fido2"
 have_slot()
 {
 	local dev="${1:?}"
 	local kind="${2:?}"
-	grep -q "$kind" < <(systemd-cryptenroll "$dev")
+	grep -qE "^ *[0-9]+ +$kind\$" < <(systemd-cryptenroll "$dev")
 }
 
 luks_header()
@@ -8516,7 +8574,8 @@ has_signed_pcr_policy()
 # %user:tpm2-pin is never consulted.  The only other source is
 # $CREDENTIALS_DIRECTORY/cryptenroll.tpm2-pin, and nothing sets it
 # here.  A FIDO2 token cannot either when it asks for its PIN, for user
-# verification, or just for a touch
+# verification, or just for a touch.  A TPM2+FIDO2 slot always asks
+# for a touch
 #
 # `have_slot` cannot tell these cases apart, as it only greps the list
 # that systemd-cryptenroll prints.  The LUKS2 token does tell them
@@ -8530,7 +8589,7 @@ slot_is_unattended()
 	case "$kind" in
 		tpm2)
 			type="systemd-tpm2"
-			interactive='."tpm2-pin" // false'
+			interactive='person'
 			;;
 		fido2)
 			type="systemd-fido2"
@@ -8546,7 +8605,7 @@ slot_is_unattended()
 
 	jq -e --arg type "$type" 'any(.tokens[]?; .type == $type)' <<< "$header" &> /dev/null || return 1
 
-	if jq -e --arg type "$type" "any(.tokens[]?; .type == \$type and ($interactive))" \
+	if jq -e --arg type "$type" "$jq_tpm2_token_defs any(.tokens[]?; .type == \$type and ($interactive))" \
 	      <<< "$header" &> /dev/null; then
 		info "Not unlocking using ${kind^^}: the slot of $dev asks for a PIN or a touch"
 		return 1
@@ -8808,11 +8867,12 @@ require_unlock()
 	[ -z "${device_pw:+set}" ] || return 0
 
 	# Do not unlock with a TPM2 slot when enrolling TPM2
-	if [ "$arg_method" != "tpm2" ] && [ "$arg_method" != "tpm2+pin" ] && can_unlock "$dev" "tpm2"; then
+	if [[ "$arg_method" != tpm2* ]] && can_unlock "$dev" "tpm2"; then
 		info "Unlocking using TPM2"
 		unlock_method="--unlock-tpm2-device=auto"
-	# Same for FIDO2
-	elif [ "$arg_method" != "fido2" ] && can_unlock "$dev" "fido2"; then
+	# Same for FIDO2.  systemd-cryptenroll cannot find two FIDO2 tokens
+	# by itself
+	elif [[ "$arg_method" != *fido2 ]] && can_unlock "$dev" "fido2"; then
 		info "Unlocking using FIDO2"
 		unlock_method="--unlock-fido2-device=auto"
 	fi
@@ -8838,18 +8898,25 @@ enroll_unlock_args()
 }
 
 # The TPM2 PIN is in the variable named $2.  It is empty for "tpm2"
+# and "tpm2+fido2"
 enroll_tpm2()
 {
 	local dev="$1"
 	local pin_name="$2"
-	local extra_args=()
+	local extra_args=() kind=tpm2 what=TPM2
 
-	if [ -z "${!pin_name:+set}" ]; then
-		info "Enrolling with TPM2: $dev"
-	else
-		info "Enrolling with TPM2+PIN: $dev"
+	if [ -n "${!pin_name:+set}" ]; then
+		what+="+PIN"
 		extra_args+=(--tpm2-with-pin=1)
 	fi
+	# With a PIN, the PIN of the FIDO2 key is the same PIN.  A key
+	# without a PIN asks for a touch only
+	if [[ "$arg_method" == *fido2 ]]; then
+		what+="+FIDO2"
+		extra_args+=(--fido2-device=auto)
+		kind="tpm2-fido2"
+	fi
+	info "Enrolling with $what: $dev"
 
 	if [ ! -f /var/lib/systemd/pcrlock.json ]; then
 		warn "Could not find /var/lib/systemd/pcrlock.json"
@@ -8863,7 +8930,7 @@ enroll_tpm2()
 	# One slot for the mode in effect.  While MOK waits for the
 	# certificate, one more slot for the UKIs (see `enroll`).  The first
 	# slot replaces the old ones
-	local modes=("${UKI:-}") mode wipe=(--wipe-slot=tpm2)
+	local modes=("${UKI:-}") mode wipe=(--wipe-slot="$(tpm2_slot_kinds)")
 	local UKI="${UKI:-}"
 	[ -z "$enroll_pending_uki" ] || modes+=("$enroll_pending_uki")
 	for mode in "${modes[@]}"; do
@@ -8898,7 +8965,7 @@ enroll_tpm2()
 		       "$dev" || return 1
 		wipe=()
 	done
-	check_enrolled "$dev" "tpm2" "$header" || return 1
+	check_enrolled "$dev" "$kind" "$header" || return 1
 
 	# Some PCR predictions do not match the current system state, so they
 	# are left out of the policy.  Enable an update on the next boot, which
@@ -9229,7 +9296,7 @@ enroll_recovery_key()
 	local reachable_pin='' sealed='' rdev
 	[ ! -e /var/lib/systemd/pcrlock.json ] || sealed=1
 	for rdev in "$dev" "${tracked_devices[@]}"; do
-		! have_slot "$rdev" tpm2 || sealed=1
+		! have_slot "$rdev" "tpm2(-fido2)?" || sealed=1
 	done
 	if [ -n "$env_recovery_pin" ]; then
 		reachable_pin="$env_recovery_pin"
@@ -9263,7 +9330,7 @@ enroll_device()
 	local secret_name="$2"
 
 	case "$arg_method" in
-		"tpm2"|"tpm2+pin")
+		"tpm2"|"tpm2+pin"|"tpm2+fido2"|"tpm2+pin+fido2")
 			enroll_tpm2 "$dev" "$secret_name"
 			;;
 
@@ -9286,12 +9353,12 @@ enroll_device()
 			else
 				msg="Missing value for parameter --method="
 			fi
-			err "$msg\nValid methods: tpm2,tpm2+pin,fido2,password,recovery-key"
+			err "$msg\nValid methods: tpm2,tpm2+pin,tpm2+fido2,tpm2+pin+fido2,fido2,password,recovery-key"
 			;;
 	esac
 }
 
-# Get the PIN (tpm2+pin) or the password (password).  The sources are
+# Get the PIN (tpm2+pin[+fido2]) or the password (password).  The sources are
 # the %u keyring entry "sdbootutil-tpm2-pin" / "sdbootutil-pw", the PIN
 # or PW environment variable, or a prompt to the user.  Like --ask-key
 # in `enroll_recovery_key`, an explicit --ask-pin or --ask-pw wins over
@@ -9306,6 +9373,7 @@ enroll_secret()
 	local label env ask keyring keyid keyid_dep
 	case "$arg_method" in
 		tpm2+pin) label="TPM2 PIN" env="$env_pin" ask="$arg_ask_pin" keyring=sdbootutil-tpm2-pin ;;
+		tpm2+pin+fido2) label="TPM2 PIN (the PIN of the FIDO2 key, if it has one)" env="$env_pin" ask="$arg_ask_pin" keyring=sdbootutil-tpm2-pin ;;
 		password) label="password" env="$env_pw" ask="$arg_ask_pw" keyring=sdbootutil-pw ;;
 		*) return 0 ;;
 	esac
@@ -9345,16 +9413,33 @@ enroll()
 	restore_crypttab=1
 
 	# Prepare /etc/crypttab and update initrd if required
+	local tpm2=""
 	case "$arg_method" in
-		"tpm2"|"tpm2+pin")
+		"tpm2"|"tpm2+pin"|"tpm2+fido2"|"tpm2+pin+fido2")
+			tpm2=1
 			have_tpm2 || err "No TPM2 found"
 			have_pcrlock || err "No systemd-pcrlock found"
+			if [[ "$arg_method" == *fido2 ]]; then
+				knows_tpm2_fido2 || err "This systemd does not know the TPM2+FIDO2 slots: systemd 263 is needed"
+				have_fido2 || err "No FIDO2 key found"
+				# systemd-cryptenroll asks for the PIN of the key.  Without a
+				# terminal, it waits forever.  With tpm2+pin+fido2, PIN is
+				# also the PIN of the key
+				if [ "$arg_method" = "tpm2+fido2" ] && [ ! -t 0 ] && \
+				   ! keyctl id %user:fido2-pin &> /dev/null && fido2_has_pin; then
+					err "The FIDO2 key has a PIN, and there is no terminal to ask for it.  Put it in the %user:fido2-pin kernel keyring entry"
+				fi
+			fi
 			! in_lockout || err "The TPM2 is in lockout. Use 'tpm2_dictionarylockout -c [ -p passwd ]' to continue"
 			# Only the anchor measures its volume key, see
 			# `measure_anchor`
 			[ -n "$arg_no_measure_pcr" ] || enroll_anchor="$(measure_anchor)" || enroll_anchor=
 			for dev in "${tracked_devices[@]}"; do
 				add_crypttab_option "$dev" 'tpm2-device=auto'
+				# The TPM2 is tried first.  With this option the FIDO2
+				# tokens are asked one after the other (see
+				# measure-pcr-generator)
+				[[ "$arg_method" != *fido2 ]] || add_crypttab_option "$dev" 'fido2-device=auto'
 				[ -n "$enroll_anchor" ] || continue
 				if [ "$dev" = "$enroll_anchor" ]; then
 					add_crypttab_option "$dev" 'tpm2-measure-pcr=yes'
@@ -9382,10 +9467,7 @@ enroll()
 	# the entries are written again when the mode changes.  The key of the
 	# signed PCR 11 policy of UKI="local" needs "tpm2-device" in
 	# /etc/crypttab, added above
-	local tpm2="" mode_changed=""
-	case "$arg_method" in
-		tpm2|tpm2+pin) tpm2=1 ;;
-	esac
+	local mode_changed=""
 	if [ -n "$tpm2" ]; then
 		local slots="${UKI:-}"
 		UKI="$uki_config"
@@ -9411,9 +9493,19 @@ enroll()
 	# If /etc/crypttab changed (this is expected), a new initrd is needed.
 	# With the UKIs, the entries are always checked.  This is because the
 	# first TPM2 enrollment makes the key of the signed PCR 11 policy, and
-	# the UKIs must carry it
-	if [ "$arg_no_reuse_initrd" = "1" ] || [ -n "$mode_changed" ] || { [ -n "$tpm2" ] && uki_selected; }; then
+	# the UKIs must carry it.  For TPM2+FIDO2, every initrd is checked
+	# below
+	if [ "$arg_no_reuse_initrd" = "1" ] || [ -n "$mode_changed" ] || { [ -n "$tpm2" ] && uki_selected; } || \
+	   [[ "$arg_method" == tpm2*fido2 ]]; then
 		install_all_kernels "$root_snapshot"
+	fi
+
+	# An older systemd takes the new slot for a plain TPM2 slot.  The
+	# boot of such an entry fails without saying why
+	if [[ "$arg_method" == tpm2*fido2 ]]; then
+		local old
+		old="$(entries_without_tpm2_fido2 | paste -sd ' ')"
+		[ -z "$old" ] || err "These boot entries have an older systemd, that does not know the TPM2+FIDO2 slots: $old.  Remove them first"
 	fi
 
 	if [ -n "$tpm2" ]; then
@@ -9496,7 +9588,7 @@ unenroll_device()
 
 	local kind
 	case "$arg_method" in
-		"tpm2"|"tpm2+pin") kind=tpm2 ;;
+		"tpm2"|"tpm2+pin"|"tpm2+fido2"|"tpm2+pin+fido2") kind="$(tpm2_slot_kinds)" ;;
 		"fido2"|"password") kind="$arg_method" ;;
 		"recovery-key")
 			kind=recovery
@@ -9505,7 +9597,7 @@ unenroll_device()
 			# lives in this slot.  The PIN stays in the TPM2, and it authorizes
 			# the policy again on the next update.  So the value cannot be
 			# discarded with the slot.  An escrowed recovery key is never the PIN
-			if have_slot "$dev" "tpm2" && ! recovery_key_escrowed "$dev"; then
+			if have_slot "$dev" "tpm2(-fido2)?" && ! recovery_key_escrowed "$dev"; then
 				warn "The recovery PIN of the TPM2 policy is not removed with the recovery key of $dev"
 				warn "Keep the value: it is still needed to update the predictions"
 			fi
@@ -9543,18 +9635,22 @@ unenroll()
 
 	# Prepare /etc/crypttab and update initrd if required
 	case "$arg_method" in
-		"tpm2"|"tpm2+pin")
+		"tpm2"|"tpm2+pin"|"tpm2+fido2"|"tpm2+pin+fido2")
 			have_tpm2 || err "No TPM2 found"
 			for dev in "${tracked_devices[@]}"; do
 				remove_crypttab_option "$dev" 'tpm2-device=auto'
 				remove_crypttab_option "$dev" 'tpm2-measure-pcr=yes'
+				# A FIDO2 slot still needs the option
+				! have_slot "$dev" "tpm2-fido2" || have_slot "$dev" "fido2" || \
+					remove_crypttab_option "$dev" 'fido2-device=auto'
 			done
 			;;
 
 		"fido2")
 			have_fido2 || err "No FIDO2 key found"
 			for dev in "${tracked_devices[@]}"; do
-				remove_crypttab_option "$dev" 'fido2-device=auto'
+				# A TPM2+FIDO2 slot still needs the option
+				have_slot "$dev" "tpm2-fido2" || remove_crypttab_option "$dev" 'fido2-device=auto'
 			done
 			;;
 	esac
@@ -9572,13 +9668,13 @@ unenroll()
 	# An unenroll can be partial.  So drop the policy and the assets only
 	# when no device is left with a "tpm2" slot.  All the devices share the
 	# same NVIndex
-	if [ "$arg_method" = "tpm2" ] || [ "$arg_method" = "tpm2+pin" ]; then
+	if [[ "$arg_method" == tpm2* ]]; then
 		local unenroll_all=1
 		# Reset the detected devices
 		tracked_devices=()
 		detect_tracked_devices
 		for dev in "${tracked_devices[@]}"; do
-			if have_slot "$dev" "tpm2"; then
+			if have_slot "$dev" "tpm2(-fido2)?"; then
 				unenroll_all=0
 				break
 			fi
@@ -9718,8 +9814,7 @@ status_device()
 		         | first) as $token |
 		[ $slot,
 		  (if $token == null then "password"
-		   elif $token.value.type == "systemd-tpm2" then
-			(if ($token.value."tpm2-pin" // false) then "tpm2+pin" else "tpm2" end)
+		   elif $token.value.type == "systemd-tpm2" then ($token.value | tpm2_method)
 		   elif $token.value.type == "systemd-fido2" then "fido2"
 		   elif $token.value.type == "systemd-recovery" then "recovery-key"
 		   else $token.value.type end),
@@ -9746,12 +9841,13 @@ status_device()
 
 	# A device that only the TPM2 can open becomes unopenable after one
 	# firmware update.  The report warns about it
-	local tpm2_only="" m
+	local tpm2_only="" m person_method=tpm2+pin
 	if [ "${#unique[@]}" -gt 0 ]; then
 		tpm2_only=1
 		for m in "${unique[@]}"; do
 			[[ "$m" == tpm2* ]] || tpm2_only=
 			[[ "$m" != tpm2* ]] || status_tpm2_device=1
+			[[ "$m" != tpm2+* ]] || person_method="$m"
 		done
 	fi
 
@@ -9818,7 +9914,7 @@ status_device()
 
 	case "$binding" in
 		plain) status_warning "$label: the TPM2 slot also opens it on the running system.  The next 'sdbootutil update-predictions' adds a slot bound to the boot, once the anchor was measured" ;;
-		pin) status_warning "$label: the TPM2 slot also opens it on the running system.  Enroll the TPM2 again ('sdbootutil enroll --method=tpm2+pin') to bind it to the boot" ;;
+		pin) status_warning "$label: the TPM2 slot also opens it on the running system.  Enroll the TPM2 again ('sdbootutil enroll --method=$person_method') to bind it to the boot" ;;
 	esac
 
 	[ -z "$tpm2_only" ] || \
