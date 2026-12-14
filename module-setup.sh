@@ -28,6 +28,6 @@ depends() {
 install() {
     inst_script "$moddir/measure-pcr-generator.sh" "/usr/lib/systemd/system-generators/measure-pcr-generator"
     inst_simple "$moddir/measure-pcr-pcrextend.conf" "$systemdsystemunitdir/systemd-pcrextend.socket.d/50-measure-pcr.conf"
+    # measure-pcr-generator enables it, only when a device measures
     inst_simple "$moddir/measure-pcr-boundary.service" "$systemdsystemunitdir/measure-pcr-boundary.service"
-    $SYSTEMCTL -q --root "$initdir" enable measure-pcr-boundary.service
 }

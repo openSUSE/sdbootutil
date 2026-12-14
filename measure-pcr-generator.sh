@@ -40,6 +40,14 @@ while read -r name _ _ opts || [ -n "$name" ]; do
 	[ -n "$anchor" ] || anchor="$name"
 done < /etc/crypttab
 
+# The end of the initrd is measured only when there is an anchor.
+# Without it no slot is bound to PCR 15, and PCR 15 stays free for the
+# pcrlock policy
+if [ -n "$anchor" ]; then
+	mkdir -p "$1/initrd.target.wants"
+	ln -sf /usr/lib/systemd/system/measure-pcr-boundary.service "$1/initrd.target.wants/"
+fi
+
 # The other TPM2 devices unlock after the first measured one, the
 # anchor.  Their TPM2 slots can be bound to the value of PCR 15 once the
 # anchor is measured, so a device that starts before it would not
