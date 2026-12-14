@@ -271,7 +271,7 @@ a bug report.  With *--full*, show every detail.
 *--default-snapshot*:: Use the default snapshot, not the running one.
 *--method* _METHOD_:: The way to open the disks: *tpm2*, *tpm2+pin*, *tpm2+fido2*, *tpm2+pin+fido2*, *fido2*, *password* or *recovery-key*.  See *Methods*.
 *--devices* _DEVICES_:: Comma separated list of devices to enroll or unenroll.
-*--pcr* _PCRS_:: Comma separated list of PCRs for the TPM2 policy.  PCRs that cannot be predicted are left out.
+*--pcr* _PCRS_:: Comma separated list of PCRs for the pcrlock policy, instead of *FDE_SEAL_PCR_LIST*.  PCRs that cannot be predicted are left out, and PCR 11 and PCR 15 in some cases (see *Change the PCRs of the policy*).
 *--strict*:: Use all the PCRs of *--pcr*, or nothing.
 *--no-measure-pcr*:: Do not bind the TPM2 slots to the initrd (PCR 15).  Then the TPM2 can also open the disks after boot.
 *--ask-key*, *--ask-pin*, *--ask-recovery-pin*, *--ask-pw*, *--ask-current-pw*, *--ask-mok-pw*, *--ask-fido2-pin*:: Ask for a secret.  See *Secrets*.
@@ -389,7 +389,7 @@ sdbootutil makes this file the first time it installs the boot loader.
 It also reads _/usr/etc/default/sdbootutil_ and, for old systems,
 _/etc/default/fde-tools_ and _/etc/sysconfig/fde-tools_.
 The variables of _/etc/sysconfig/bootloader_ are ignored here.
-*FDE_SEAL_PCR_LIST*:::: The PCRs of the TPM2 policy, for example *"0,2,4,7,9"*.  In virtual machines PCR 0 and 2 are left out.
+*FDE_SEAL_PCR_LIST*:::: The PCRs of the pcrlock policy, for example *"0,2,4,7,9"*.  In virtual machines PCR 0 and 2 are left out.  PCR 11 and PCR 15 are left out in some cases (see *Change the PCRs of the policy*).
 *ROOTFS*:::: How the command line names the root: *uuid*, *partuuid*, *label*, *partlabel* or *device*.
 *ESP_FREE_SPACE*:::: Free space to keep in the ESP, in percent (default 10).
 *DEVICETREE_SOURCE*:::: Device tree file to add to the entries.
@@ -658,6 +658,30 @@ sdbootutil --ask-recovery-pin update-predictions
 ----
 
 Reboot, and the TPM2 opens the disk again.
+
+=== Change the PCRs of the policy
+
+*FDE_SEAL_PCR_LIST* is the list of PCRs of the pcrlock policy.  That
+policy is stored in the TPM, and the TPM2 slots only point to it.  So a
+new list needs no new enrollment.  Change *FDE_SEAL_PCR_LIST* in
+_/etc/default/sdbootutil_, and update:
+
+----
+sdbootutil update-predictions
+sdbootutil status
+----
+
+*status* shows the PCRs that the pcrlock policy uses now.  A PCR that
+cannot be predicted is left out.  If the old policy does not match the
+running system, give the recovery PIN.
+
+A slot can also check the signed PCR 11 policy of the UKIs and a fixed
+PCR 15 value.  Both are stored in the slot when it is enrolled, and
+this list does not change them.  These PCRs change during the boot, so
+sdbootutil leaves them out of the list in two cases.  With the UKIs, it
+leaves out PCR 11 and PCR 15.  When a device measures its volume key
+into PCR 15 (the default for an encrypted root, see *--no-measure-pcr*),
+it leaves out PCR 15.
 
 === Choose your recovery PIN when you enroll
 
