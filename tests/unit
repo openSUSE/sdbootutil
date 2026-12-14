@@ -5216,6 +5216,40 @@ t_snapshot_ids_for_prediction()
 	return 0
 }
 
+# `pcrlock_policy_pcrs` leaves out PCR 11 with the UKIs, and PCR 15 also when a device measures
+# shellcheck disable=SC2329  # called by the sourced library
+t_pcrlock_policy_pcrs()
+{
+	load
+	local t_uki="" t_measured=""
+	next_boot_uki() { [ -n "$t_uki" ]; }
+	pcr15_measured() { [ -n "$t_measured" ]; }
+	is "free" "4,7,11,15" "$(pcrlock_policy_pcrs 4,7,11,15 2> "$workdir/err")"
+	is "no warning" "" "$(cat "$workdir/err")"
+	t_measured=1
+	is "measured" "4,7,11" "$(pcrlock_policy_pcrs 4,7,11,15 2> "$workdir/err")"
+	says "warning" "$(cat "$workdir/err")" "PCR 15 is left out"
+	t_measured="" t_uki=1
+	is "UKIs" "4,7" "$(pcrlock_policy_pcrs 11,4,7,15 2> /dev/null)"
+	is "nothing to leave out" "4,7,9" "$(pcrlock_policy_pcrs 4,7,9 2> /dev/null)"
+	return 0
+}
+
+# `pcr15_measured` finds a device that measures, not a comment
+t_pcr15_measured()
+{
+	load
+	local d f
+	d="$(mktemp -d -p "$workdir")"
+	f="$(declare -f pcr15_measured)"
+	eval "${f//\/etc\/crypttab/$d/crypttab}"
+	printf '%s\n' "# x UUID=1 none tpm2-measure-pcr=yes" "data UUID=2 none tpm2-device=auto" > "$d/crypttab"
+	! pcr15_measured || fail "a comment measures"
+	echo "root UUID=3 none tpm2-device=auto,tpm2-measure-pcr=yes" >> "$d/crypttab"
+	pcr15_measured || fail "the anchor does not measure"
+	return 0
+}
+
 # `get_final_pcrs` reports the PCRs that cannot be predicted, with the
 # reason.  It prints the PCRs of the policy
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
@@ -5922,6 +5956,8 @@ done <<-'EOF'
 	t_pcrlock_file_cache        a cached variation is written also when its directory is gone
 	t_list_devices_none         list-devices without encrypted devices lists nothing and succeeds
 	t_snapshot_ids_for_prediction the snapshots of the prediction, in order and without repeats
+	t_pcrlock_policy_pcrs       pcrlock_policy_pcrs leaves out PCR 11 with the UKIs, and PCR 15 also when a device measures
+	t_pcr15_measured            pcr15_measured finds a device that measures, not a comment
 	t_get_final_pcrs            get_final_pcrs reports the PCRs that cannot be predicted
 	t_pcrlock_cmdline_initrd    the command line is measured once, for PCR 9 and PCR 12
 	t_entry_version             the snapshot and the kernel of every kind of entry

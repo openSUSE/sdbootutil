@@ -6886,6 +6886,35 @@ predict_pcrs()
 	SYSTEMD_LOG_LEVEL=info pcrlock --pcr="$pcrs" --json=short predict 2>"$tmpfile"
 }
 
+# A device measures its volume key into PCR 15 (see
+# measure-pcr-generator)
+pcr15_measured()
+{
+	grep -qsE '^[[:space:]]*[^#[:space:]].*tpm2-measure-pcr=yes' /etc/crypttab
+}
+
+# Print the PCRs of the list that can be in the pcrlock policy.  With
+# the UKIs, the slots check PCR 11 with the signed policy, and systemd
+# measures PCR 15 after the initrd.  A device that measures its volume
+# key also changes PCR 15.  Then these PCRs would stop the unlock
+pcrlock_policy_pcrs()
+{
+	local pcrs="$1" uki="" i
+	! next_boot_uki || uki=1
+	for i in 11 15; do
+		[[ ",$pcrs," == *",$i,"* ]] || continue
+		if [ -n "$uki" ]; then
+			warn "The UKIs are selected, PCR $i is left out of the pcrlock policy"
+		elif [ "$i" = 15 ] && pcr15_measured; then
+			warn "A device measures its volume key, PCR 15 is left out of the pcrlock policy"
+		else
+			continue
+		fi
+		pcrs="$(remove_pcr "$pcrs" "$i")"
+	done
+	echo "$pcrs"
+}
+
 remove_pcr()
 {
 	local pcrs=",$1,"
@@ -7515,6 +7544,11 @@ generate_tpm2_predictions_pcrlock()
 		[ -z "$arg_strict" ] || \
 			err "PCR 9 cannot be predicted for the UKIs, so it cannot be part of the policy. No policy is applied, run without --strict to accept the subset"
 	fi
+
+	local requested="$pcrs"
+	pcrs="$(pcrlock_policy_pcrs "$pcrs")"
+	[ -z "$arg_strict" ] || [ "$pcrs" = "$requested" ] || \
+		err "PCR 11 or PCR 15 cannot be part of the pcrlock policy now. No policy is applied, run without --strict to accept the subset"
 
 	# Save the components as they were, for `verify_esp_files`
 	rm -rf "$tmpdir/pcrlock.d"
@@ -10150,6 +10184,15 @@ status_policy()
 		status_row "PCR 9" "not in the policy while the UKIs are selected"
 		missing_list="$(remove_pcr "$missing_list" 9)"
 	fi
+	# The same rule as in `pcrlock_policy_pcrs`
+	local never=""
+	for i in 11 15; do
+		[[ ",$missing_list," == *",$i,"* ]] || continue
+		uki_selected || { [ "$i" = 15 ] && pcr15_measured; } || continue
+		never+="${never:+, }$i"
+		missing_list="$(remove_pcr "$missing_list" "$i")"
+	done
+	[ -z "$never" ] || status_row "PCR list" "PCR $never cannot be in the pcrlock policy now, remove it from FDE_SEAL_PCR_LIST"
 	[ -n "$missing_list" ] || return 0
 
 	# Only a prediction tells why a PCR was dropped.  `systemd-pcrlock
