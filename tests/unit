@@ -3082,6 +3082,21 @@ t_generator_fido2_order()
 	is "root" "" "$(grep '^After=' "${d}root.service.d/measure-pcr.conf")"
 	is "data" "After=systemd-cryptsetup@root.service" "$(grep '^After=' "${d}data.service.d/measure-pcr.conf" | sort -u)"
 	is "home" "After=systemd-cryptsetup@data.service" "$(grep '^After=' "${d}home.service.d/measure-pcr.conf")"
+	[ -L "$out/initrd.target.wants/measure-pcr-boundary.service" ] || fail "the end of the initrd is not measured"
+}
+
+# measure-pcr-generator measures the end of the initrd only with an anchor
+t_generator_boundary_needs_anchor()
+{
+	local d
+	d="$(mktemp -d -p "$workdir")"
+	local gen="$d/gen" out="$d/out"
+	mkdir -p "$d/etc" "$out"
+	sed "s|/etc/|$d/etc/|g" "$top/measure-pcr-generator.sh" > "$gen"
+	touch "$d/etc/initrd-release"
+	printf '%s\n' "root UUID=2 none tpm2-device=auto,fido2-device=auto" "home UUID=3 none fido2-device=auto" > "$d/etc/crypttab"
+	bash "$gen" "$out" || fail "the generator failed"
+	[ ! -e "$out/initrd.target.wants/measure-pcr-boundary.service" ] || fail "the end of the initrd is measured without an anchor"
 }
 
 # A pcrlock component with one sha256 digest
@@ -5850,6 +5865,7 @@ done <<-'EOF'
 	t_unattended_tpm2_fido2     slot_is_unattended refuses a TPM2+FIDO2 slot
 	t_enrolled_tpm2_method      enrolled_tpm2_method names the TPM2 methods, also with FIDO2
 	t_generator_fido2_order     measure-pcr-generator orders the FIDO2 devices after the anchor
+	t_generator_boundary_needs_anchor the end of the initrd is measured only when a device measures
 	t_shift                     shift_component and restore_shifts keep the current boot only when it differs
 	t_shift_limit               restore_shifts makes room for the current boot in a full component
 	t_entries_bind              entries_bind_pcr15 checks the measurement layout and the devices of every initrd
