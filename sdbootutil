@@ -3943,7 +3943,7 @@ calc_chksum()
 	chksum="$1"
 }
 
-# Map with the kernel version as key and its checksum as value
+# Kernel version -> checksum
 declare -A found_kernels
 find_kernels()
 {
@@ -3962,16 +3962,13 @@ find_kernels()
 	done
 }
 
-# Set by `install_kernel` and `link_uki`.  The files of a replaced
-# entry can be left in the ESP.  `bootctl_cleanup` runs once at the
-# end to remove them
+# A replaced entry can leave files in the ESP.  bootctl_cleanup removes
+# them once, at the end
 cleanup_pending=
 
-# Map with the expected ESP path of each installed kernel as key.
-# The value is the entry id, if an entry exists
+# ESP path of each installed kernel -> entry id (empty: no entry)
 declare -A installed_kernels
-# Map with the ESP path of each kernel that is not in the subvolume
-# as key, and the entry id as value
+# ESP path of each kernel not in the subvolume -> entry id
 declare -A stale_kernels
 is_bootable=
 update_kernels()
@@ -3988,13 +3985,11 @@ update_kernels()
 	done
 	update_entries_for_snapshot "$snapshot"
 
-	# XXX: maybe we should parse the actual path in the entry
 	while read -r path id; do
 		if [ "${installed_kernels[$path]+none}" = 'none' ]; then
 			installed_kernels["$path"]="$id"
 			is_bootable=1
 		else
-			# A kernel in the ESP that is not installed
 			stale_kernels["$path"]="$id"
 		fi
 	done < <(jq -r '.[]|select(has("linux"))|[.linux,.id]|join(" ")'< "$entryfile")
@@ -4039,8 +4034,7 @@ list_devices()
 
 is_shim_installed()
 {
-	# Check if shim is installed in the ESP.  An installed system
-	# has a shim.efi
+	# An installed system has shim.efi
 	[ ! -f "${esp_root}${esp_dst}/shim.efi" ] || return 0
 	# Removable media has only BOOT${arch}.EFI
 	! grep -q "UEFI SHIM" "${esp_root}/EFI/BOOT/BOOT${firmware_arch^^}.EFI" 2> /dev/null || return 0
@@ -4069,13 +4063,10 @@ shim_version()
 	fi
 	[ -e "$fn" ] || return 1
 
-	# The version alone does not help, as it has only major.minor.
-	# So the time of the last update is appended, down to the
-	# minutes.  Not seconds, because FAT stores dates differently
-	# than other file systems
+	# Only major.minor, so the time of the update is added, to the minute
+	# (FAT keeps no exact seconds)
 	local v
-	# The leading `$` is a literal.  grep reads it as a literal only
-	# when it is escaped
+	# The leading `$` is a literal, so it is escaped for grep
 	# shellcheck disable=SC2016
 	read -r _ v _ < <(grep -ao '\$Version: [^$]\+ \$' "$fn")
 	[ -n "$v" ] || return 1
@@ -4108,10 +4099,8 @@ bootloader_version()
 	if is_sdboot; then
 		read -r _ _ _ v _ < <(grep -ao '#### LoaderInfo: systemd-boot [^#]\+ ####' "$fn")
 	else
-		# The version alone does not help, as it has only
-		# major.minor.  So the time of the last update is appended,
-		# down to the minutes.  Not seconds, because FAT stores
-		# dates differently than other file systems
+		# Only major.minor, so the time of the update is added, to the
+		# minute (FAT keeps no exact seconds)
 		read -r _ _ _ v _ < <(grep -aoP 'GNU GRUB  version %s\x00+[^\x00]+\x00' "$fn")
 		[ -z "$v" ] || v="${v:2}-$(date -r "$fn" +'%Y%m%d%H%M')"
 	fi
@@ -4139,8 +4128,7 @@ find_sdboot()
 {
 	local prefix=""
 	[ -z "$have_snapshots" ] || prefix="/.snapshots/${1-$root_snapshot}/snapshot"
-	# XXX: this is a hack in case we need to inject a signed
-	# systemd-boot from a separate package
+	# A signed systemd-boot from a separate package comes first
 	local sdboot="$prefix/usr/lib/systemd-boot/systemd-boot$firmware_arch.efi"
 	[ -e "$sdboot" ] || sdboot="$prefix/usr/lib/systemd/boot/efi/systemd-boot$firmware_arch.efi"
 	echo "$sdboot"
@@ -4167,9 +4155,8 @@ find_grub2_bls()
 		riscv64*) grub2_arch=riscv64 ;;
 	esac
 
-	# The old grub.efi has the BLS patches, but it cannot be used.
-	# This is because the creation of the configuration file and the
-	# installation of bli.mod were dropped too
+	# Not the old grub.efi: it has the BLS patches, but lost the config file
+	# and bli.mod
 	echo "$prefix/usr/share/grub2/${grub2_arch}-efi/grubbls.efi"
 }
 
@@ -4192,9 +4179,7 @@ shim_needs_update()
 	info "Checking if shim needs update"
 
 	local v nv
-	# The status of the next commands is checked below.  So it must
-	# be collected on the same line.  Else `set -e` ends the script
-	# before the check, without any message
+	# `|| :`, or set -e ends the script before the check, without a message
 	v="$(shim_version)" || :
 	[ -n "$v" ] || return 1
 	info "Deployed shim version $v"
@@ -4202,8 +4187,7 @@ shim_needs_update()
 	[ -n "$nv" ] || return 1
 	info "System shim version $nv"
 	local status=0
-	# Only the exit status is wanted here.  The reason is the same as
-	# in `bootloader_needs_update`
+	# Only the status (see bootloader_needs_update)
 	systemd-analyze compare-versions "$v" "$nv" > /dev/null 2>&1 || status="$?"
 	if [ "$status" = "11" ]; then
 		info "shim is newer than system shim"
@@ -4229,9 +4213,7 @@ bootloader_needs_update()
 
 	local bldr_name
 	local v nv
-	# The status of the next commands is checked below.  So it must
-	# be collected on the same line.  Else `set -e` ends the script
-	# before the check, without any message
+	# `|| :`, or set -e ends the script before the check, without a message
 	v="$(bootloader_version)" || :
 	[ -n "$v" ] || return 1
 	info "Deployed version $v"
@@ -4239,10 +4221,8 @@ bootloader_needs_update()
 	[ -n "$nv" ] || return 1
 	info "System version $nv"
 	local status=0
-	# The comparison prints to stdout ("261.2 == 261.2").  Only the
-	# exit status is wanted here.  transactional-update and weak-modules2
-	# read our stdout through a pipe.  It also lands in the rpm scriptlet
-	# output, where the bare line explains nothing
+	# Only the status: t-u and weak-modules2 read our stdout, and it also
+	# lands in the rpm scriptlet output
 	systemd-analyze compare-versions "$v" "$nv" > /dev/null 2>&1 || status="$?"
 	bldr_name=$(bootloader_name "$snapshot")
 	if [ "$status" = "12" ]; then
@@ -4250,18 +4230,13 @@ bootloader_needs_update()
 		return 0
 	fi
 
-	# The same version can be a different binary, for example a
-	# package rebuilt with a patch, or re-signed.  It is installed as
-	# it is, so the files are compared, as `install_extra_entries` does
+	# The same version can be another binary: a patched rebuild, or re-signed
 	if [ "$status" = "0" ] && ! cmp -s "$(deployed_bootloader)" "$(find_bootloader "$snapshot")"; then
 		info "$bldr_name has the same version, but a different binary"
 		return 0
 	fi
 
-	# `install_bootloader` deploys shim and the boot loader together.
-	# So a new shim alone is a reason to run it.  The check is here and
-	# not in the caller, because both are one question: "is what the ESP
-	# boots the same as what the system has"
+	# install_bootloader deploys shim too, so a new shim is also a reason
 	local shim_status=0
 	shim_needs_update "$snapshot" || shim_status=$?
 	[ "$shim_status" != "0" ] || return 0
@@ -4280,16 +4255,9 @@ esp_root_drive_partno_dseq()
 	blkpart="$(findmnt -nvo SOURCE "$esp_root")"
 	drive="${blkpart##*/}"
 	lsblk -o NAME,PKNAME,PARTN,DISK-SEQ,PARTUUID,PTTYPE --json > "$devicefile"
-	# Read the json file with all the devices.  Look recursively at
-	# the children for the partition of the ESP.  When it is found,
-	# print its parent, partition number, disk sequence, PARTUUID and
-	# partition table type.  An unknown value is printed as "-", so
-	# `read` does not shift the fields.
-	#
-	# DISK-SEQ is used to guess the order of the devices that GRUB2
-	# sees at boot (hdX,partY).  For the kernel this value does not
-	# always start with 0, but in GRUB2 it does.  So it is rebased on
-	# the minimum value found
+	# Print the disk, partition number, disk sequence, PARTUUID and table
+	# type of the ESP.  "-" when unknown, so read keeps the fields.  GRUB2
+	# counts the disks from 0, so DISK-SEQ is rebased on the minimum
 	disk_seq_min="$(jq -r '[.. | ."disk-seq"? | numbers] | min' < "$devicefile")"
 	jq -r --arg name "$drive" --arg base "$disk_seq_min" \
 	   'first(
@@ -4310,8 +4278,7 @@ esp_root_drive_partno_dseq()
 }
 
 # Print the ID (XXXX of BootXXXX) of the first active EFI boot entry
-# with the partition "partno", the PARTUUID "partuuid" and the file
-# "loader"
+# with this partition, PARTUUID and loader
 efi_boot_entry_id()
 {
 	local partno="$1" partuuid="$2" pttype="$3" loader="${4//\//\\\\}"
@@ -4328,11 +4295,8 @@ efi_boot_entry_id()
 	echo "${line:4:4}"
 }
 
-# Print the EFI binary (EFI=) and the boot entry (ENTRY=) of the
-# entries.d file "conf", one per line.  The entry is printed only if
-# there is one.  Nothing is printed when the files are not in "root".
-# The lines are KEY=VALUE, with or without spaces around "=".  Blank
-# lines and comments are skipped
+# Print the EFI= and the ENTRY= file of the entries.d file "conf", when
+# they are in "root".  Lines are KEY=VALUE, spaces allowed around "="
 extra_entry_files()
 {
 	local root="$1"
@@ -4362,9 +4326,8 @@ extra_entry_files()
 	[ -z "$entry" ] || echo "$entry"
 }
 
-# Install the extra boot entries that other packages ask for in
-# entries.d.  Remove the ones that are not asked for anymore.  The EFI
-# binary goes to /EFI/extra, and the boot entry to /loader/entries
+# Install the extra entries of entries.d, and remove the ones not asked
+# for anymore.  EFI binary to /EFI/extra, entry to /loader/entries
 install_extra_entries()
 {
 	local snapshot="$1"
@@ -4402,9 +4365,7 @@ install_extra_entries()
 		installed["$efi_dst"]=1
 		[ -z "$entry_dst" ] || installed["$entry_dst"]=1
 
-		# The files are compared, not the version of the entry.  A
-		# rebuild (a re-signed binary) has the same version.  A
-		# downgrade has an older one
+		# Compare the files, not the versions: a re-signed rebuild has the same
 		cmp -s "$root$efi" "$esp_root$efi_dst" || install -p -D "$root$efi" "$esp_root$efi_dst"
 		[ -z "$entry" ] || cmp -s "$root$entry" "$boot_root$entry_dst" || {
 			install -p -D "$root$entry" "$boot_root$entry_dst"
@@ -4412,9 +4373,8 @@ install_extra_entries()
 		}
 	done
 
-	# Remove the extra entries that are not asked for.  This includes
-	# an entry whose name changed.  Then remove the EFI binaries that are
-	# not asked for
+	# Remove the entries not asked for (a renamed one too), then their EFI
+	# binaries
 	local path
 	while read -r efi; do
 		read -r path
@@ -4434,9 +4394,8 @@ install_bootloader()
 	local prefix=""
 	if [ -n "$have_snapshots" ]; then
 		snapshot="${1:-$root_snapshot}"
-		# The binaries come from the same snapshot that
-		# `bootloader_needs_update` checked.  It is not always the
-		# running one
+		# The snapshot that bootloader_needs_update checked, not always
+		# the running one
 		prefix="/.snapshots/${snapshot}/snapshot"
 	fi
 
@@ -4511,15 +4470,14 @@ install_bootloader()
 		[ -s "${boot_root}/loader/entries.srel" ] || echo type1 > "${boot_root}/loader/entries.srel"
 	fi
 
-	# Create the boot menu entry if it does not exist
 	if [ -z "$arg_no_variables" ] && [ -z "$arg_portable" ] && mountpoint -q "$esp_root"; then
 		local drive partno partuuid pttype
 		read -r drive partno _ partuuid pttype < <(esp_root_drive_partno_dseq)
 
 		efi_boot_entry_id "$partno" "$partuuid" "$pttype" "$entry" > /dev/null || efibootmgr -q --create --disk "$drive" --part "$partno" --label "${boot_manager} ($bldr_name)" --loader "$entry" || true
 
-		# Make it the first option.  A system that never booted
-		# from disk can have no `BootOrder` at all
+		# First in the order.  A system that never booted from disk
+		# can have no BootOrder
 		local boot_order
 		boot_order="$(efibootmgr | grep BootOrder)" || :
 		boot_order="${boot_order#BootOrder: }"
@@ -4557,11 +4515,9 @@ bootloader_update()
 	rewrite_old_entry_versions "${1:-$root_snapshot}"
 }
 
-# Entries written before the "N_" prefix have "N@" in their version.
-# systemd >= v262 warns about the "@" every time it reads one.  This
-# function writes "N_" in the entries of this system, once.  The boot
-# loader sorts both forms the same way.  grub2-bls measures the entry
-# files, so the new files are recorded, and the predictions are updated
+# Write "N_" for the old "N@" in the versions: systemd v262 warns about
+# "@".  Both sort the same.  grub2-bls measures the files, so they are
+# recorded again
 rewrite_old_entry_versions()
 {
 	local snapshot="$1" f
@@ -4576,9 +4532,8 @@ rewrite_old_entry_versions()
 	done
 }
 
-# `bootctl random-seed` hashes fresh entropy together with the seed
-# that is already in the ESP.  It also writes the "LoaderSystemToken"
-# EFI variable.
+# bootctl random-seed mixes new entropy into the seed of the ESP, and
+# writes LoaderSystemToken
 update_random_seed()
 {
 	[ -z "$arg_no_random_seed" ] || return 0
@@ -4672,12 +4627,7 @@ grubenv_set()
 	done < "${esp_root}${esp_dst}/grubenv"
 	echo "$key=$value" >> "$grubenv"
 
-	# GRUB2 reads a block of exactly 1024 bytes.  What is not a
-	# variable is padding.  Now one `printf` writes the whole
-	# padding.  Before, the padding came from `seq 1 $filler`.  For
-	# a full block `seq` printed nothing.  But `printf` writes its
-	# format once when it has no arguments.  So a block that was
-	# already full got a 1025th byte
+	# GRUB2 reads a block of exactly 1024 bytes, padded with "#"
 	local filler
 	filler=$((1024 - $(stat -c %s "$grubenv")))
 	[ "$filler" -ge 0 ] || err "grubenv has no room left for $key"
@@ -4697,11 +4647,8 @@ grubenv_get()
 	fi
 }
 
-# systemd-boot boots the default entry even when boot counting marked
-# it as bad.  So a snapshot that never boots correctly is tried
-# forever.  The preferred entry (systemd 260) works differently.  When
-# it is bad, it is skipped.  Then the boot loader moves on to the first
-# entry that is not marked as preferred
+# systemd-boot boots a bad default entry anyway, so a broken snapshot is
+# tried forever.  A bad preferred entry (systemd 260) is skipped
 sdboot_has_preferred()
 {
 	local features
@@ -4713,10 +4660,8 @@ set_default_sdboot()
 {
 	local id="${1:?}"
 
-	# The entry is set as the preferred one or as the default one,
-	# never both.  A bad preferred entry is skipped, and then the
-	# default entry is booted.  This happens even when the default
-	# is the same bad entry
+	# Preferred or default, never both: a bad preferred entry falls back
+	# to the default, even when it is the same entry
 	local key="default" stale="preferred"
 	if sdboot_has_preferred; then
 		key="preferred"
@@ -4755,9 +4700,8 @@ get_top_entry_id()
 		# A bootctl error does not mean that the ESP is empty
 		bootctl_entries list --json=short > /dev/null || err "Cannot read the boot entries"
 		info "No boot entries found, trying to create them..."
-		# The callers read the id from stdout.  The user has to see
-		# what the installation says (the MOK password), so it goes
-		# to stderr
+		# The callers read stdout.  The installation output (the MOK
+		# password) goes to stderr
 		install_all_kernels "$snapshot" >&2
 		update_entries_for_snapshot "$snapshot"
 
@@ -4773,9 +4717,7 @@ get_top_entry_id()
 set_default_entry()
 {
 	local id="$1"
-	# `get_top_entry_id` can install kernels.  Inside a command
-	# substitution, `set -e` does not abort this shell.  So the
-	# result needs to be validated
+	# set -e does not stop this shell inside $(), so check the result
 	[ -n "$1" ] || id=$(get_top_entry_id "$root_snapshot")
 	[ -n "$id" ] || err "Can't determine the top boot entry for snapshot $root_snapshot"
 
@@ -4798,7 +4740,6 @@ set_default_entry()
 	# Setting a different boot entry invalidates "$entryfile"
 	rm -f "$entryfile"
 
-	# The PCR predictions have to be updated
 	update_predictions=1
 }
 
@@ -4843,18 +4784,9 @@ get_default_entry()
 	fi
 }
 
-# The snapshot that the boot loader is going to boot.  This is not
-# always the snapshot that snapper calls default.  snapper switches the
-# btrfs default subvolume before it runs the plugin.  Then the plugin
-# writes the entry that the boot loader reads.  Some events leave the
-# two pointing at different snapshots, for good: an interruption
-# between these two steps, a manual `btrfs subvolume set-default`, or
-# an aborted rollback.  Nothing repairs it later, because every actor
-# keeps reading the value that it wrote (bsc#1252227)
-#
-# Empty when no default is set, when the default entry is gone, or
-# when the entry describes no snapshot.  This is the case of a system
-# without snapshots, or of an entry that this script does not manage
+# The snapshot of the default boot entry, or empty.  It can differ from
+# the snapper default for good: an interrupted plugin, a manual btrfs
+# set-default, an aborted rollback (bsc#1252227)
 default_entry_snapshot()
 {
 	local id
@@ -4871,9 +4803,7 @@ default_entry_snapshot()
 	entry_snapshot "$id" < "$entryfile"
 }
 
-# The snapshot that an entry describes.  The entry list is read from
-# stdin.  Empty when the entry is not in the list, or when it describes
-# no snapshot
+# The snapshot of an entry, from the entry list on stdin, or empty
 entry_snapshot()
 {
 	local id="${1:?}"
@@ -4884,8 +4814,7 @@ entry_snapshot()
 		| snapshot // empty'
 }
 
-# The snapshot that snapper reports as default.  This is the btrfs
-# default subvolume
+# The btrfs default subvolume
 default_snapper_snapshot()
 {
 	[ -n "$have_snapshots" ] || return 0
@@ -4893,15 +4822,9 @@ default_snapper_snapshot()
 	jq -r '.root[]|select(.default==true)|.number' "$snapperfile"
 }
 
-# Warn when the two defaults disagree.  Nothing repairs this on its
-# own.  Each actor keeps reading the store that it wrote.  The machine
-# goes on booting an entry that no tool calls the default.  This lasts
-# until the next successful `set-default-snapshot` writes both again
-#
-# The repair is that same command, with the snapshot that the boot
-# loader already boots.  The other direction is not safe.  It would
-# point the boot loader at a snapshot whose entries may be the ones
-# that failed to install
+# Nothing aligns the two defaults on its own.  The fix is
+# set-default-snapshot with the snapshot that boots: the other way can
+# point the boot loader at entries that failed to install
 warn_default_snapshot_diverged()
 {
 	local esp snapper
@@ -4917,12 +4840,8 @@ warn_default_snapshot_diverged()
 set_timeout_sdboot()
 {
 	local timeout="${1:?}"
-	# `bootctl set-timeout menu-hidden` writes "0", and
-	# "menu-disabled" writes the full text.  In both cases the menu
-	# is hidden.
-	#
-	# `bootctl set-timeout menu-force` writes 2^32-1 in the EFI
-	# variable (bsc#1258944).  The fix needs to be backported
+	# "0" and menu-disabled both hide the menu.  bootctl writes menu-force
+	# as 2^32-1 (bsc#1258944), so the text is written here
 	[ "$timeout" = "0" ] && timeout="menu-disabled"
 	[ "$timeout" = "-1" ] && timeout="menu-force"
 
@@ -4937,15 +4856,9 @@ set_timeout_sdboot()
 set_timeout_grub2_bls()
 {
 	local timeout="${1:?}"
-	# `bootctl set-timeout menu-hidden` writes "0", and
-	# "menu-disabled" writes the full text.  In both cases the menu
-	# is hidden.
-	#
-	# `bootctl set-timeout menu-force` writes 2^32-1 in the EFI
-	# variable (bsc#1258944).  The fix needs to be backported
-	#
-	# The values are mapped to the strings that grub2-bls accepts
-	# with the downstream patch
+	# "0" and menu-disabled both hide the menu.  bootctl writes menu-force
+	# as 2^32-1 (bsc#1258944).  grub2-bls takes these strings with a
+	# downstream patch
 	[ "$timeout" = "menu-disabled" ] && timeout="menu-hidden"
 	[ "$timeout" = "0" ] && timeout="menu-hidden"
 	[ "$timeout" = "-1" ] && timeout="menu-force"
@@ -4974,7 +4887,6 @@ set_timeout()
 		err "Bootloader not detected"
 	fi
 
-	# The PCR predictions have to be updated
 	update_predictions=1
 }
 
@@ -5039,11 +4951,8 @@ set_default_snapshot()
 {
 	[ -n "$have_snapshots" ] || {
 		info "System does not support snapshots."
-		# suse-module-tools calls `sdbootutil
-		# set-default-snapshot` to set the top entry as the
-		# default entry.  When the system does not support
-		# snapshots, the top entry is set as the default, and
-		# the function returns early
+		# suse-module-tools calls this.  Without snapshots, the top
+		# entry becomes the default
 		set_default_entry
 		return 0
 	}
@@ -5057,19 +4966,13 @@ set_default_snapshot()
 		return 0
 	}
 
-	# `get_top_entry_id` can install kernels.  Inside a command
-	# substitution, `set -e` does not abort this shell.  So the
-	# result needs to be validated
+	# set -e does not stop this shell inside $(), so check the result
 	id="$(get_top_entry_id "$snapshot")"
 	[ -n "$id" ] || err "Can't determine the top boot entry for snapshot $snapshot"
 	set_default_entry "$id"
 
-	# The boot loader does not use the default snapshot to select
-	# the default boot entry.  It is synchronized here anyway, for
-	# coherence.  This invalidates any previous "$snapperfile"
-	#
-	# snapper is not used here.  This avoids recursion, and no
-	# plugin is triggered
+	# The boot loader ignores the btrfs default.  It is set to match.
+	# btrfs, not snapper: snapper would run the plugin again
 	local subvolume_id
 	read -r _ subvolume_id _ < <(btrfs subvolume list -o /.snapshots | grep "${subvol_prefix}/.snapshots/$snapshot/snapshot")
 	btrfs subvolume set-default "${subvolume_id}" /.snapshots
@@ -5081,11 +4984,9 @@ have_pcrlock()
 	command -v systemd-pcrlock > /dev/null || command -v /usr/lib/systemd/systemd-pcrlock > /dev/null
 }
 
-# The sha256 of the file "$1" into the variable named "$2".  Each file
-# is read once per run.  The kernels and initrds are large, and both
-# the prediction and `verify_esp_files` need them.  The cache key has
-# the inode, the size and the mtime.  So a file rewritten during the
-# run is read again
+# The sha256 of "$1" into the variable named "$2", read once per run: the
+# prediction and verify_esp_files both need it.  The key has the inode,
+# the size and the mtime, so a rewritten file is read again
 declare -gA file_digests
 file_digest()
 {
@@ -5100,13 +5001,9 @@ file_digest()
 	fd_digest="${file_digests["$fd_key"]}"
 }
 
-# `systemd-pcrlock VERB [ARGS...] --pcrlock=OUT FILE`, taken from a
-# cache keyed by the digest of FILE when possible.  Measuring the
-# kernel and the initrd means reading them again.  This is most of the
-# time of a prediction, and they rarely change.  A measurement depends
-# only on what is measured.  So the key is made of the content, the
-# verb and its arguments, and the active PCR banks (one digest per
-# bank)
+# systemd-pcrlock VERB [ARGS...] --pcrlock=OUT FILE, from a cache when
+# possible: reading the kernel and the initrd is most of a prediction.
+# The key is the content, the verb and its arguments, and the PCR banks
 pcrlock_cache=/var/lib/sdbootutil/pcrlock-cache
 pcrlock_cache_id=
 declare -gA pcrlock_cache_used
@@ -5152,17 +5049,12 @@ have_pcr_oracle()
 	command -v pcr-oracle > /dev/null
 }
 
-# Warnings that `systemd-pcrlock` emits, once per event log record,
-# when the firmware pads the UEFI device paths stored in the log.  All
-# of them come from building the description of the record.  This
-# description is only used to display the log.  So neither the policy
-# nor the predictions are affected by them
+# Warnings of systemd-pcrlock, one per record, when the firmware pads the
+# device paths of the log.  Only the description is affected, not the policy
 pcrlock_noise="^(Garbage after device path end|Device path too short|Device path size does not match|Device path element too short), ignoring\.$"
 
-# Run a command without the descriptor of the run lock (`take_lock`).
-# The lock belongs to the open file, so this shell keeps holding it.
-# systemd-pcrlock runs in its own SELinux domain.  This domain cannot
-# write the lock file, and systemd-pcrlock has no use for it
+# Run without the descriptor of the run lock, which this shell keeps.
+# The SELinux domain of systemd-pcrlock cannot write the lock file
 without_lock()
 {
 	if [ -n "${lock_fd:-}" ]; then
@@ -5192,14 +5084,9 @@ pcrlock()
 	return "$status"
 }
 
-# `systemd-pcrlock` refuses to generate a component when the event log
-# does not replay to the current value of one of the PCRs of the
-# component.  It checks all these PCRs, not only the ones that the
-# policy is going to seal.  Two cases are routine.  One is PCR 7 when
-# secure boot is disabled.  The other is PCR 0 under a firmware that
-# does not log everything that it measures, like the vTPM of VMware
-# Workstation.  Neither is a reason to stop.  `predict` drops a PCR
-# that has no component, and `get_final_pcrs` reports it
+# systemd-pcrlock refuses a component when the log does not replay one of
+# its PCRs, sealed or not.  Routine for PCR 7 without Secure Boot, and
+# PCR 0 on some firmware (VMware, agama#3538).  predict drops the PCR
 pcrlock_lock()
 {
 	local err status=0
@@ -5216,36 +5103,24 @@ is_pcr_oracle()
 
 pcr_oracle_public_key()
 {
-	# The public key that pcr-oracle used to sign the PCR policy is
-	# not removed when the package goes away.  pcr-oracle writes it
-	# in /etc only.  The key in /run is the key of the booted UKI.
-	# The key in /usr/lib is the key of the UKIs of the distribution
+	# pcr-oracle writes its key only in /etc, and it stays after the
+	# package goes.  /run and /usr/lib have the keys of the UKIs
 	[ -e /etc/systemd/tpm2-pcr-public-key.pem ] || return 1
 	echo /etc/systemd/tpm2-pcr-public-key.pem
 }
 
 snapshot_ids_for_prediction()
 {
-	# Select the IDs of the snapshots that take part in the
-	# prediction.  The order is important: the most relevant come
-	# first
+	# The snapshots of the prediction, most relevant first
 
-	# Without snapshots there is no snapper to ask.  Calling it
-	# only prints "snapper: command not found" twice per run
+	# Without snapshots there is no snapper to ask
 	[ -n "$have_snapshots" ] || return 0
 
-	# Load the list of snapshots from snapper
 	[ -s "$snapperfile" ] || update_snapper
 
-	# The running snapshot, the default entry, and the default and
-	# active snapshots of snapper, in this order, without repeats.
-	# What the boot loader is going to boot comes before what
-	# snapper calls default.  In the ordinary case they are the
-	# same snapshot, and this costs no slot.  When they disagree,
-	# the boot loader decides which entry is measured.  Sealing the
-	# other one seals a boot that never happens.  Then the machine
-	# asks for the recovery key at boot, and no later update can
-	# notice (bsc#1252227)
+	# The running snapshot, the default entry, then the snapper default and
+	# active, without repeats.  The boot loader decides what boots, so the
+	# default entry comes before the snapper default (bsc#1252227)
 	local -A snapshots
 	local -a snapshot_ids
 	local id
@@ -5281,61 +5156,25 @@ snapshot_ids_for_prediction()
 
 select_entries_for_prediction()
 {
-	# The ids in the regex are ordered by relevance, but the
-	# returned set is not.  So a "priority" field and a "kernel"
-	# (version) field are added, to order the set
 	local ids
 	ids="$(snapshot_ids_for_prediction)"
 
 	if [ -n "$have_snapshots" ]; then
 		update_entries_for_snapshot "(?:${ids// /|})"
 	else
-		# There is no snapshot to select.  Asking for one
-		# ("rootflags=subvol=/.snapshots//snapshot") matches no
-		# entry at all.  Then the prediction would be done
-		# without the kernel, the initrd and the command line.
-		# And `systemd-pcrlock` drops the PCRs of those
-		# components
+		# Asking for a snapshot would match no entry, and the PCRs of
+		# the kernel, the initrd and the command line would be dropped
 		update_entries_for_this_system
 	fi
 
-	# Extend the entry file with a "priority" field and a "kernel"
-	# field.  The priority comes from the ordered snapshot IDs.
-	# The kernel field is the kernel version.  The text suffix
-	# (-default, -slowroll) is removed, and it does not take part
-	# in the ordering
-	#
-	# Expected order for prediction:
-	#
-	# MicroOS
-	#   - The default snapshot usually has the top priority (0),
-	#     then the active one (1).  `snapshot_ids_for_prediction`
-	#     sets this order
-	#   - The last working snapshots come after those.  Also set
-	#     by `snapshot_ids_for_prediction`
-	#   - When the snapshot has several kernels, the higher
-	#     version comes first
-	#
-	# Tumbleweed
-	#   - Same as MicroOS (`snapshot_ids_for_prediction`)
-	#   - The newest snapshots come after those.  Also set by
-	#     `snapshot_ids_for_prediction`
-	#   - When the snapshot has several kernels, the higher
-	#     version comes first
-	#
-	# Without snapshots
-	#   - The version of the entry has no "N_" (or "N@") prefix.
-	#     There is no snapshot to order by, so every entry has the
-	#     same priority.  Only the kernel version separates them,
-	#     the higher one first
-	#
+	# Sort by "priority" (the order of the snapshot ids) and by "kernel"
+	# (the version without its suffix), newest first.  Without snapshots
+	# only the kernel version counts
 	local filter
-	# $id, $ids and $kernel below are jq variables, bound by --arg
-	# and by "as".  So the filter has to reach jq unexpanded
+	# $id, $ids and $kernel are jq variables
 	# shellcheck disable=SC2016
-	# The snapshot is in the version ("N_" or "N@").  For the
-	# entries of "bootctl link" it is in the id ("-commit_N.").
-	# The version of these entries is "<commit>.<snapshot>.<kernel>"
+	# The snapshot is in the version ("N_" or "N@"), or in the id of a
+	# "bootctl link" entry ("-commit_N.")
 	if [ -n "$have_snapshots" ]; then
 		filter="$jq_entry_version"'def priority(id): id as $id | $ids | split(" ") | index($id); map(([.version // "" | scan("(\\d+)\\.(\\d+)\\.(\\d+)-(\\d+)")] | first) as $kernel | . + {"priority": priority(snapshot), "kernel": (($kernel // []) | map(tonumber))})'
 	else
@@ -5344,17 +5183,10 @@ select_entries_for_prediction()
 	jq --arg ids "$ids" --arg snapshots "$have_snapshots" "$filter"' | sort_by(.priority, (.kernel | map(-.)))' < "$entryfile" > "${entryfile}.ext"
 	mv "${entryfile}.ext" "$entryfile"
 
-	# While the UKIs are selected, PCR 9 is out of the policy.  So
-	# nothing would bind the initrd of an entry with a separate
-	# kernel and initrd.  These entries are left out.  They still
-	# boot, but ask for the password.  They stay until there is a
-	# UKI entry.  Otherwise the next boot would have no prediction
-	# at all
-	#
-	# The same in the other direction.  Without the UKIs, the UKI
-	# entries left from before are left out, once there is an entry
-	# with a kernel and an initrd.  Their slots are gone, and their
-	# variations would fill the PolicyOR of PCR 4
+	# With the UKIs selected PCR 9 is out of the policy, so kernel and
+	# initrd entries are left out: they boot, but ask for the password.
+	# Without the UKIs, old UKI entries are left out once a kernel entry
+	# exists: their slots are gone, and they would fill the PolicyOR of PCR 4
 	if next_boot_uki; then
 		jq 'map(select(.uki))' < "$entryfile" > "${entryfile}.uki"
 		mv "${entryfile}.uki" "$entryfile"
@@ -5363,10 +5195,8 @@ select_entries_for_prediction()
 		mv "${entryfile}.uki" "$entryfile"
 	fi
 
-	# When the next boot is of another kind, the os-separator doubles
-	# the values of PCR 4.  Then only two kernels fit in the PolicyOR:
-	# the one of this boot, and one entry.  So only the first entry is
-	# predicted.  The next boot predicts the others again
+	# A change of kind doubles PCR 4 (os-separator), so only this boot and
+	# one entry fit in the PolicyOR.  The next boot predicts the rest
 	if boot_kind_changes; then
 		jq '.[:1]' < "$entryfile" > "${entryfile}.first"
 		mv "${entryfile}.first" "$entryfile"
@@ -5818,7 +5648,6 @@ pcrlock_sdboot()
 
 	# 650-kernel-efi-application.pcrlock is not part of the
 	# pcrlock standards
-	# TODO: move to kernel-TYPE-pcrlock.rpm
 	# The image that the boot loader starts: the kernel, or the UKI
 	# and then its addons.  The firmware measures them one after the
 	# other.  For the UKI, `lock-uki` also gives the sections that
@@ -6063,7 +5892,6 @@ pcrlock_grub2_bls()
 	if is_shim_installed || is_secure_boot; then
 		# 650-kernel-efi-application.pcrlock is not part of
 		# the pcrlock standards
-		# TODO: move to kernel-TYPE-pcrlock.rpm
 		shift_component 650-kernel-efi-application
 		local n=0
 		local -A kernels
@@ -7095,7 +6923,6 @@ generate_tpm2_predictions_pcrlock()
 	if [ -n "$shim_path" ]; then
 		# 630-shim-efi-application is not part of the pcrlock
 		# standards
-		# TODO: move to shim-pcrlock.rpm
 		shift_component 630-shim-efi-application
 		track_esp_file "${shim_path}"
 		pcrlock \
@@ -7106,7 +6933,6 @@ generate_tpm2_predictions_pcrlock()
 
 	# 640-boot-loader-efi-application is not part of the pcrlock
 	# standards.  It measures the grub or systemd-boot EFI binary
-	# TODO: move to systemd-boot-pcrlock.rpm / grub2-bls.rpm
 	shift_component 640-boot-loader-efi-application
 	track_esp_file "${bootloader_path}"
 	pcrlock \
@@ -10371,7 +10197,6 @@ fde_status()
 
 eval_bootctl()
 {
-	# XXX: bootctl should have json output for that too
 	# shellcheck disable=SC2016
 	eval "$(bootctl 2> /dev/null | sed -ne 's/Firmware Arch: *\(\w\+\)/firmware_arch="\1"/p;s/ *token: *\(\w\+\)/entry_token="\1"/p')"
 	# bootctl fails when it finds no ESP.  The main code decides if
