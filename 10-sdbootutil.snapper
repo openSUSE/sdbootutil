@@ -3,48 +3,19 @@
 shopt -s extglob nullglob
 set -e
 
-# snapper gives the plugins /dev/null on stdin, but only when the
-# request goes through snapperd.  With `snapper --no-dbus` (what
-# transactional-update uses, and what the installer uses before D-Bus
-# is up) the plugin is a direct child of the client and inherits its
-# terminal.  sdbootutil reads that terminal as "somebody can type a
-# password", which is never true for a plugin
+# Through snapperd a plugin gets /dev/null on stdin.  With --no-dbus
+# (transactional-update, the installer) it gets the terminal, and
+# sdbootutil would ask for a password
 exec < /dev/null
 
-# Check whether it's a transactional system
 is_transactional()
 {
 	findmnt --fstab / -O ro >/dev/null
 }
 
-# On transactional systems the boot entries are written after the
-# transaction is closed (see set_default_snapshot), so
-# `/usr/bin/sdbootutil` is the version that was installed *before* the
-# update.  A bug in it cannot be repaired by the very update that
-# carries the fix: the broken version is the one that installs the
-# kernel and writes the entry, and it will keep doing so on every
-# later update, until the user updates sdbootutil alone, reboots into
-# that snapshot and only then updates the rest (bsc#1233378).
-#
-# Use instead the sdbootutil of the snapshot that is about to become
-# the default.  At this point the transaction is closed and the
-# snapshot is complete and read-only, so its copy is the version that
-# was tested together with the kernel and the systemd that it will
-# boot with.  Only the script is taken from the snapshot: it is
-# executed by the running system, against the running system's
-# /boot/efi, so nothing is written from inside the transaction and a
-# discarded transaction still leaks nothing into the ESP.
-#
-# On rollback this picks an *older* sdbootutil, which is the intended
-# behaviour and not an accident: the entries should be written by the
-# version of the system that is going to boot.
-#
-# The fallback is deliberately limited to "there is nothing to
-# delegate to" (no snapshot binary, or a non transactional system,
-# where /usr/bin/sdbootutil is already the updated one).  If the
-# delegated call runs and fails, that failure is kept: retrying with
-# the old version would run exactly the code this is meant to avoid,
-# over an ESP that the new version may have written half way.
+# On transactional systems use the sdbootutil of the new snapshot, so an
+# update fixes its own bugs (bsc#1233378).  On rollback it is an older
+# one, on purpose.  A failure is not retried with the running one
 sdbootutil_bin()
 {
 	local num="$1"
@@ -58,65 +29,10 @@ sdbootutil_bin()
 	fi
 }
 
-# Updating predictions is getting slower.  The predict operation is
-# not fast as it is done two times: one to filtering the PCRs and the
-# other for creating the policy.
-#
-# Before this operation gets optimized, we will place a timer that
-# will trigger the `sdbootutil-update-predictions.service` outside the
-# snapper plugin.  This is not ideal for MicroOS, but the operations
-# done are outside the transaction (change /var and /boot).
-#
-# To guarantee that the predictions are done before the reboot, a
-# second service is created,
-# `sdbootutil-update-predictions-shutdown.service`, that will update
-# the predictions via the `ExecStop` before the reboot / shutdown.
-#
-# More details:
-#
-# * The call to update-predictions is done by a transient timer
-#
-# * Because in Tumbleweed the create-snapshot event is received two
-#   times (pre / post snapshots), to avoid triggering two times the
-#   update-predictions, we set a large timeout for the
-#   `create_snapshot` event
-#
-# * The marker file `/run/sdbootutil/update-predictions` is used to
-#   mark when there is a pending update-predictions
-#
-# * If the timer is up, this means that the service has not been
-#   executed, we reset the timer shutting it down and re-creating it
-#
-# * Inside the service we remove the marker file, update the
-#   predictions, and if the file is there again we update the
-#   predictions again.  This guarantee that the predictions are also
-#   updated for the latest point that is still required (even if this
-#   means that it is executed multiple times)
-#
-# * In case that a reboot or shutdown is commanded when the service is
-#   running, it will not accept the SIGTERM signal, and will have 5
-#   minutes to complete before being forced down
-#
-# * Finally, if the reboot or shutdown command is launched before the
-#   timer triggers, a transient service will be executed to run the
-#   update-predictions.  This is done in the ExecStop, because systemd
-#   will stop this service before the reboot
-#
-# * The same marker file is used to detect that there is a pending
-#   update-predictions
-#
-# * The transient service is ordered before the service, so at
-#   shutdown it is stopped only after the service has finished.  Both
-#   can be pending at once (a new snapshot while the service runs sets
-#   the marker again and re-creates the transient service), and two
-#   concurrent update-predictions are last-writer-wins: an iteration
-#   still predicting for the previous default snapshot can overwrite
-#   the new policy.  Serialized, the ExecStop only acts if the service
-#   left the marker set (it failed, or was killed), so it is the retry
-#
-# * If no device is unlocked with the TPM2 the predictions are a
-#   no-op, so no transient unit is created at all.  This is the same
-#   condition that guards sdbootutil-update-predictions.service
+# The predictions are slow, so a transient timer runs the service later.
+# The marker /run/sdbootutil/update-predictions means a run is pending.
+# A transient shutdown service runs them at reboot if the marker is
+# still set.  The two never run at once: the last policy written wins
 
 has_tpm2_unlock()
 {
@@ -128,34 +44,14 @@ set_update_predictions_timer()
 	local to="${1:-2}"
 
 	has_tpm2_unlock || return 0
-	# Reset transient timer to `to` seconds (find a better
-	# estimator than a random number)
 	mkdir -p /run/sdbootutil; chmod 700 /run/sdbootutil; touch /run/sdbootutil/update-predictions
 	systemctl --quiet is-active sdbootutil-update-predictions.timer && \
 		systemctl stop sdbootutil-update-predictions.timer
 	echo "Resetting sdbootutil-update-predictions timer to $to seconds"
 	systemd-run --on-active="$to" --unit sdbootutil-update-predictions.service
 
-	# Set the transient service that will guarantee updating the
-	# prediction before the shutdown
-	#
-	# The two guards in ExecStop exit 0 on their own, instead of
-	# being the left side of a `&&` chain closed by `|| true`.  Not
-	# being at shutdown, or having nothing pending, is the ordinary
-	# case (the timer stops this service, see the ExecStart of
-	# sdbootutil-update-predictions.service) and must not mark the
-	# unit as failed.  But a `|| true` covering the whole chain also
-	# discarded the status of sdbootutil, and this is the one call
-	# that is supposed to guarantee the predictions before the
-	# reboot: if it could not update PCR 15, the next policy does not
-	# include it, and this journal entry is the only warning
-	#
-	# /.snapshots is required because update-predictions asks
-	# snapper which snapshots to include.  Being ordered after
-	# sdbootutil-update-predictions.service, this can run late in
-	# the shutdown, and without the mount snapper fails and the
-	# prediction silently loses the snapper default and the last
-	# working snapshots
+	# The guards exit 0, so only a failed sdbootutil fails the unit.
+	# update-predictions asks snapper, so /.snapshots must stay mounted
 	if ! systemctl --quiet is-active sdbootutil-update-predictions-shutdown.service; then
 		systemd-run --unit=sdbootutil-update-predictions-shutdown.service \
 			    --property=Description="Update TPM predictions before shutdown" \
@@ -172,9 +68,6 @@ set_update_predictions_timer()
 	fi
 }
 
-# When creating a snapshot we fetch all bls configs from previous
-# snapshot dir, mangle them to contain current snapshot number, then
-# install to efi partition.
 create_snapshot()
 {
 	path="$1"
@@ -184,31 +77,18 @@ create_snapshot()
 	[ "$path" = "/" ] || return 0
 	[ "$fs" = btrfs ] || return 1
 
-	# If we are in a transactional system we abort here.  The
-	# kernel entries are added later via set_default_snapshot,
-	# when tukit set via snapper the new snapshot as complete
+	# Transactional systems add the entries in set_default_snapshot
 	is_transactional && return 0
 
-	# `update` is deliberately not given "$num".  Unlike the kernel
-	# entries below, everything it writes is shared by every snapshot
-	# (the bootloader, the shim, and the extra entries that packages
-	# drop in /usr/lib/sdbootutil/entries.d), so it has to reflect the
-	# snapshot that boots, never the one that is merely being created.
-	# A "pre" snapshot does not have the packages that the transaction
-	# is about to install, so reconciling the ESP against it deletes
-	# their files -- restored only by the "post" snapshot, and not at
-	# all if the transaction fails in between.  With no argument the
-	# running root is used, which is what the rpm file trigger does
-	# too, and it is already the correct answer at both events
+	# No "$num": update writes files that every snapshot shares.  A "pre"
+	# snapshot lacks the new packages, so their files would be removed
 	/usr/bin/sdbootutil update --disable-predictions
 
-	# The entries are added here only for Tumbleweed
-	# (non-transactional systems)
 	/usr/bin/sdbootutil add-all-kernels --disable-predictions "$num"
-	# In Tumbleweed clean the default snapshot, not the new
-	# created
+	# Clean the default snapshot, not the new one
 	/usr/bin/sdbootutil cleanup --disable-predictions
 
+	# 30 s: one run for both the pre and the post snapshot
 	set_update_predictions_timer 30
 }
 
@@ -224,9 +104,7 @@ delete_snapshot()
 	/usr/bin/sdbootutil remove-all-kernels --disable-predictions "$num"
 }
 
-# The cleanup removes the entries whose kernel is not in the snapshot,
-# so it only finds them once the snapshot is gone.  An entry that
-# remove-all-kernels missed stayed in the ESP until the next snapshot
+# cleanup finds the entries of a snapshot only once it is gone
 delete_snapshot_post()
 {
 	local path="$1"
@@ -254,9 +132,8 @@ set_default_snapshot()
 	sdbootutil="$(sdbootutil_bin "$num")"
 
 	if is_transactional; then
-		# In transactional systems the boot entries are added
-		# here, once the transaction is complete and tukit
-		# decides to keep it
+		# The transaction is closed and kept.  The tukit plugin copied
+		# its initrd flags to /run
 		"$sdbootutil" add-all-kernels --disable-predictions "$num"
 
 		if [ -e /usr/lib/module-init-tools/regenerate-initrd-posttrans ]; then
@@ -276,33 +153,9 @@ h()
 	echo "${!commands[@]}"
 }
 
-# In Tumbleweed (non-transactional btrfs) the ordering of events are
-# (for last snapshot n):
-# * create-snapshot-pre / btrfs n+1   # "pre" snapshot
-# * create-snapshot / btrfs n+1       # "pre" snapshot
-# * create-snapshot-post / btrfs n+1  # "pre" snapshot
-# * modify-snapshot-pre / btrfs n+1
-# * modify-snapshot / btrfs n+1
-# * modify-snapshot-post / btrfs n+1
-# * create-snapshot-pre / btrfs n+2   # "post" snapshot
-# * create-snapshot / btrfs n+2       # "post" snapshot
-# * create-snapshot-post / btrfs n+2  # "post" snapshot
-#
-# In MicroOS (transactional btrfs) the ordering is:
-# * create-snapshot-pre / btrfs n+1
-# * create-snapshot / btrfs n+1
-# * create-snapshot-post / btrfs n+1
-# * modify-snapshot-pre / btrfs n+1
-# * modify-snapshot / btrfs n+1
-# * modify-snapshot-post / btrfs n+1
-# * set-read-only-pre / btrfs n+1
-# * set-read-only-post / btrfs n+1
-# * set-default-snapshot-pre / btrfs n+1   # Not is snapperd.logs
-# * set-default-snapshot / btrfs n+1       # Not is snapperd.logs
-# * set-default-snapshot-post / btrfs n+1  # Not is snapperd.logs
-
-# For "timeline" snapshots only the create-snapshot-* events are
-# emitted
+# Tumbleweed sends create-snapshot-post for the pre and the post
+# snapshot.  MicroOS sends set-default-snapshot-post once the transaction
+# is closed.  Timeline snapshots send only the create events
 
 declare -A commands
 
@@ -316,16 +169,9 @@ cmd="$1"
 shift
 [ -n "$cmd" ] || cmd=help
 if [ "${#commands[$cmd]}" -gt 0 ]; then
-	# The plugin never fails the snapper (and so the tukit) call,
-	# but it should not fail in silence either: a failing
-	# `add-all-kernels` was how bsc#1233378 went unnoticed, with the
-	# transaction reporting success and the missing entry only
-	# showing up at the next boot.
-	#
-	# `set -e` inside the handlers is what keeps this safe: if
-	# add-all-kernels fails, set_default_snapshot returns before
-	# calling `set-default-snapshot`, so the bootloader keeps
-	# pointing to the previous entry and the system still boots.
+	# Never fail the snapper call, but say it (bsc#1233378).  With set -e,
+	# a failed add-all-kernels stops before set-default-snapshot, so the
+	# old entry stays the default
 	${commands[$cmd]} "$@" || \
 		echo >&2 "sdbootutil plugin: '$cmd' failed, the boot entries may be incomplete"
 fi
