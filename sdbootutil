@@ -5217,8 +5217,8 @@ parse_eventlog()
 {
 	[ "${#eventlog[@]}" -eq 0 ] || return 0
 
-	# Read only the event log.  "log" also loads and matches every
-	# component, and that is slow with many variations
+	# Only the event log: "log" also matches every component, slow with
+	# many variations
 	while read -r line; do
 		eventlog["$line"]=1
 	done < <(pcrlock cel --json=short | jq -r '.[].digests[]? | select(.hashAlg == "sha256") | .digest' | sort -u)
@@ -5250,32 +5250,25 @@ shift_component()
 	}
 	parse_eventlog
 
-	# Only the variation that matches the current event log is set
-	# aside.  Keeping all the variations of a component would
-	# increase the number of combinations, and reach the PolicyOR
-	# limit early.  The component is generated again.
-	# `restore_shifts` puts the variation back if it is not one of
-	# the new variations
+	# Set aside only the variation of the current boot.  Keeping them all
+	# would reach the PolicyOR limit early
 	local variation name
 	variation="$(find_matching_variation "$component")"
 	if [ -n "$variation" ]; then
 		dbg "$variation found in the eventlog"
 		name="${variation##*/}"
 		mkdir -p "$tmpdir/shift/$component.pcrlock.d"
-		# Copied, not moved.  The file is written again in
-		# /var/lib/pcrlock.d, so it gets the label of the directory
+		# Copied, not moved: written back, it gets the SELinux label of the dir
 		cp "$variation" "$tmpdir/shift/$component.pcrlock.d/shift-${name#shift-}"
 	else
 		dbg "No matching variation found for $component"
 	fi
-	# The old variations are removed in any case.  Otherwise the
-	# variations of entries that are gone would stay in the policy
+	# Else the variations of entries that are gone stay in the policy
 	rm -f /var/lib/pcrlock.d/"$component".pcrlock.d/*.pcrlock
 }
 
-# The maximum number of variations of the components that sdbootutil
-# limits.  This keeps the PCRs that they measure inside the PolicyOR
-# limit (see `get_final_pcrs`).  `restore_shifts` keeps the same limit
+# The most variations per component, to stay inside the PolicyOR limit
+# (see get_final_pcrs).  restore_shifts keeps it too
 declare -gA variation_limit=(
 	[650-kernel-efi-application]=4
 	[710-kernel-cmdline-initrd-entry]=4
@@ -5284,11 +5277,9 @@ declare -gA variation_limit=(
 	[710-grub2-bls-kernel-initrd-kernel-cmdline-initrd-entry]=2
 )
 
-# `shift_component` sets aside the variation of the current boot.  It
-# goes back as "shift-*", but only when none of the new variations is
-# the same one.  In that case the next boot measures something else,
-# and the policy has to accept this boot too.  So a shifted variation
-# means "changed since the boot"
+# Put back the variation of the current boot as "shift-*", when no new
+# variation is the same.  Then the next boot differs, and the policy must
+# accept this boot too
 restore_shifts()
 {
 	local shifted dir variation component limit v n last
@@ -5299,12 +5290,8 @@ restore_shifts()
 			! cmp -s "$shifted" "$variation" || continue 2
 		done
 
-		# When the component is full, its last variation is
-		# removed, to make room for the current boot.  The
-		# generators number the variations by priority
-		# ("linux-1", "uki-2"...), so the last one is the least
-		# important.  Without this, the PCR is dropped from the
-		# policy
+		# A full component drops its last variation for the current boot, or
+		# the PCR is dropped.  The names are numbered by priority
 		component="${dir##*/}"
 		limit="${variation_limit["${component%.pcrlock.d}"]:-}"
 		if [ -n "$limit" ]; then
@@ -5331,9 +5318,7 @@ restore_shifts()
 
 uint64_le()
 {
-	# The 64 bit little endian form of a number, as escape
-	# sequences for `echo -ne`.  Nothing measured here is big
-	# enough to reach the high 32 bits
+	# Escapes for `echo -ne`.  The high 32 bits are always 0 here
 	local value="$1"
 
 	printf '\\x%02x' \
@@ -5346,27 +5331,11 @@ uint64_le()
 
 pcrlock_secureboot_sbatlevel()
 {
-	# shim measures the `SbatLevel` variable into PCR 7, as an
-	# EV_EFI_VARIABLE_AUTHORITY event.  When Secure Boot is
-	# enabled, `systemd-pcrlock lock-secureboot-authority` collects
-	# every EV_EFI_VARIABLE_AUTHORITY record of PCR 7, in event log
-	# order.  It does not filter by variable name.  So this
-	# measurement is already covered, and there is nothing to do.
-	# When Secure Boot is disabled, that command removes the
-	# component and generates nothing.  Then no component owns the
-	# shim measurement.  A measurement that no component claims
-	# drops the whole PCR from the policy.  So PCR 7 could never be
-	# sealed on a system that boots with shim but without Secure
-	# Boot.
-	#
-	# The prediction is written under the name of the failing
-	# verb, not under a new name.  `SbatLevel` is exactly the
-	# record that `lock-secureboot-authority` would have claimed.
-	# So its position in the replay order is correct.  If Secure
-	# Boot is enabled later, the verb overwrites the file with the
-	# complete set of authorities.  A component with a name of our
-	# own would survive that change.  Then `SbatLevel` would be
-	# replayed twice, and the PCR that it should fix would break
+	# shim measures SbatLevel into PCR 7 as an authority event.  With
+	# Secure Boot, lock-secureboot-authority claims it.  Without, that verb
+	# writes nothing, the record is unclaimed, and PCR 7 is dropped.  So it
+	# is written under the same component: if Secure Boot is enabled later,
+	# the verb overwrites it and SbatLevel is not replayed twice
 	local component_dir=/var/lib/pcrlock.d/620-secureboot-authority.pcrlock.d
 
 	! is_secure_boot || {
@@ -5375,28 +5344,21 @@ pcrlock_secureboot_sbatlevel()
 	}
 
 	local guid="605dab50-e046-4300-abb6-3dd810dd8b23"
-	# The same GUID in binary form.  The first three fields are
-	# stored in little endian.  The last two are stored as they
-	# are written
+	# The first three fields are little endian
 	local guid_le='\x50\xab\x5d\x60\x46\xe0\x00\x43\xab\xb6\x3d\xd8\x10\xdd\x8b\x23'
 
-	# The variable is measured as `SbatLevel`.  At runtime it is
-	# exposed as `SbatLevelRT`
+	# Measured as SbatLevel, exposed at runtime as SbatLevelRT
 	local name="SbatLevel"
 	local var="/sys/firmware/efi/efivars/${name}RT-$guid"
 
-	# Without shim there is no `SbatLevel` measurement to claim.
-	# And `lock-secureboot-authority` already removed the component
+	# Without shim there is nothing to claim
 	[ -e "$var" ] || {
 		dbg "Missing $var, skipping the SbatLevel component"
 		return 0
 	}
 
-	# The measured data is a UEFI_VARIABLE_DATA structure.  It has
-	# the GUID, the length of the name in characters, the length of
-	# the content in bytes, the name in UTF-16LE, and the content.
-	# The first four bytes of the efivarfs file are the
-	# attributes.  They are not part of the variable content
+	# A UEFI_VARIABLE_DATA: GUID, name length (chars), data length, UTF-16LE
+	# name, data.  The efivarfs file starts with 4 bytes of attributes
 	local size
 	size="$(stat -c%s "$var")"
 	size=$((size - 4))
@@ -5423,8 +5385,6 @@ pcrlock_cmdline_initrd()
 	local initrd="$2"
 	local suffix="$3"
 
-	# 710-kernel-cmdline-initrd-entry.pcrlock.d is not part of the
-	# pcrlock standards
 	echo -n "$cmdline" > "$tmpdir/cmdline"
 	pcrlock \
 		lock-kernel-cmdline \
@@ -5436,19 +5396,15 @@ pcrlock_cmdline_initrd()
 	   "$tmpdir/cmdline.pcrlock" \
 	   "$tmpdir/initrd.pcrlock" \
 	   > "/var/lib/pcrlock.d/710-kernel-cmdline-initrd-entry.pcrlock.d/cmdline-initrd-$suffix.pcrlock"
-	# 710-kernel-cmdline-boot-loader.pcrlock.d is not part of the
-	# pcrlock standards.  It has the same measurement, in PCR 12.
-	# See `pcrlock_loader_cmdline`
+	# The same measurement in PCR 12 (see pcrlock_loader_cmdline)
 	mkdir -p /var/lib/pcrlock.d/710-kernel-cmdline-boot-loader.pcrlock.d
 	jq -c '.records[].pcr = 12' "$tmpdir/cmdline.pcrlock" \
 	   > "/var/lib/pcrlock.d/710-kernel-cmdline-boot-loader.pcrlock.d/cmdline-$suffix.pcrlock"
 	rm "$tmpdir/cmdline" "$tmpdir/cmdline.pcrlock" "$tmpdir/initrd.pcrlock"
 }
 
-# The command line CMDLINE, as the boot loader (or systemd-stub, for an
-# addon) measures it into PCR 12.  It is the same measurement that the
-# kernel does into PCR 9.  But lock-kernel-cmdline ignores --pcr, so jq
-# sets the PCR
+# CMDLINE as the boot loader (or the stub, for an addon) measures it into
+# PCR 12.  lock-kernel-cmdline ignores --pcr, so jq sets it
 pcrlock_loader_cmdline()
 {
 	local cmdline="$1" out="$2"
@@ -5459,11 +5415,9 @@ pcrlock_loader_cmdline()
 	rm "$tmpdir/cmdline" "$tmpdir/cmdline.pcrlock"
 }
 
-# The command lines of the addons of a UKI entry, in PCR 12, as the
-# variation SUFFIX of 710-kernel-cmdline-boot-loader.  The stub joins
-# them with a space, and measures them as one.  Without addons it is the
-# empty variation, because the stub measures nothing.  Its name sorts
-# after the others, see systemd#36436
+# The addon command lines of a UKI entry (PCR 12), as variation SUFFIX.
+# The stub joins them into one measurement.  No addons: an empty
+# variation, named to sort last (systemd#36436)
 pcrlock_addons_cmdline()
 {
 	local suffix="$1"
@@ -5478,9 +5432,8 @@ pcrlock_addons_cmdline()
 	pcrlock_loader_cmdline "$*" "$dir/addons-$suffix.pcrlock"
 }
 
-# The initrds of the addons FILE... of a UKI entry, in PCR 12.  The stub
-# measures them after the command lines.  They are added to the
-# variation SUFFIX of `pcrlock_addons_cmdline`
+# The addon initrds (PCR 12), measured after the command lines, added to
+# the variation SUFFIX
 pcrlock_addons_initrd()
 {
 	local suffix="$1"
@@ -5526,9 +5479,8 @@ pcrlock_grub2_bls_kernel_initrd_cmdline_initrd()
 		locks+=("$tmpdir/element-$n.pcrlock")
 	done
 
-	# systemd-boot and GRUB2-BLS >= 2.14 send the cmdline to the
-	# kernel via UEFI with a null termination (a double \x00, as it
-	# is UTF-16).  GRUB2-BLS <= 2.12 does not add it
+	# Since 2.13 the cmdline goes to the kernel with a UTF-16 null at the
+	# end, as with systemd-boot.  Older versions measure it without
 	echo -n "$cmdline" > "$tmpdir/cmdline"
 	n=$((n+1))
 	if systemd-analyze compare-versions "$grub_version" "<" "2.13"; then
@@ -5620,10 +5572,8 @@ pcrlock_grub2_bls_entry_files()
 	}
 }
 
-# jq: the addons of an entry, in the order that systemd-stub loads
-# them.  This is also the order of their measurements.  The global
-# addons come first, then the ones of the entry.  Each group is sorted
-# by file name
+# jq: the addons of an entry in the order the stub loads and measures
+# them: the global ones, then the local ones, each sorted by name
 # shellcheck disable=SC2016  # jq
 jq_addons_in_order='def addons_in_order:
 	def name(f): f | split("/") | last;
@@ -5634,8 +5584,6 @@ pcrlock_sdboot()
 {
 	info "Generating TPM2 predictions with systemd-pcrlock (systemd-boot)"
 
-	# 641-sdboot-loader-conf.pcrlock is not part of the pcrlock
-	# standards
 	if [ -e "${esp_root}/loader/loader.conf" ]; then
 		shift_component 641-sdboot-loader-conf
 		track_esp_file "${esp_root}/loader/loader.conf"
@@ -5646,13 +5594,8 @@ pcrlock_sdboot()
 			"${esp_root}/loader/loader.conf"
 	fi
 
-	# 650-kernel-efi-application.pcrlock is not part of the
-	# pcrlock standards
-	# The image that the boot loader starts: the kernel, or the UKI
-	# and then its addons.  The firmware measures them one after the
-	# other.  For the UKI, `lock-uki` also gives the sections that
-	# the stub measures into PCR 11, between the UKI and the addons.
-	# There is one variation per entry, with all of its images
+	# What the boot loader starts: the kernel, or the UKI and its addons.
+	# lock-uki adds the PCR 11 sections of the stub.  One variation per entry
 	shift_component 650-kernel-efi-application
 	local n=0 kind images file missing locks i verb
 	local -A kernels
@@ -5673,8 +5616,7 @@ pcrlock_sdboot()
 			info "Too many variations for 650-kernel-efi-application"
 			continue
 		}
-		# A kernel is written as before.  So the variation of the
-		# current boot is still the same file (`restore_shifts`)
+		# Same file as before, so restore_shifts finds the current boot
 		if [ "$kind" = "linux" ]; then
 			track_esp_file "${boot_root}${images[0]}"
 			pcrlock_file lock-pe \
@@ -5682,8 +5624,7 @@ pcrlock_sdboot()
 				"${boot_root}${images[0]}"
 			continue
 		fi
-		# For the firmware, the addons are plain PE images.  The
-		# stub measures none of their sections into PCR 11
+		# The addons are plain PE images: no PCR 11 sections
 		locks=()
 		for i in "${!images[@]}"; do
 			verb=lock-pe
@@ -5698,7 +5639,6 @@ pcrlock_sdboot()
 		rm "${locks[@]}"
 	done < <(jq --raw-output "$jq_addons_in_order"'.[] | select(.uki or .linux) | if .uki then ["uki", .uki] + [addons_in_order[] | .globalAddon // .localAddon] else ["linux", .linux] end | join("\t")' "$entryfile")
 
-	# Join the cmdline and the initrd in a single component
 	shift_component 710-kernel-cmdline-initrd-entry
 	shift_component 710-kernel-cmdline-boot-loader
 	n=0
@@ -5710,34 +5650,22 @@ pcrlock_sdboot()
 			continue
 		}
 		n=$((n+1))
-		# `get_final_pcrs` drops a PCR with more than 8 predicted
-		# values (PolicyOR).  The values of a PCR are the product
-		# of the variations of every component that measures it,
-		# times two because of the separator.  Under systemd-boot
-		# this is the only component that measures PCR 9.  So the
-		# budget is 2*n <= 8.  Measured: 4 variations predict 8
-		# values.  5 variations predict 10, and PCR 9 is dropped.
-		# Then nothing constrains the kernel command line.  See
-		# bsc#1274948
+		# PCR 9 has 2 x n values (separator), and get_final_pcrs drops it
+		# above 8.  Under systemd-boot only this component measures it, so
+		# n <= 4 (bsc#1274948)
 		[ "$n" -le "${variation_limit[710-kernel-cmdline-initrd-entry]}" ] || {
 			info "Too many variations for 710-kernel-cmdline-initrd-entry"
 			continue
 		}
-		# The command line is the "options" line of the entry
 		track_esp_file "$conf"
 		track_esp_file "${boot_root}$initrd"
 		pcrlock_cmdline_initrd "initrd=$cmdline" "${boot_root}$initrd" "$n"
 	done < <(jq --raw-output '.[] | select(.uki == null) | ([(.initrd[0] | sub("/"; "\\"; "g")), .options] | join(" ")), .initrd[0], .path' "$entryfile")
 
-	# A UKI has no "options".  Instead, the stub measures the
-	# command line of each addon into PCR 12.  Without addons it
-	# measures nothing.  PCR 9 cannot be predicted for a UKI (see
-	# `generate_tpm2_predictions_pcrlock`).  The initrds of the
-	# addons go after their command lines
+	# A UKI has no "options": the stub measures the addon command lines
+	# into PCR 12.  PCR 9 cannot be predicted for a UKI
 	local addons=() files=()
 	while IFS=$'\t' read -r -a addons && IFS=$'\t' read -r -a files; do
-		# Like the UKIs above, the addons must be in the ESP.  They
-		# are tracked, because their content goes in the policy
 		missing=
 		for file in "${files[@]}"; do
 			[ -f "${boot_root}$file" ] || missing="$file"
@@ -5760,18 +5688,9 @@ pcrlock_sdboot()
 	done < <(jq --raw-output "$jq_addons_in_order"'.[] | select(.uki) | ([addons_in_order[] | .options // empty] | join("\t")),
 						([addons_in_order[] | .globalAddon // .localAddon] | join("\t"))' "$entryfile")
 
-	# Generate a variation of the 710-kernel-cmdline-initrd-entry
-	# component with the current cmdline and the current initrd,
-	# even if it is never used again.  This is needed because
-	# disk-encryption-tool generates a new initrd during the first
-	# boot.  That makes the event log impossible to align for
-	# systemd-pcrlock
-	#
-	# These variations land in the same component as the loop
-	# above, so "n" is not reset.  The budget is shared, and the
-	# component stays inside the PolicyOR limit.  This only runs
-	# from the installer (SDB_ADD_INITIAL_COMPONENT=1).  There is a
-	# single snapshot there, and the loop above used almost nothing
+	# The installer adds the current cmdline and initrd too:
+	# disk-encryption-tool makes a new initrd at first boot, and the log
+	# would not align.  Same component, so n goes on
 	if [ "$SDB_ADD_INITIAL_COMPONENT" = "1" ]; then
 		while read -r cmdline; do
 			read -r initrd
@@ -5789,15 +5708,11 @@ pcrlock_grub2_bls()
 {
 	info "Generating TPM2 predictions with systemd-pcrlock (grub2-bls)"
 
-	# Read the version once.  `bootloader_version` greps the whole
-	# binary, and the helpers below compare the version for every
-	# entry
+	# Once: bootloader_version greps the whole binary
 	local grub_version n
 	grub_version="$(bootloader_version)" || grub_version=
 	[ -n "$grub_version" ] || warn "Cannot read the version of grub2-bls, the prediction is done as for an old version"
 
-	# 641-grub2-bls-grubenv.pcrlock is not part of the pcrlock
-	# standards
 	if [ -e "${esp_root}${esp_dst}/grubenv" ]; then
 		shift_component 641-grub2-bls-grubenv
 		track_esp_file "${esp_root}${esp_dst}/grubenv"
@@ -5808,8 +5723,6 @@ pcrlock_grub2_bls()
 			"${esp_root}${esp_dst}/grubenv"
 	fi
 
-	# 643-grub2-bls-entry-files.pcrlock is not part of the pcrlock
-	# standards
 	shift_component 643-grub2-bls-entry-files
 	pcrlock_grub2_bls_entry_files
 	if [ "$SDB_ADD_INITIAL_COMPONENT" = "1" ]; then
@@ -5820,17 +5733,11 @@ pcrlock_grub2_bls()
 	if systemd-analyze compare-versions "$grub_version" "<" "2.13"; then
 		local partno
 		read -r _ partno dseq _ < <(esp_root_drive_partno_dseq)
-		# We assume that the disk sequence (it starts at 1)
-		# matches the disk number that GRUB2 sees at boot (it
-		# starts at 0).  `esp_root_drive_partno_dseq` already
-		# returns the number with the right start.
-		#
-		# Since GRUB2 2.14 the measured path has no drive, so the
-		# drive is only set for older versions
+		# Assumes the disk sequence is the disk number of GRUB2 (rebased to
+		# 0).  Since 2.14 the measured path has no drive
 		grub2_bls_drive="(hd$dseq,gpt$partno)"
 	fi
 
-	# Join linux, initrd and cmdline in a single pcrlock file
 	shift_component 650-grub2-bls-entry-cmdline
 	n=0
 	while read -r options; do
@@ -5861,15 +5768,7 @@ pcrlock_grub2_bls()
 					  "$n"
 	done < <(jq --raw-output '.[] | .options, .linux, .initrd[0], (.devicetree // "")' "$entryfile")
 
-	# Add a variation to the 650-grub2-bls-entry-cmdline component,
-	# with the current cmdline and the current initrd.  This
-	# variation is never used again.  It is needed because
-	# disk-encryption-tool makes a new initrd during the first boot.
-	# Without it, systemd-pcrlock cannot align the event log
-	#
-	# These variations go in the same component as the loop above,
-	# so "n" is not reset.  Both loops share one budget, and the
-	# component stays inside the PolicyOR limit
+	# The initial initrd of the installer, as for systemd-boot
 	if [ "$SDB_ADD_INITIAL_COMPONENT" = "1" ]; then
 		while read -r options; do
 			read -r linux
@@ -5888,10 +5787,8 @@ pcrlock_grub2_bls()
 		done < <(jq --raw-output '.[] | .options, .linux, .initrd[0], (.devicetree // "")' "$initialentryfile")
 	fi
 
-	# If shim is installed, grub2-bls calls shim to extend PCR 4
+	# With shim, grub2-bls has shim measure the kernel into PCR 4
 	if is_shim_installed || is_secure_boot; then
-		# 650-kernel-efi-application.pcrlock is not part of
-		# the pcrlock standards
 		shift_component 650-kernel-efi-application
 		local n=0
 		local -A kernels
@@ -5914,53 +5811,17 @@ pcrlock_grub2_bls()
 		done < <(jq --raw-output 'map(.linux) | .[]' "$entryfile")
 	fi
 
-	# With GRUB2-BLS, MicroOS can easily go over the PolicyOR limit
-	# of 8 values for PCR 9.  Each update changes these components:
-	#  - 641-grub2-bls-grubenv: `grubenv` changes after the
-	#    `set-default` of the new boot entry
-	#  - 643-grub2-bls-entry-files: a new boot entry is added
-	#  - 710-kernel-cmdline-initrd-entry: each snapshot needs its own
-	#    cmdline (rootflags), so there is one variation per snapshot
-	#  - 710-grub2-bls-kernel-initrd-entry: a new kernel or initrd
-	#    adds a variation with different hashes
-	#
-	# When no kernel or initrd is updated, PCR 9 can have these
-	# values.  641 has 2: the shift and the new `grubenv`.  643 has
-	# 2: the shift and the new entry.  710-kernel has n, one per
-	# snapshot.  710-grub2 has 2, but only for a new kernel or
-	# initrd.  The product is [2x]2xn[x2]
-	#
-	# Solutions:
-	#  - GRUB2-BLS uses BLI and drops `grubenv`  [done, GRUB2 2.14]
-	#  - MicroOS uses only systemd-boot
-	#  - systemd-pcrlock removes the PolicyOR limit
-	#  - Merge both 710 components, to have fewer variations
-	#    [done, see below]
-	#  - Make n=2 (710-kernel-cmdline-initrd-entry)  [done, it is the
-	#    cap of the merged component below]
-	#
-	# With the first and the last solutions the product is 2
-	# (separator) x 1 (641, `grubenv` is not written again) x 2
-	# (643) x 2 (the merged 710) = 8.  8 is the limit.  641 is only
-	# 1 while the EFI variables can be used.  With GRUB2 2.12,
-	# without efivars or with `--no-variables`, `grubenv` is written
-	# again on every `set-default`, and PCR 9 is dropped.
-	#
-	# The merged component has this order:
-	#  - GRUB2: full sha256 of the kernel
-	#  - GRUB2: sha256 of the initrd
-	#  - Kernel: sha256 of the cmdline
-	#  - Kernel: sha256 of the initrd (again)
-	#
-	# UEFI or shim also measure the kernel into PCR 4, as pesign
-	# does.  This is the 650-kernel-efi-application component
+	# PCR 9 must stay within 8 values.  So the kernel, the initrd and the
+	# cmdline are one component, in the order they are measured:
+	#  - GRUB2: the kernel, the initrd, the devicetree
+	#  - kernel: the cmdline
+	#  - kernel: the initrd
+	# Since GRUB2 2.16 its initrd comes after the cmdline, at load time
 
-	# Remove old components before the merge
+	# The components from before the merge
 	rm -fr /var/lib/pcrlock.d/710-grub2-bls-kernel-initrd-entry.pcrlock.d
 	rm -fr /var/lib/pcrlock.d/710-kernel-cmdline-initrd-entry.pcrlock.d
 
-	# Join the kernel and initrd (measured by GRUB2) and the cmdline
-	# and initrd (measured by the kernel) in a single component
 	shift_component 710-grub2-bls-kernel-initrd-kernel-cmdline-initrd-entry
 	n=0
 	while read -r cmdline; do
@@ -5980,25 +5841,10 @@ pcrlock_grub2_bls()
 			continue
 		fi
 		n=$((n+1))
-		# `get_final_pcrs` drops a PCR with more than 8
-		# predicted values (PolicyOR).  The number of values of
-		# a PCR is the product of the variations of each
-		# component that measures it, times 2 for the separator.
-		# For PCR 9 that is 2 * 641 * 643 * n.
-		#
-		# 641-grub2-bls-grubenv is 1.  Since GRUB2 2.14 the
-		# default entry and the timeout are in EFI variables
-		# (see `set_default_grub2_bls`).  So `grubenv` is never
-		# written again, and its variation is the same as the
-		# shifted one.
-		#
-		# 643-grub2-bls-entry-files is 2 when an entry was added
-		# or removed since the last boot.  This is exactly when
-		# the predictions are made again, so it must be counted.
-		#
-		# So 2 * 1 * 2 * n <= 8, and n <= 2.  This was measured
-		# on grub2-bls with n=4: 8 values while 643 is stable,
-		# and 16 when it shifts.  See bsc#1274948
+		# PCR 9 has 2 (separator) x 641 x 643 x n values, at most 8.  641 is 1:
+		# since GRUB2 2.14 grubenv is not written again (EFI variables).  643
+		# is 2 after an entry change, when predictions run.  So n <= 2
+		# (bsc#1274948)
 		[ "$n" -le "${variation_limit[710-grub2-bls-kernel-initrd-kernel-cmdline-initrd-entry]}" ] || {
 			info "Too many variations for 710-grub2-bls-kernel-initrd-kernel-cmdline-initrd-entry"
 			continue
@@ -6013,13 +5859,7 @@ pcrlock_grub2_bls()
 			"$n"
 	done < <(jq --raw-output '.[] | .options, .linux, .initrd[0], (.devicetree // "")' "$entryfile")
 
-	# Add a variation to
-	# 710-grub2-bls-kernel-initrd-kernel-cmdline-initrd-entry, for
-	# the same reason as above (the initrd of the first boot).
-	#
-	# These variations go in the same component as the loop above,
-	# so "n" is not reset.  Both loops share one budget, and the
-	# component stays inside the PolicyOR limit
+	# The initial initrd of the installer, as above
 	if [ "$SDB_ADD_INITIAL_COMPONENT" = "1" ]; then
 		while read -r cmdline; do
 			read -r linux
