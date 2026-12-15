@@ -2065,19 +2065,10 @@ def snapshot:
 	((.options // "") | capture("rootflags=subvol=[^ ]*/\\.snapshots/(?<n>[0-9]+)/snapshot") | .n)
 	// (entry_version | .snapshot);'
 
-# Read a `bootctl list --json` array.  Print one line for each entry
-# that does not boot, as "id|path|snapshot|version|missing".
-#
-# The fields are not separated by tabs.  A system without snapshots
-# leaves the snapshot field empty.  `read` with a tab in IFS drops an
-# empty field, because a tab counts as IFS whitespace.  None of the
-# fields can contain "|", because FAT does not accept it in a name
-#
-# All the snapshots are checked, not only the current one.  This is on
-# purpose.  An entry of another snapshot is in the same menu, and boots
-# with the same key press.  Nothing else in this script looks at those
-# entries.  "add-all-kernels" and `install_kernel` get a single snapshot,
-# and they repair only that one
+# Print "id|path|snapshot|version|missing" for each entry of a `bootctl
+# list --json` that does not boot.  Not tabs: read drops an empty field
+# (no snapshots), and FAT names have no "|".  Every snapshot is checked:
+# its entries are in the same menu
 dangling_entries()
 {
 	local id path snapshot kernel_version missing
@@ -2097,23 +2088,13 @@ dangling_entries()
 		       | .id, .path, (entry_version | .snapshot, .kernel)')
 }
 
-# The entry that is on disk.  "cleanup --repair" sets it to the entry
-# that it is about to write again.  It is empty everywhere else.  The
-# other callers of `install_kernel` want it empty.  They create the
-# entry or bring it up to date, so they want the generated content
+# Set by "cleanup --repair" to the entry it writes again.  Empty
+# otherwise: the other callers want the generated content
 keep_entry_conf=
 
-# Rewrite a generated entry.  Only the lines that name a file keep the
-# generated content.  All the other lines are taken from the old entry,
-# exactly as they were.
-#
-# "linux", "initrd" and "devicetree" have the checksum of the files that
-# were just written.  They are the reason for the repair.  The other
-# lines are not ours to change.  An administrator can have edited the
-# command line by hand.  The generated one would replace it without a
-# word.  A boot entry that boots with other options than before is a
-# failure that is impossible to diagnose later.  "update-all-entries"
-# refreshes those lines, and the user must ask for it
+# Rewrite a generated entry, but keep the old lines that name no file.
+# An administrator may have edited the command line.  Only
+# "update-all-entries" refreshes it
 keep_entry_fields()
 {
 	local conf="${1:?}"
@@ -2140,20 +2121,14 @@ entry_is_complete()
 		}
 	done < <(entry_files "$conf")
 
-	# The entry must have an "initrd" line.  Some initrd for the
-	# version in the ESP is not enough.  The entry can name an initrd
-	# checksum that was already removed, and then it does not boot.
-	# Also, `install_kernel` never writes an entry without an initrd.
-	# So an entry without one was not written by us, and it does not
-	# boot here either
+	# install_kernel always writes an initrd line.  An entry without one is
+	# not ours, and does not boot here
 	[ -n "$(entry_field "$conf" initrd)" ] || {
 		dbg "$conf has no initrd line"
 		return 1
 	}
 
-	# "$linux_dst" has the checksum of the kernel.  So a kernel that
-	# is rebuilt with the same version does not match the "linux"
-	# line of the entry of the previous build
+	# The checksum differs for a kernel rebuilt with the same version
 	path="$(entry_field "$conf" linux)"
 	[ "$path" = "$linux_dst" ] || {
 		dbg "$conf points to ${path:-no kernel} and not to $linux_dst"
@@ -2161,9 +2136,7 @@ entry_is_complete()
 	}
 }
 
-# There is no type#1 entry in the ESP.  Note that "nullglob" makes no
-# difference between an empty and a missing directory.  This is what
-# the caller expects.  Both mean that no kernel was installed yet
+# nullglob: an empty and a missing directory both mean no kernel yet
 no_boot_entries()
 {
 	local confs=("${boot_root}/loader/entries/"*.conf)
@@ -2238,9 +2211,8 @@ remove_kernel()
 		[ "$(entry_key "$id")" != "$(entry_key "$old_default")" ] || removed_default=1
 	done
 
-	# When the default entry is removed, `bootctl` marks a new
-	# default.  The EFI variable (or the grubenv value) must still be
-	# updated.  When another entry is the default, it stays as it is
+	# bootctl marks a new default, but the EFI variable (or grubenv) still
+	# needs it.  Another default entry stays
 	local default
 	if [ -n "$removed_default" ] || [ -z "$old_default" ]; then
 		default="$(get_default_bootctl)"
@@ -2251,7 +2223,6 @@ remove_kernel()
 		fi
 	fi
 
-	# The PCR predictions must be updated after this
 	update_predictions=1
 }
 
@@ -2261,9 +2232,8 @@ install_with_rollback()
 	local dst="${2:?}"
 	local old="${3:-$dst}"
 
-	# Install `src` as `dst` when the file is new or different.  The
-	# file can be present with the `old` name.  If it did not change,
-	# it is kept.  Else it is installed with the new name (`dst`)
+	# The file can exist as `old`.  Unchanged, it is kept.  Else it goes to
+	# `dst`
 	if [ -e "$old" ]; then
 		if cmp -s "$src" "$old"; then
 			info "$old unchanged"
@@ -2277,23 +2247,14 @@ install_with_rollback()
 	record_esp_file "$dst"
 }
 
-# The ESP is not encrypted.  Anyone with physical access can change
-# it.  The TPM2 policy is built from the files in the ESP.  So the next
-# `update-predictions` would seal a file that someone else placed or
-# changed, and that file would unlock the disk.  To stop this, every
-# file that sdbootutil installs in the ESP and that is measured during
-# boot is recorded with its digest in /var/lib/sdbootutil/esp-files.
-# Only recorded files can be part of a new policy (`verify_esp_files`).
-#
-# Only the files that sdbootutil hashes itself are tracked.  The
-# firmware components are read from the event log, and the TPM2
-# validates the log.  A .pcrlock file shipped by a package is not
-# computed by sdbootutil at all
+# Anyone with physical access can change the ESP, and the TPM2 policy is
+# built from it (issue 465).  So every measured file that sdbootutil
+# installs is recorded with its digest in /var/lib/sdbootutil/esp-files,
+# and only those go into a new policy (verify_esp_files).  The firmware
+# parts come from the event log, which the TPM2 validates
 
-# The name under which a file is recorded.  For an entry, the boot
-# counter is removed.  Boot counting renames the entry: "+3.conf"
-# becomes "+2-1.conf", and ".conf" once the boot is blessed.  The
-# content stays the same
+# The record name.  The boot counter of an entry is dropped: boot
+# counting renames the file, not the content
 esp_file_key()
 {
 	local path
@@ -2302,8 +2263,7 @@ esp_file_key()
 	echo "$path"
 }
 
-# The digest of the file when it was recorded.  Empty if the file was
-# never recorded
+# Empty if the file was never recorded
 esp_file_digest()
 {
 	local key digest path
@@ -2318,10 +2278,8 @@ record_esp_file()
 {
 	local path="${1:?}"
 
-	# The first prediction creates the record, from all the files in
-	# the ESP.  Nothing is recorded before that.  A partial record
-	# would make every file installed by an older version look
-	# foreign
+	# Nothing is recorded before the first prediction makes the record.
+	# A partial record would make older files look foreign
 	[ -e "$esp_files" ] || return 0
 	[ -f "$path" ] || return 0
 
@@ -2344,10 +2302,8 @@ track_esp_file()
 	echo "${1:?}" >> "$tmpdir/esp-files"
 }
 
-# Trust on first use.  The first prediction after an enrollment takes
-# the files in the ESP as they are.  The same happens after an update
-# from a version without the record.  A change made before that cannot
-# be detected
+# Trust on first use: the first prediction takes the ESP as it is.  A
+# change made before that is not detected
 seed_esp_files()
 {
 	local path
@@ -2476,12 +2432,9 @@ set_machine_id()
 	done
 }
 
-# Print the hash of the inputs of dracut that people edit by hand, in
-# the root "$1" (empty for /), for the kernel version "$2".  The
-# packages that change the initrd ask for a new one themselves (the
-# flags of regenerate-initrd-posttrans), so the files of /usr are left
-# out.  The paths are relative, so the same files in two snapshots give
-# the same hash
+# Print the hash of the hand-edited dracut inputs in the root "$1" for
+# the kernel "$2".  Packages ask for a new initrd themselves, so /usr is
+# left out.  Relative paths: the same files give the same hash
 initrd_inputs()
 {
 	local root="$1" kernel_version="$2" f files=()
@@ -2500,18 +2453,16 @@ initrd_inputs()
 # in the ESP, as anyone can write the ESP (github issue 465)
 initrd_inputs_dir=/var/lib/sdbootutil/initrd-inputs
 
-# Whether the file "$1" of the ESP was made from the inputs "$2".  A
-# file without a record was made before the records existed, or by
-# another tool.  It is taken as it is, as before
+# Whether the ESP file "$1" was made from the inputs "$2".  A file
+# without a record is taken as it is
 inputs_match()
 {
 	local record="$initrd_inputs_dir/${1##*/}"
 	[ ! -e "$record" ] || [ "$(< "$record")" = "$2" ]
 }
 
-# Save the record that `stage_initrd` left in $tmpdir as NAME.  A copy,
-# not mv: the record gets the label of /var/lib/sdbootutil, not the one
-# of the tmpdir
+# Save the record of stage_initrd as NAME.  cat, not mv: the record gets
+# the SELinux label of /var/lib/sdbootutil
 save_initrd_inputs()
 {
 	[ -e "$tmpdir/initrd-0.inputs" ] || return 0
@@ -2530,12 +2481,8 @@ reuse_initrd()
 	[ -z "$arg_no_reuse_initrd" ] || return 1
 	inputs="$(initrd_inputs "${subvol#"${subvol_prefix}"}" "$kernel_version")"
 
-	# Use the initrd of the entry of SNAPSHOT.  When there is no such
-	# entry, use the initrd of the parent.  This avoids an expensive
-	# regeneration.  The entry of the parent is named with the entry
-	# token of the parent.  After that, the entry token of SNAPSHOT is
-	# set again.  The caller uses it to write the title and the
-	# machine-id of the new entry
+	# The initrd of the entry of SNAPSHOT, else of its parent.  The entry
+	# token is set back to SNAPSHOT: the caller uses it
 	if ! conf="$(find_conf_file "$kernel_version" "$snapshot")"; then
 		local parent_subvol parent_snapshot
 		detect_parent "$subvol"
@@ -2553,8 +2500,7 @@ reuse_initrd()
 				dstinitrd=()
 				break
 			}
-			# A file of the inputs changed since, for example
-			# /etc/crypttab
+			# A file of the inputs changed, /etc/crypttab for example
 			inputs_match "$v" "$inputs" || {
 				info "The configuration of the initrd $v changed, making a new one"
 				dstinitrd=()
@@ -2578,16 +2524,13 @@ mount_chroot()
 {
 	local snapshot_dir="$1"
 
-	# The list includes the root file system (usually the first
-	# line).  It must appear in the mounts inside the chroot.  This
-	# way dracut detects the file system type and adds its module
+	# dracut finds the type of the root from the mounts in the chroot
 	findmnt -o TARGET,FSTYPE,FSROOT -Rv --json / > "$tmpdir/mounts"
 	mount --bind "$snapshot_dir" "$snapshot_dir"
 	# The bind is a peer of the shared /.snapshots mount.  Without
 	# this, every mount below it would also appear on the host
 	mount --make-slave "$snapshot_dir"
-	# Register the chroot before mounting anything else.  Then
-	# `cleanup` undoes the mounts when the loop fails in the middle
+	# Set before the mounts, so cleanup undoes them on a failure
 	chroot_dir="$snapshot_dir"
 	local target fstype fsroot
 	while IFS=$'\t' read -r target fstype fsroot; do
@@ -2596,18 +2539,12 @@ mount_chroot()
 		[ "$target" = "/etc" ] && [ "$fstype" = "btrfs" ] && continue
 		[[ "$target" != /.snapshots* ]] || continue
 		[[ "$target" != /run/media/* ]] || continue
-		# After a `transactional-update apply`, the running
-		# system has /usr and /boot bind mounted from the new
-		# default snapshot.  Those belong to another snapshot.
-		# They must not hide the ones of "$snapshot_dir"
+		# After `transactional-update apply`, /usr and /boot are bind mounts
+		# of another snapshot
 		[ -z "$(snapshot_from_fsroot "$fsroot")" ] || continue
-		# Not every mount point of the running system is in the
-		# snapshot.  One example is the directory that
-		# `transactional-update` mounts under /tmp while a
-		# transaction is open.  Another is any external media.
-		# They are not needed to generate the initrd.  The
-		# snapshot can be read-only, so the directory cannot be
-		# created
+		# Some mount points are not in the snapshot (the /tmp dir of
+		# transactional-update, external media), and a read-only snapshot
+		# cannot get them
 		if [ ! -d "$snapshot_dir$target" ]; then
 			dbg "Skipping $target, not present in $snapshot_dir"
 			continue
@@ -2630,10 +2567,9 @@ umount_chroot()
 {
 	local snapshot_dir="$1"
 
-	# The binds are peers of the host mounts.  So they receive the
-	# mounts that the host creates in the meantime, like a FUSE
-	# mount in /home.  Unmounting those copies would also unmount
-	# the originals.  "--make-rslave" stops this
+	# The binds are peers of the host mounts, so they get its new mounts (a
+	# FUSE mount in /home).  Unmounting those copies would unmount the
+	# originals (issue 459)
 	mount --make-rslave "$snapshot_dir"
 	umount -R "$snapshot_dir"
 	chroot_dir=
@@ -2643,10 +2579,8 @@ mount_etc()
 {
 	local snapshot_dir="$1"
 
-	# Do not mount inside a transactional-update shell
 	[ -z "$TRANSACTIONAL_UPDATE" ] || return 0
 
-	# Only overlayfs needs special treatment
 	[ "$(findmnt --tab-file "${snapshot_dir}/etc/fstab" --noheadings --nofsroot --output FSTYPE /etc)" = "overlay" ] || return 0
 
 	IFS=',' read -ra fields <<<\
@@ -2663,9 +2597,8 @@ mount_etc()
 	mount overlay -t overlay -o ro,"lowerdir=${upper}:${lower}" "${snapshot_dir}/etc"
 }
 
-# The title and the sort key of the entry of the kernel VERSION in
-# SNAPSHOT (in SUBVOL).  They are written in the variables named $1 and
-# $2
+# The title and the sort key of the entry of VERSION in SNAPSHOT, into
+# the variables named $1 and $2
 # shellcheck disable=SC2034  # the namerefs are written for the caller
 entry_title_and_sort_key()
 {
@@ -2695,9 +2628,8 @@ pending_kernel_size()
 	echo $(($(stat -c %s "$1") / 1024 + 1))
 }
 
-# The size of the initrds staged in DIR.  The initrds that are already
-# in the directory ESP_DIR of the ESP do not count.  Their name is the
-# checksum of the content, so the name tells if they are there
+# The size of the initrds staged in DIR.  Those already in ESP_DIR do not
+# count: the name is the checksum
 pending_initrds_size()
 {
 	local size=0
@@ -2725,9 +2657,8 @@ boot_space()
 {
 	local size
 	size="$(findmnt --noheadings --bytes -o SIZE --target "${boot_root}" | head -n 1)"
-	# This is called from a command substitution.  So `err` only ends
-	# the sub-shell, and the caller sees the failure in the exit
-	# status
+	# In a command substitution err ends only the subshell: the caller sees
+	# the status
 	[[ "$size" =~ ^[0-9]+$ ]] || err "Can't determine the size of ${boot_root}"
 	echo $((size / 1024))
 }
@@ -2740,9 +2671,8 @@ boot_free_space()
 	echo $((avail / 1024))
 }
 
-# The snapshots whose boot entries must be kept.  These are the default
-# snapshot and the active one.  The snapshot where the kernel is being
-# installed is also kept, if there is one.  One number per line
+# The snapshots whose entries are kept, one per line: the default, the
+# active one, and SNAPSHOT if given
 snapshots_in_use()
 {
 	local snapshot="$1"
@@ -2757,42 +2687,12 @@ snapshots_in_use()
 	} | sort -un
 }
 
-# Print the ids of the boot entries that can be removed to make room in
-# the ESP.  They are printed in the order in which they should be
-# removed.
-#
-# `bootctl unlink` removes the kernel and the initrd only when the last
-# entry that uses them is removed.  So the caller removes one entry at a
-# time, and checks the free space after each removal.  Removing more
-# than needed would leave older snapshots without a bootable entry.
-#
-# The order is:
-#
-#   1. Entries of the snapshots that are not in use.  The oldest
-#      snapshot goes first.  Inside a snapshot, the oldest kernel goes
-#      first
-#   2. Entries of "root_snapshot" (the default snapshot, or the running
-#      one), as a last resort
-#
-# These are never printed, so they are never removed:
-#
-#   - the default and the selected entries
-#   - the entries of the snapshots in use.  The exception is
-#     "root_snapshot": its entries are last in the list
-#
-# This works for both layouts.  In MicroOS the default snapshot is the
-# newest one.  In Tumbleweed it is the oldest one.  In both cases the
-# snapshots that are not in use are leftovers.  They can be removed from
-# the oldest to the newest.  Snapshots created after a rollback are in
-# the same group, and are removed the same way.
-#
-# The snapshot and the kernel version are read first from "options" and
-# "linux", because sdbootutil writes those itself.  Only then are they
-# read from "version" and "id".  Sometimes none of them can be parsed:
-# a kernel from a third party repository, an entry written by another
-# tool, or a system without snapshots.  Such an entry can still be
-# removed, but it is sorted last in its group.  So it is removed only
-# after the entries that have a known order
+# Print the entries that can be removed to make room, least valuable
+# first.  bootctl unlink frees a kernel only with its last entry, so the
+# caller removes one at a time.  First the snapshots not in use, oldest
+# snapshot and kernel first; last root_snapshot.  Never the default and
+# selected entries, nor the other snapshots in use.  An entry whose
+# snapshot or kernel cannot be parsed goes last in its group
 removable_entries()
 {
 	local snapshot="$1"
@@ -2803,17 +2703,9 @@ removable_entries()
 
 	update_entries_for_this_system
 
-	# jq prints six columns to sort on.  The last one is the id:
-	#
-	#   1. 0 for a snapshot that is not in use, 1 for "root_snapshot"
-	#   2. 0 if the snapshot number is known, 1 if it is not
-	#   3. the snapshot number
-	#   4. 0 if the kernel version is known, 1 if it is not
-	#   5. the kernel version
-	#   6. the id, to make the order stable
-	#
-	# The columns are never empty.  `read` and `sort` would merge two
-	# tabs in a row, and the fields would shift
+	# Sort columns: root_snapshot last, unknown snapshot last, snapshot,
+	# unknown kernel last, kernel, id.  Never empty: read and sort merge
+	# two tabs
 	jq -r --arg in_use "${in_use[*]}" --arg last "$root_snapshot" --arg keep "${reused_entry:-}" \
 	   --arg snapshots "$have_snapshots" "$jq_entry_version"'
 		def snapshot_of:
@@ -2844,18 +2736,9 @@ removable_entries()
 		cut -f6
 }
 
-# Remove the files in the ESP that no boot entry uses anymore.
-#
-# This is a best effort cleanup.  It is never the main work of the
-# caller: the kernel is already installed, or the entries are already
-# removed.  So its exit status must not stop the caller.  Else a failed
-# cleanup would abort `install_kernel` after the entry is written, but
-# before the PCR predictions are scheduled.  Then the next boot cannot
-# unseal.  This is why it always does "return 0".
-#
-# The reason of a failure is still shown.  `bootctl` also prints the
-# normal "Cleaning <esp>" line in stderr.  So stderr is captured, and it
-# is shown only when the cleanup failed
+# Best effort, so it always returns 0: a failure must not stop
+# install_kernel before the predictions are scheduled.  stderr is shown
+# only on a failure, as bootctl also prints "Cleaning" there
 bootctl_cleanup()
 {
 	dbg "Calling bootctl cleanup"
@@ -2864,8 +2747,8 @@ bootctl_cleanup()
 	output="$(bootctl -q cleanup 2>&1)" || \
 		warn "Failed to clean up ${boot_root}${output:+: $output}"
 
-	# Remove the records of the files that are gone (see `inputs_match`).
-	# Without the directory of the entry token, nothing is removed
+	# Drop the records of gone files (see inputs_match).  Only with the
+	# directory of the entry token
 	local f
 	local -A present=()
 	if [ -d "$initrd_inputs_dir" ] && [ -d "${boot_root}/${entry_token}" ]; then
@@ -2877,10 +2760,8 @@ bootctl_cleanup()
 	return 0
 }
 
-# Try to make room in the ESP for "required_size" KB.  The caller checks
-# the exit status (`make_free_space ... || err ...`).  So `set -e` is
-# not active here.  Every failure must be reported here.  Else it is
-# shown as a lack of space
+# Make room for "required_size" KB.  The caller tests the status, so
+# set -e is off here: report every failure, else it looks like no space
 make_free_space()
 {
 	local snapshot="$1"
@@ -2895,25 +2776,18 @@ make_free_space()
 	total_space="$(boot_space)" || return 1
 	free_space="$(boot_free_space)" || return 1
 
-	# The extra size is a reserve that sdbootutil tries to keep
-	# free in the ESP.  It is a goal, not a requirement.  It must
-	# never block the installation of a kernel that still fits
+	# The reserve is a goal.  It never blocks a kernel that fits
 	local required_size_extra wanted_size
 	required_size_extra=$((total_space * ESP_FREE_SPACE / 100))
 	wanted_size=$((required_size + required_size_extra))
 
 	info "Required free space in ESP: ${required_size}KB + ${required_size_extra}KB (${ESP_FREE_SPACE}% ESP size)"
 
-	# Stop here when there is already enough free space
 	[ "$wanted_size" -gt "$free_space" ] || return 0
 
 	bootctl_cleanup
 
-	# Remove the entries one by one, from the least to the most
-	# valuable one, until there is enough space.  The free space is
-	# checked after every removal.  This is because `bootctl unlink`
-	# frees the kernel and the initrd only when the last entry that
-	# uses them is gone
+	# Least valuable first, checking the space after each one
 	local id
 	while read -r id; do
 		free_space="$(boot_free_space)" || return 1
@@ -2928,9 +2802,7 @@ make_free_space()
 
 	[ "$wanted_size" -gt "$free_space" ] || return 0
 
-	# The reserve is not free, but the new kernel and initrd still
-	# fit.  Warn about it, because the next installation can fail.
-	# Do not block this one
+	# The reserve is gone, but the kernel fits: warn, do not block
 	[ "$required_size" -gt "$free_space" ] || {
 		warn "Only ${free_space}KB free in ${boot_root}, below the ${ESP_FREE_SPACE}% reserve"
 		warn "Remove the old kernels, or increase the size of ${boot_root}"
@@ -2950,8 +2822,7 @@ make_free_space_for_kernel()
 	local devicetree="${4:-}"
 	local initrds_dst="${5:-}"
 
-	# Calculate the required size.  All sizes are in KB, to avoid
-	# big numbers
+	# Sizes in KB
 	local free_space total_size
 	total_size=$(($(pending_kernel_size "$kernel") + $(pending_initrds_size "$initrds" "$initrds_dst") + $(pending_devicetree_size "$devicetree")))
 
@@ -2977,33 +2848,24 @@ resolve_devicetree_source()
 	echo "$devicetree_source"
 }
 
-# True when the script does not work on the running system.  This
-# happens in two cases.  The system can be mounted somewhere else and
-# entered with `chroot`, as in the installer or in a `zypper --root`
-# transaction.  Or it can be an image that is built inside a container
+# True when this is not the running system: a chroot (installer,
+# zypper --root) or an image built in a container
 foreign_system()
 {
 	[ -z "$in_buildroot" ] || return 0
 
-	# `--chroot` compares "/" with "/proc/1/root".  When "/proc" is
-	# not mounted, it cannot compare them, and it also reports a
-	# chroot.  This is what the caller expects.  Without "/proc"
-	# there is no "/proc/cmdline" to use either
+	# Without /proc, --chroot reports a chroot too, as wanted: there is no
+	# /proc/cmdline either
 	systemd-detect-virt -q --chroot && return 0
 	systemd-detect-virt -q --container && return 0
 
 	return 1
 }
 
-# The files of the configuration directory "dir" in "root" ("" for
-# "/"), one per line.  This follows the UAPI configuration files
-# specification.  The files are in "/usr/lib/dir" and "/etc/dir".  A
-# file in "/etc" replaces the file with the same name in "/usr/lib".
-# The files are sorted by name, wherever they are.  An empty file or a
-# symlink to "/dev/null" masks the file.  A masked file is listed too,
-# and the caller skips it.  Only the names that match "glob" count.
-# Directories, hidden files and the files that rpm or an editor leave
-# behind never count
+# The files of the config dir "dir" in "root", one per line, as in the
+# UAPI config file spec: /etc replaces /usr/lib by name, sorted by name.
+# Masked files are listed, the caller skips them.  Only "glob" counts,
+# never directories, hidden files or rpm and editor leftovers
 uapi_files()
 {
 	local root="$1"
@@ -3027,9 +2889,8 @@ uapi_files()
 	done < <(printf '%s\n' "${!by_name[@]}" | sort)
 }
 
-# The base file of the kernel command line in "root", if there is one.
-# The file in "/etc" replaces the one in "/usr/lib".  When it is empty,
-# it masks it
+# The base file of the kernel command line in "root", /etc before
+# /usr/lib.  An empty one masks
 kernel_cmdline_base()
 {
 	local root="$1"
@@ -3042,23 +2903,15 @@ kernel_cmdline_base()
 	done
 }
 
-# List every file that adds to the kernel command line of the entry of
-# "subvol", in the order in which they are joined.  First the base
-# file, then the drop-ins that extend it.  Fails when there is no base.
-# A drop-in only extends a command line.  It does not configure one.
-# In the installer, a package can ship a drop-in before the installer
-# writes "/etc/kernel/cmdline" (github issue 489)
-#
-# All the files come from one system.  This is the snapshot of the
-# entry.  When the snapshot configures nothing, it is the running
-# system.  Mixing both would repeat the drop-ins that are in the two.
-# It would also lose the masks of one of them
+# The files of the command line of "subvol", in order: the base, then
+# the drop-ins.  Fails without a base: a drop-in alone is not a command
+# line (issue 489).  All come from one system, the snapshot or else the
+# running one: mixing would repeat drop-ins and lose masks
 kernel_cmdline_files()
 {
 	local subvol="$1"
 
-	# The running snapshot is "/".  A system without snapshots is
-	# "/" too
+	# The running snapshot, or a system without snapshots, is "/"
 	local root="${subvol#"${subvol_prefix}"}"
 	[ "$root/" -ef / ] && root=
 
@@ -3072,13 +2925,8 @@ kernel_cmdline_files()
 	base="$(kernel_cmdline_base "$root")"
 	mapfile -t dropins < <(uapi_files "$root" kernel/cmdline.d)
 
-	# "/proc/cmdline" is the command line of the running kernel.  So
-	# it can replace a missing base file only when the entry is of
-	# the running system.  Inside the installer, it describes the
-	# installation medium.  The installed system would get
-	# parameters like "Y2DEBUG=1", "linuxrc.debug" or
-	# "console=ttyS0".  It would also miss the parameters that the
-	# installer is expected to provide, like "quiet"
+	# /proc/cmdline replaces a missing base only for the running system.
+	# In the installer it is the command line of the medium
 	if [ -n "$base" ] || [ -n "$root" ]; then
 		dbg "Using the kernel command line in ${root:-/}"
 	elif foreign_system; then
@@ -3095,9 +2943,7 @@ kernel_cmdline_files()
 		echo "$i"
 	done
 
-	# A masked base file is empty.  It still counts as a configured
-	# command line.  The check is not "-s", because the size of
-	# "/proc/cmdline" is not always known
+	# A masked base is empty but counts.  Not -s: /proc/cmdline has no size
 	[ -n "$base" ]
 }
 
@@ -3131,16 +2977,14 @@ kernel_cmdline()
 	local cmdline_files=()
 	mapfile -t cmdline_files < <(kernel_cmdline_files "$subvol")
 
-	# Only `kernel_cmdline_files` decides when "/proc/cmdline" is the
-	# base.  Then it is the first file
+	# kernel_cmdline_files puts /proc/cmdline first when it is the base
 	local base=
 	if [ "${cmdline_files[0]:-}" = /proc/cmdline ]; then
 		base="$(< /proc/cmdline)"
 		cmdline_files=("${cmdline_files[@]:1}")
 	fi
 
-	# Take every line of the files, but not the comments.  The last
-	# line is taken too when it does not end in a newline
+	# Every line but the comments, also a last one without newline
 	local options=()
 	local i line
 	for i in "${cmdline_files[@]}"; do
@@ -3152,9 +2996,8 @@ kernel_cmdline()
 	done
 	local cmdline="${options[*]}"
 
-	# "/proc/cmdline" already has the drop-ins of the boot.  Take them
-	# out before adding them again.  Else the entry would get one more
-	# copy of them after every boot
+	# /proc/cmdline already has the drop-ins of the boot.  Take them out,
+	# else every boot adds one more copy
 	if [ -n "$base" ]; then
 		local -A dropin_params=()
 		local param params=()
@@ -3170,9 +3013,8 @@ kernel_cmdline()
 	echo "$cmdline"
 }
 
-# The options of the boot entry of SUBVOL.  They are generated even when
-# there is no command line at all.  `sedrootflags` adds "root=" and
-# "rootflags=".  They are the minimum needed to boot
+# The options of the entry of SUBVOL, even without a command line:
+# sedrootflags adds root= and rootflags=, the minimum to boot
 create_boot_options()
 {
 	local subvol="$1" boot_options
@@ -3180,11 +3022,9 @@ create_boot_options()
 	echo "${boot_options# }"
 }
 
-# The command line of the addon of a UKI entry of SUBVOL.  It is the
-# same for every kind of UKI.  It has the "rootflags=" of the snapshot.
-# With UKI_CMDLINE, it also has the options of the kernel command line
-# of the system.  "root=" is not here.  It is in the addon of the root,
-# when it is needed (see `update_dps_addon`)
+# The command line of the addon of a UKI entry: rootflags= of the
+# snapshot, plus the system options with UKI_CMDLINE.  root= is in the
+# addon of the root (see update_dps_addon)
 uki_addon_cmdline()
 {
 	local subvol="$1" param params=() options
@@ -3200,34 +3040,27 @@ uki_addon_cmdline()
 	echo "${params[*]}"
 }
 
-# The path of the addon of the root, used by every UKI.  It is in the
-# directory where systemd-stub loads addons for any UKI that it starts
+# systemd-stub loads the addons of this directory for every UKI
 dps_addon_path()
 {
 	echo "${boot_root}/loader/addons/${entry_token}-dps.addon.efi"
 }
 
-# The UKIs in the ESP that are not of this system.  These are the ones
-# in /EFI/Linux, and the UKI entries of another entry token.  The addon
-# of the root changes their boot too.  This is because systemd-stub
-# loads it for every UKI
+# The UKIs of other systems (/EFI/Linux, other entry tokens).  The addon
+# of the root reaches them too
 dps_addon_others()
 {
 	bootctl_entries list --json=short 2> /dev/null | \
 		jq -r --arg token "$entry_token-" '.[] | select(.type == "type2" or (.uki and (.id | startswith($token) | not))) | .id'
 }
 
-# True when the addon of the root has the crypttab that it would get
-# now (DPS as in `addon_crypttab`).  A new encrypted device in
-# /etc/crypttab changes the crypttab.  Then the addon must be written
-# again
+# True when the addon of the root has the crypttab it would get now
 dps_addon_crypttab_current()
 {
 	local dps="$1" lines addon
 	lines="$(addon_crypttab "$dps")"
 	addon="$(dps_addon_path)"
-	# With DPS and no other device for the initrd, there must be no
-	# addon
+	# With DPS and no other initrd device there is no addon
 	if [ -n "$dps" ] && [ -z "$lines" ]; then
 		[ ! -e "$addon" ]
 		return
@@ -3235,17 +3068,10 @@ dps_addon_crypttab_current()
 	[ -e "$addon" ] && [ "$(addons_crypttab "${addon#"$boot_root"}")" = "$lines" ]
 }
 
-# Write the addon of the root, used by every UKI.  It has an initrd with
-# the crypttab that dracut would use.  This is because the initrd of a
-# UKI has no crypttab.  When the discovery does not find the root (see
-# `dps_root_problem`), the addon also has "root=".  When the discovery
-# finds the root, it opens the root by itself.  Then the addon is needed
-# only when the initrd must open other devices too.
-#
-# The addon is the same for every UKI, local or from the packages, and
-# for every snapshot.  So there is only one.  It is written again when
-# its content changes, for example after adding an encrypted device.
-# It is removed when there are no UKIs.  This runs once per run
+# The addon of the root, one for every UKI and snapshot: an initrd with
+# the crypttab dracut would use (a UKI has none), and root= when the
+# discovery cannot find the root (dps_root_problem).  With DPS it is
+# needed only for other devices.  Removed without UKIs.  Once per run
 dps_addon_done=
 update_dps_addon()
 {
@@ -3271,18 +3097,14 @@ update_dps_addon()
 		cmdline="root=$(get_rootfs)" || return
 	fi
 	crypttab_cpio "$tmpdir/dps.cpio" "$lines"
-	# The same content and the same key make the same file.  So when
-	# the new addon is the same as the one in the ESP, there is
-	# nothing to do.  When the crypttab, the root, the key or the stub
-	# change, the file changes, and it is written again
+	# The same content and key give the same file
 	build_addon "$cmdline" "$tmpdir/dps.addon.efi" "$tmpdir/dps.cpio"
 	if cmp -s "$tmpdir/dps.addon.efi" "$out"; then
 		rm -f "$tmpdir"/dps.*
 		return 0
 	fi
 	info "Writing $out"
-	# Do not use `install_with_rollback` here.  Its rollback list is
-	# for the install of one kernel.  The addon is for every kernel
+	# Not install_with_rollback: its list is for one kernel
 	mkdir -p "${out%/*}"
 	install -p -m 0644 -o root -g root "$tmpdir/dps.addon.efi" "$out" || err "Cannot write $out"
 	record_esp_file "$out"
@@ -3298,10 +3120,8 @@ linked_entry_id()
 	echo "$entry_token-commit_${snapshot:-1}.${snapshot:+${snapshot}.}$kernel_version${variant:+.$variant}.conf"
 }
 
-# The ids of the entries of the UKIs of the kernel VERSION of SNAPSHOT.
-# There is one entry for UKI="local".  With UKI="yes" there is one entry
-# per variant.  A UKI with profiles has one more entry per profile,
-# named "<id>@N"
+# The UKI entries of the kernel VERSION of SNAPSHOT: one per variant, and
+# "<id>@N" per profile
 linked_entry_ids()
 {
 	local base f id
@@ -3326,15 +3146,10 @@ entry_file()
 	return 1
 }
 
-# Remove the entries of the kernel VERSION in SNAPSHOT that are not in
-# KEPT...  KEPT are the entries just written.  The other entries are of
-# another kind (kernel and initrd, local UKI, UKIs of the packages), or
-# of a variant that is gone.  After a change of UKI they do not boot,
-# because the TPM2 slots are made for the new kind.  The booted entry is
-# not removed.  If the new entry does not boot, the booted one is the
-# way back.  A later run removes it.  If a removed entry was the default
-# entry, the first of KEPT becomes the default.  This also happens when
-# the old default is the booted entry, and so it is not removed
+# Remove the entries of VERSION in SNAPSHOT that are not in KEPT (just
+# written): another kind or a gone variant does not boot with the new
+# slots.  The booted entry stays, as the way back.  The default moves to
+# the first of KEPT, also when it is the booted one
 unlink_other_entries()
 {
 	local kernel_version="$1" snapshot="$2"
@@ -3355,11 +3170,8 @@ unlink_other_entries()
 	done
 }
 
-# The entry of SNAPSHOT (in SUBVOL) or of its parent, for the kernel
-# VERSION.  It is printed only if its UKI has the command line OPTIONS
-# and the kernel LINUX.  This way the entry of the snapshot keeps its
-# UKI when only its addon changes.  A new snapshot uses the UKI of its
-# parent.  `reuse_initrd` does the same with the initrd
+# The entry of SNAPSHOT or its parent whose UKI has OPTIONS and LINUX.
+# Like reuse_initrd, a new snapshot uses the UKI of its parent
 reusable_uki()
 {
 	local snapshot="$1" subvol="$2" kernel_version="$3" cmdline="$4" linux="$5"
@@ -3377,19 +3189,15 @@ reusable_uki()
 	return 1
 }
 
-# Whether the UKI of the entry ENTRY is in the ESP, and matches.  It
-# must have the command line CMDLINE and the kernel LINUX.  It must also
-# have the key of the current signed PCR 11 policy.  Without FDE there
-# is no key
+# Whether the UKI of ENTRY is in the ESP with CMDLINE, LINUX and the key
+# of the signed PCR 11 policy (none without FDE)
 uki_matches()
 {
 	local entry="$1" cmdline="$2" linux="$3" path key="" ret=1
 	path="$(entry_field "$entry" uki)"
 	[ -n "$path" ] && [ -e "${boot_root}$path" ] || return 1
 	[ ! -e "$credstore/tpm2-pcr-initrd-private-key.pem" ] || key="$(< "$pcr_public_key")"
-	# objcopy writes a new file and renames it over its output.  So the
-	# output is never /dev/stdout: objcopy could replace that link with a
-	# file
+	# Not /dev/stdout: objcopy renames a new file over its output
 	objcopy -O binary --only-section=.cmdline "${boot_root}$path" "$tmpdir/uki-cmdline"
 	# A kernel rebuilt with the same version makes a new UKI
 	objcopy -O binary --only-section=.linux "${boot_root}$path" "$tmpdir/uki-linux"
@@ -3410,38 +3218,28 @@ install_local_uki()
 	local snapshot="$1" subvol="$2" kernel_version="$3" src="$4"
 	local reused_entry=
 
-	# The command line of the UKI is fixed.  The addon of the entry has
-	# the rest (see `uki_addon_cmdline`).  The command line is not empty.
-	# This is because with Secure Boot, systemd-stub ignores the command
-	# line of the boot loader only when the UKI has one.  "ro" is what
-	# systemd does with "root="
+	# A fixed command line, the addon has the rest.  Not empty: with Secure
+	# Boot, systemd-stub ignores the boot loader one only then.  "ro" is
+	# what systemd does with root=
 	local boot_options="ro"
 
-	# Use the UKI of the entry, the one of the parent snapshot, or a new
-	# one.  The name of the UKI has the hash of its content, so "link"
-	# shares it between entries.  The addon of the entry can change while
-	# the UKI stays the same.  So `link_uki` decides if there is something
-	# to do
+	# The UKI name has its hash, so link shares it.  The addon can change
+	# alone, so link_uki decides
 	local uki=""
 	[ -n "$arg_no_reuse_initrd$arg_force" ] || \
 		reused_entry="$(reusable_uki "$snapshot" "$subvol" "$kernel_version" "$boot_options" "$src")" || reused_entry=""
 	if [ -n "$reused_entry" ]; then
 		uki="$(entry_field "$reused_entry" uki)"
-		# Freeing space can remove its record.  So it is saved again after
-		# `link_uki`, under the name of the UKI linked
+		# Freeing space can drop its record: save it again after link_uki
 		[ ! -e "$initrd_inputs_dir/${uki##*/}" ] || cp "$initrd_inputs_dir/${uki##*/}" "$tmpdir/initrd-0.inputs"
 	fi
 	if [ -n "$reused_entry" ] && uki_resign_pending; then
-		# During a rotation the UKI is signed with the new key.  It is
-		# built again from its own sections, so the kernel, the initrd and
-		# the os-release stay the same, and dracut does not run
+		# A rotation signs it with the new key, from its own sections: no dracut
 		info "Signing ${boot_root}$uki with the new key"
 		resign_uki "${boot_root}$uki" "$kernel_version"
 		uki="$(stage_hashed "$tmpdir/resigned/${uki##*/}" "$kernel_version" .efi)"
 	elif [ -n "$reused_entry" ]; then
-		# Freeing space must not remove the entry and its UKI.  So "link"
-		# gets a copy.  The UKI in the ESP goes away when `link_uki`
-		# unlinks the entry of this kernel to link it again
+		# link gets a copy: freeing space or link_uki can remove the original
 		info "Reusing ${boot_root}$uki"
 		cp "${boot_root}$uki" "$tmpdir/${uki##*/}"
 		uki="$tmpdir/${uki##*/}"
@@ -3458,11 +3256,9 @@ install_local_uki()
 	unlink_other_entries "$kernel_version" "$snapshot" "$(linked_entry_id "$kernel_version" "$snapshot")"
 }
 
-# Stage SRC as NAME-<hash>SUFFIX in $tmpdir, for "bootctl link".
-# "link" takes the file names as they are.  It keeps a file whose name
-# is already in the ESP.  The files of the packages repeat the same
-# names for every kernel, so the hash is added.  The staged file is a
-# symlink, because "link" reads the file it points to
+# Stage SRC as NAME-<hash>SUFFIX for "bootctl link", which keeps a file
+# whose name is in the ESP.  Package files repeat names per kernel.  A
+# symlink: link reads the target
 stage_hashed()
 {
 	local src="$1" name="$2" suffix="$3" sum
@@ -3471,11 +3267,8 @@ stage_hashed()
 	echo "$tmpdir/$name-${sum:0:16}$suffix"
 }
 
-# Make the entries of the UKIs of the packages for the kernel VERSION
-# of SNAPSHOT (in SUBVOL).  There is one entry per variant, with its
-# addons.  Without a UKI the function fails.  Then the caller makes the
-# entry of the kernel and the initrd.  Nothing is built here, so
-# nothing is rebuilt either
+# The entries of the UKIs of the packages, one per variant with its
+# addons.  Fails without a UKI: the caller then uses kernel and initrd
 install_distro_ukis()
 {
 	local snapshot="$1" subvol="$2" kernel_version="$3"
@@ -3503,9 +3296,8 @@ install_distro_ukis()
 	unlink_other_entries "$kernel_version" "$snapshot" "${ids[@]}"
 }
 
-# The name of the addon with the command line CMDLINE.  The name
-# changes with the command line and with the key that signs it.  This
-# is because "link" keeps the file whose name is already in the ESP
+# The name changes with CMDLINE and the signing key: link keeps a file
+# whose name is in the ESP
 addon_name()
 {
 	local sum
@@ -3513,12 +3305,9 @@ addon_name()
 	echo "cmdline-${sum:0:16}.addon.efi"
 }
 
-# Make the entry of the UKI of the kernel VERSION of SNAPSHOT (in
-# SUBVOL) with "bootctl link".  The entry has the UKI, the addons
-# EXTRA..., and the addon of the snapshot (see `uki_addon_cmdline`).
-# The addon of the root is not linked (see `update_dps_addon`).
-# VARIANT is in the id of the entry.  It is also in the title when
-# SEVERAL variants are installed
+# Link the entry of the UKI with EXTRA... and the addon of the snapshot
+# (not the addon of the root).  VARIANT is in the id, and in the title
+# with SEVERAL
 link_uki()
 {
 	local snapshot="$1" subvol="$2" kernel_version="$3" uki="$4" variant="$5" several="$6"
@@ -3530,10 +3319,8 @@ link_uki()
 	entry_title_and_sort_key title sort_key "$snapshot" "$subvol" "$kernel_version"
 	[ -z "$several" ] || title="$title ($variant)"
 
-	# The addon of the entry is built once.  It serves every kernel of
-	# the snapshot (see `addon_name`).  "link" gets a copy, because the
-	# addon in the ESP can go away.  It can go with the entry unlinked
-	# below, or when space is freed
+	# Built once for every kernel of the snapshot.  link gets a copy: the
+	# ESP one can go with the unlink below or when space is freed
 	local addon cmdline
 	cmdline="$(uki_addon_cmdline "$subvol")"
 	if [ -n "$cmdline" ]; then
@@ -3558,8 +3345,7 @@ link_uki()
 		fi
 	fi
 
-	# Only the files that are not in the ESP need space.  They are
-	# recorded after "link" copies them
+	# Only the files not in the ESP need space, and get recorded
 	local added=()
 	for f in "$uki" "$@"; do
 		[ ! -e "${boot_root}/$entry_token/${f##*/}" ] || continue
@@ -3573,9 +3359,8 @@ link_uki()
 	[ ! -f /etc/kernel/tries ] || read -r tries < /etc/kernel/tries
 	[[ "$tries" =~ ^[0-9]+$ ]] || tries=""
 
-	# "link" refuses an entry that is already there.  This is also
-	# true for the entry of a profile ("@N").  So the old entries are
-	# unlinked first.  If "unlink" fails, "link" says why
+	# link refuses an existing entry, also a profile ("@N"), so unlink
+	# first.  If unlink fails, link says why
 	local old
 	for old in "${boot_root}/loader/entries/${id%.conf}"{.conf,[@+]*.conf}; do
 		[ ! -e "$old" ] || bootctl_entries unlink "$(entry_key "${old##*/}").conf" || :
@@ -3588,8 +3373,7 @@ link_uki()
 		--entry-title="$title" --entry-sort-key="$sort_key" ${tries:+--tries-left="$tries"} --keep-free=0 || \
 		err "Cannot link the UKI of $kernel_version"
 
-	# The new files come from here, so they can be part of a policy
-	# (see `verify_esp_files`)
+	# Recorded, so they can be part of a policy (verify_esp_files)
 	for f in "${added[@]}"; do
 		record_esp_file "$f"
 	done
@@ -3599,15 +3383,10 @@ link_uki()
 	update_predictions=1
 }
 
-# Stage the initrd of the kernel VERSION of SNAPSHOT (in SUBVOL) for a
-# boot entry.  It is one of three: the initrd of the package (INITRD),
-# the initrd of an entry that can be reused (in "dstinitrd", see
-# `reuse_initrd`), or a new one made by dracut.  The first and the last
-# end in "$tmpdir/initrd-0".  For a UKI (UKI not empty) it is always a
-# new one.  This initrd knows nothing of the disks, like the initrd of
-# a UKI of the packages.  It has no crypttab and no command line.  The
-# addon of the root has them, when they are needed (see
-# `update_dps_addon`)
+# Stage the initrd: the one of the package (INITRD), a reusable one (in
+# dstinitrd, see reuse_initrd), or a new one from dracut.  The first and
+# the last end in $tmpdir/initrd-0.  For a UKI always a new one, with no
+# crypttab and no command line: the addon of the root has them
 stage_initrd()
 {
 	local snapshot="$1" subvol="$2" kernel_version="$3" initrd="$4" uki="${5:-}"
@@ -3623,12 +3402,8 @@ stage_initrd()
 		if [ "${verbose:-0}" -le 1 ]; then
 			dracut_args+=('--quiet')
 		fi
-		# The empty crypttab is in a directory.  This is because
-		# "--include" does not replace a file that a module
-		# installed.  It copies the content of a directory instead.
-		# The path and the time are fixed, because dracut keeps
-		# both in the initrd.  So the same content gives the same
-		# initrd
+		# --include copies a directory, it does not replace a module file.
+		# Fixed path and time: the same content gives the same initrd
 		if [ -n "$uki" ]; then
 			mkdir -p /var/lib/sdbootutil/uki-etc
 			: > /var/lib/sdbootutil/uki-etc/crypttab
@@ -3638,16 +3413,11 @@ stage_initrd()
 
 		info "Generating new initrd"
 
-		# When the running system is a mix of snapshots, the live
-		# /usr is not the one of "$root_subvol".  So in that case the
-		# initrd is always generated inside the snapshot
+		# With mixed snapshots the live /usr is not the one of root_subvol
 		if [ -n "$have_snapshots" ] && { [ "$subvol" != "$root_subvol" ] || [ -n "$applied_snapshot" ]; }; then
 			mount_chroot "${subvol#"${subvol_prefix}"}"
-			# In MicroOS the snapshot must have the same /etc.
-			# For example, /etc/crypttab can have changes in
-			# the overlay.  They are visible once the snapshot
-			# is active.  But the version in /.snapshots is
-			# still the unchanged base
+			# MicroOS: /etc changes in the overlay (crypttab) are not in
+			# /.snapshots yet
 			is_transactional && mount_etc "${subvol#"${subvol_prefix}"}"
 			chroot "${subvol#"${subvol_prefix}"}" dracut "${dracut_args[@]}" "$tmpdir/initrd-0" "$kernel_version" \
 				|| err "Failed to generate the initrd for $kernel_version"
@@ -3656,8 +3426,7 @@ stage_initrd()
 			dracut "${dracut_args[@]}" "$tmpdir/initrd-0" "$kernel_version" \
 				|| err "Failed to generate the initrd for $kernel_version"
 		fi
-		# The caller saves it with `save_initrd_inputs`, once the name of
-		# the initrd (or of the UKI) is known
+		# Saved by save_initrd_inputs once the file name is known
 		initrd_inputs "${subvol#"${subvol_prefix}"}" "$kernel_version" > "$tmpdir/initrd-0.inputs"
 	fi
 }
@@ -3677,24 +3446,14 @@ install_kernel()
 	info "Installing kernel $kernel_version"
 	dbg_var "snapshot"
 
-	# The kernel packages install the kernel while the system is
-	# still being installed.  At that point the installer has not
-	# written "/etc/kernel/cmdline" yet.  An entry created now would
-	# have a command line that is not the one of the installed
-	# system.  Its initrd would come from a system that is not
-	# configured yet.  So the installation is skipped.  The installer
-	# calls "add-all-kernels" once the system is set up.  An empty
-	# ESP tells this case apart from a configured system where the
-	# administrator removed "/etc/kernel/cmdline"
-	#
-	# The subvolume is resolved like the one used later for the
-	# options.  So both look at the same files
+	# Skip an install before the installer writes /etc/kernel/cmdline: the
+	# entry would get the wrong options.  The installer runs add-all-kernels
+	# later.  An empty ESP tells this apart from a removed cmdline.  The
+	# subvolume is the one used later for the options
 	local cmdline_subvol="$subvol"
 	[ -z "$in_buildroot" ] || cmdline_subvol="${subvol_prefix}/.snapshots/${snapshot}/snapshot"
 	[ -n "$arg_force" ] || kernel_cmdline_files "$cmdline_subvol" > /dev/null || ! no_boot_entries || {
-		# Building an image is a single pass.  Nothing will install
-		# the kernel later.  So a missing command line is a
-		# configuration error, not a transient state
+		# An image build is one pass, so this is a configuration error
 		[ -z "$in_buildroot" ] || err "No kernel command line configured for $kernel_version"
 		warn "The system seems to be not fully configured (no kernel command line)"
 		warn "Kernel $kernel_version will not be installed"
@@ -3710,10 +3469,8 @@ install_kernel()
 
 	update_dps_addon
 
-	# A UKI entry is made only when the UKI can boot.  With Secure
-	# Boot, its certificate has to be in MOK first.  In a chroot, the key
-	# is made at the next boot.  Until then, the entry has the kernel and
-	# the initrd
+	# A UKI entry only when the UKI can boot: with Secure Boot its
+	# certificate must be in MOK.  Until then, kernel and initrd
 	if uki_selected && uki_keys; then
 		if is_secure_boot && [ "$(mok_state)" != "enrolled" ]; then
 			mok_enroll
@@ -3725,8 +3482,7 @@ install_kernel()
 		fi
 	fi
 
-	# `find_kernels` already has the checksum when it ran for this
-	# snapshot
+	# find_kernels has the checksum when it ran for this snapshot
 	chksum=""
 	[ "${found_kernels_snapshot-unset}" != "$snapshot" ] || chksum="${found_kernels[$kernel_version]:-}"
 	[ -n "$chksum" ] || calc_chksum "$src"
@@ -3748,9 +3504,7 @@ install_kernel()
 
 	local initrd="${src%/*}/initrd"
 
-	# Resolve the device tree before creating any ESP directory.
-	# When a configured blob is missing, the command aborts.  It
-	# leaves no empty "$entry_token/$kernel_version" directory behind
+	# Before any ESP directory: a missing blob must leave no empty one
 	devicetree_src="$(resolve_devicetree_source "$subvol" "$kernel_version")" || err "Failed to resolve DEVICETREE_SOURCE"
 	if [ -n "$devicetree_src" ]; then
 		! is_secure_boot || err "External devicetree files are not supported when Secure Boot is enabled"
@@ -3780,9 +3534,7 @@ install_kernel()
 		save_initrd_inputs "${dstinitrd[0]##*/}"
 	fi
 
-	# A boot entry without an initrd will not boot.  This can only
-	# happen if the initrd generation failed where `set -e` does not
-	# apply, like in a command substitution
+	# A dracut failure in a command substitution escapes set -e
 	[ "${#dstinitrd[@]}" -ne 0 ] || err "No initrd found for $kernel_version in snapshot $snapshot"
 
 	local title sort_key
@@ -3791,14 +3543,9 @@ install_kernel()
 	local entry_machine_id=
 	[ "$entry_token" = "$machine_id" ] && entry_machine_id="$machine_id"
 
-	# The snapshot number goes in front of the kernel version.  So
-	# the boot loader sorts the entries by snapshot first.  The
-	# separator is "_".  `strverscmp_improved()` drops it as a plain
-	# segment separator.  It does the same with "@", the separator
-	# used before, so both sort the same way.  "@" is outside the
-	# UAPI.10 charset, and systemd v262 warns about it on every entry
-	# it parses.  Entries written with "@" are still on disk, and
-	# every reader accepts both
+	# The snapshot goes first, so entries sort by snapshot.  strverscmp skips
+	# "_" like "@", the old separator, which is outside UAPI.10 (systemd
+	# v262 warns).  Old "@" entries are still read
 	cat > "$tmpdir/entry.conf" <<-EOF
 	# Boot Loader Specification type#1 entry
 	title      $title
@@ -3809,8 +3556,7 @@ install_kernel()
 	for i in "${dstinitrd[@]}"; do
 		echo "initrd     $i" >> "$tmpdir/entry.conf"
 	done
-	# A repair only writes back the files that went missing.  The
-	# rest of the entry stays as it was
+	# A repair writes back only the missing files
 	[ -z "$keep_entry_conf" ] || keep_entry_fields "$tmpdir/entry.conf"
 
 	dbg "Generated new boot entry"
@@ -3840,23 +3586,18 @@ install_kernel()
 			((++i))
 		done
 	fi
-	# Remove the staged initrds, also the ones that were in the ESP
-	# already.  The next kernel stages its own
+	# Also those already in the ESP: the next kernel stages its own
 	rm -f "$tmpdir"/initrd-[0-9]*
 	if [ -z "$failed" ]; then
 		local tries=""
 		[ ! -f /etc/kernel/tries ] || read -r tries < /etc/kernel/tries
 		[[ "$tries" =~ ^[0-9]+$ ]] || tries=""
 
-		# The directory can be missing if the user removed it, or
-		# if the kernel is installed before the boot loader.
-		# `find` fails when the directory is not there, and
-		# `install` does not create it
+		# The directory can be gone (removed, or no boot loader yet), and
+		# install does not create it
 		mkdir -p "${boot_root}/loader/entries"
 
-		# The entry can be there already, with or without a boot
-		# counter.  It is replaced by a file with the counter of
-		# /etc/kernel/tries.  This avoids a duplicate
+		# Replace an entry with or without a boot counter: no duplicate
 		local loader_entry loader_entry_current
 		loader_entry="${boot_root}/loader/entries/$(entry_conf_file "$kernel_version" "$snapshot" "$tries")"
 		loader_entry_current="$(entry_file "$(entry_conf_file "$kernel_version" "$snapshot")")" || loader_entry_current=""
@@ -3942,29 +3683,17 @@ cleanup_entries()
 	done < <(jq -r --arg snapshots "$have_snapshots" \
 		    "$jq_entry_version"'.[] | .id, .path, (entry_version | .snapshot, .kernel)' "$entryfile")
 
-	# The loop above drops an entry when its kernel is gone.  The
-	# opposite case also happens: the kernel is still there, but
-	# its copy in the ESP went missing.  That entry stops at the
-	# firmware, and nothing repairs it.  Every other command gets a
-	# single snapshot and only looks at that one.  This loop is the
-	# only place that sees the whole system.
-	#
-	# Writing a kernel back means generating an initrd.  This is
-	# slow and needs space in the ESP.  So it is done only when
-	# asked for
+	# --repair writes back the kernels missing from the ESP.  Only this loop
+	# sees every snapshot.  It needs dracut and space, so only on request
 	[ -z "$arg_repair" ] || {
-		# The dangling entries are collected before the first
-		# repair, not read one by one.  An entry deleted above is
-		# still listed in "$entryfile", and `install_kernel`
-		# rewrites that same file
+		# Collected first: entries deleted above are still in $entryfile,
+		# and install_kernel rewrites it
 		local dangling missing
 		dangling="$(dangling_entries < "$entryfile")"
 		[ -z "$dangling" ] || while IFS='|' read -r id path snapshot kernel_version missing; do
 			info "Repairing boot entry $id, missing $missing"
-			# The repair keeps what the entry says.  Only the
-			# files it names are written again.  `install_kernel`
-			# builds the new entry aside, and then replaces this
-			# one.  So this entry stays readable meanwhile
+			# Only the files it names are written again.  The new entry is
+			# built aside, so this one stays readable
 			keep_entry_conf="$path"
 			install_kernel "${snapshot:-$root_snapshot}" "$kernel_version"
 			keep_entry_conf=
@@ -3973,8 +3702,7 @@ cleanup_entries()
 
 	bootctl_cleanup
 
-	# Guarantee ESP_FREE_SPACE.  Failing to reach it is not an
-	# error here, because nothing is going to be installed
+	# Keep ESP_FREE_SPACE.  Missing it is not an error here
 	make_free_space "${1:-$root_snapshot}" "0" || warn "Can't free space in ${boot_root}"
 }
 
@@ -3994,11 +3722,8 @@ list_entries()
 		fi
 	fi
 
-	# `bootctl` sets "isSelected" when the entry ID matches
-	# "LoaderEntrySelected".  But grub2-bls writes this variable
-	# differently, so nothing matches and "isSelected" is always
-	# null.  So the entry is also compared here, through
-	# `entry_key`, until grub2-bls is fixed
+	# grub2-bls writes LoaderEntrySelected so that isSelected never
+	# matches, so compare with entry_key too
 	local selected=
 	[ -z "$interactive" ] || selected="$(entry_key "$(bli_efi_var_get "LoaderEntrySelected")")"
 
@@ -4010,10 +3735,8 @@ list_entries()
 		elif [ -n "$arg_only_default" ]; then
 			continue
 		fi
-		# The entry that the boot loader reported as booted is
-		# not always the default one.  So both are marked
-		# separately.  The marker is kept out of the highlight, as
-		# `list_snapshots` does
+		# The booted entry is not always the default, so both are marked.
+		# The marker stays out of the highlight
 		marker=
 		if [ -n "$interactive" ]; then
 			booted=
@@ -4068,10 +3791,8 @@ show_entry_fields()
 	id="$(entry_conf_file "$kernel_version" "$snapshot")"
 
 	local conf
-	# The status is collected here.  Else `set -e` ends the
-	# script with an empty message when there is no entry for the
-	# kernel.  When there is no entry of the kernel and the
-	# initrd, the entry of its UKI is used
+	# Test the status, else set -e ends with an empty message.  Without a
+	# kernel and initrd entry, use the UKI entry
 	if ! conf="$(find_conf_file "$kernel_version" "$snapshot")"; then
 		id="$(linked_entry_ids "$kernel_version" "$snapshot" | head -n 1)"
 		conf="$(entry_file "${id:-none}")" || err "Missing boot entry for kernel $kernel_version"
@@ -4103,9 +3824,8 @@ update_entry_conf()
 	local boot_options
 	boot_options="$(create_boot_options "$subvol")"
 
-	# The first "options" line gets the new options.  The other
-	# "options" lines are dropped, as they would add the old options
-	# again.  sed is not used, because the options can have "&" or "|"
+	# Only the first options line, with the new options: others would add
+	# the old ones.  No sed: options can have "&" or "|"
 	local line found=
 	while IFS= read -r line || [ -n "$line" ]; do
 		if [[ "$line" =~ ^options([[:space:]]|$) ]]; then
@@ -4130,13 +3850,9 @@ update_entry()
 	id="$(entry_conf_file "$kernel_version" "$snapshot")"
 
 	local conf
-	# A missing entry is not an error.  But `set -e` would end
-	# the script before the check below
-	#
-	# The options of a UKI are in the addon of its entry.  The
-	# addon is made again when the kernel is installed.  The entry
-	# of the kernel and the initrd can still be there too.  This is
-	# because the booted entry is kept after a switch to the UKIs
+	# A missing entry is not an error.  The options of a UKI are in its
+	# addon, made when the kernel is installed.  The kernel and initrd
+	# entry can remain: the booted one stays after a switch to UKIs
 	if uki_selected && [ -n "$(linked_entry_ids "$kernel_version" "$snapshot")" ]; then
 		install_kernel "$snapshot" "$kernel_version"
 	fi
@@ -4176,8 +3892,7 @@ update_all_entries()
 		update_entry_conf "$conf" "$snapshot"
 	done < <(jq -r '.[]|.path' < "$entryfile")
 
-	# The options of a UKI are in the addon of its entry.  The
-	# addon is made again when the kernel is installed
+	# The options of a UKI are in its addon, made with the kernel
 	if uki_selected; then
 		local kv
 		find_kernels "$snapshot"
@@ -4207,8 +3922,7 @@ list_snapshots()
 		fi
 		update_kernels "$n"
 		[ "$is_bootable" = 1 ] || id="!$id"
-		# The snapshot that the system runs from is not always
-		# the default one.  So both are marked separately
+		# The running snapshot is not always the default, so both are marked
 		marker=
 		if [ -n "$interactive" ]; then
 			if [ "$isdefault" = "true" ]; then
