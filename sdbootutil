@@ -1,31 +1,16 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: Copyright 2023 SUSE LLC
-# pipefail is set only inside escrow_record, with "local -".  The pipes
-# into "grep -q" never run there
+# pipefail is set only in escrow_record, where no pipe ends in grep -q
 # shellcheck disable=SC2337
 set -e
 shopt -s nullglob
 
 export LC_ALL=C
 
-# The five secrets can arrive in the environment.  A prefix assignment
-# (VAR=value sdbootutil) limits them to this process.  But this script
-# runs systemd-cryptenroll, systemd-pcrlock, cryptsetup and dracut.  A
-# child inherits the whole environment, so each child would carry the
-# secret in /proc/PID/environ.  It stays readable there while the child
-# lives, and dracut lives for minutes.  So the values are copied into
-# plain shell variables, and the exported ones are unset.  The secrets
-# then stay in this process.  A child only sees what is given to it on
-# purpose, as `enroll_password` does with NEWPASSWORD
-#
-# "unset" removes the names from the export list.  Assigning an empty
-# value would still export the name
-#
-# This is done here, and not with the other globals below, for two
-# reasons.  It must run before the first child (`uname`, a few lines
-# down).  It must also run before the `set -x` of --start-trace-code,
-# that would write these assignments to the log
+# The secrets can come in the environment.  Copy them to shell variables
+# and unset them: every child would show them in /proc/PID/environ.  This
+# runs before the first child and before the set -x of --start-trace-code
 env_current_pw="$CURRENT_PW"
 env_key="$KEY"
 env_pw="$PW"
@@ -41,10 +26,8 @@ verbose=
 # Replaced with the package version by the spec file
 version=git
 
-# The functions that handle secrets keep them out of the trace (see
-# "Secrets and --start-trace-code").  But one missed function is enough
-# to leak a secret.  So the log is always created with mode 0600, and
-# never with the current umask
+# The log always gets mode 0600: one function that misses a secret is
+# enough to leak it
 if [[ "$*" =~ "--start-trace-code" ]] && ! (umask 077; touch "$DEBUG_LOG") 2>/dev/null; then
 	echo "Cannot enable the code trace, $DEBUG_LOG is not writable" >&2
 	exit 1
@@ -53,13 +36,9 @@ if [[ "$*" =~ "--stop-trace-code" ]] && ! rm -f "$DEBUG_LOG" 2>/dev/null; then
 	echo "Cannot disable the code trace, $DEBUG_LOG cannot be removed" >&2
 	exit 1
 fi
-# The trace is only enabled if the log can be opened for writing.  This
-# way a trace left behind by root does not break the tool for the other
-# users.  The mode is set again on every run.  So a log created by hand,
-# or by an older version, is made private before anything is written to
-# it.  If the mode cannot be set, the trace stays off.  The completion
-# data never enables the trace, as the messages and the trace break the
-# shell completion
+# Trace only when the log opens, so a log left by root does not break
+# other users.  The mode is set on every run.  The completion never
+# traces: the output would break it
 if [ "$1" != "_print_bash_completion_data" ] && [ -f "$DEBUG_LOG" ] && { chmod 0600 "$DEBUG_LOG" && exec 3>>"$DEBUG_LOG"; } 2>/dev/null; then
 	verbose=3
 	echo "The trace of the code is being stored in $DEBUG_LOG" >&2
@@ -106,11 +85,9 @@ arg_full=
 arg_repair=
 have_snapshots=
 in_buildroot=
-# Snapshot that owns the "/" subvolume.  It is not always the snapshot
-# that provides /usr (see `detect_applied_snapshot`)
+# The snapshot of "/", not always the one of /usr (see detect_applied_snapshot)
 running_snapshot=
-# Snapshot that `transactional-update apply` mounts over the running
-# system (see `detect_applied_snapshot`)
+# The snapshot that transactional-update apply mounts over the system
 applied_snapshot=
 # Possible values: vmlinuz image vmlinux linux bzImage uImage Image zImage
 image=
@@ -120,20 +97,15 @@ device_pw=
 
 chroot_dir=
 
-# The output goes to a terminal.  A person reads it, so it can have
-# colors and extra decorations.  When another program captures the
-# output, only the plain data is printed.  `transactional-update` reads
-# `list-entries` with `popen` and opens the result as a file name.
-# `weak-modules2` parses `show-entry` with a command substitution
+# A person reads the output.  Captured output stays plain: t-u reads
+# list-entries with popen, and weak-modules2 parses show-entry
 interactive=
 [ ! -t 1 ] || interactive=1
 
 color_red=
 color_end=
-# SYSTEMD_COLORS can only disable the colors, as the help message says.
-# A forced "true" is ignored.  The programs above inherit the variable
-# from the environment of the caller, and the colors would put escape
-# sequences in their input
+# SYSTEMD_COLORS can only disable the colors.  The programs above
+# inherit it, and colors would break their input
 if [ -n "$interactive" ] \
     && [ "$SYSTEMD_COLORS" != "false" ] && [ "$SYSTEMD_COLORS" != "0" ]; then
 	color_red="\e[31m"
@@ -143,43 +115,35 @@ if [ -n "$interactive" ] \
 	color_end="\e[m"
 fi
 
-# State file for transactional systems
 state_file="/var/lib/misc/transactional-update.state"
 
 # Files that sdbootutil installed in the ESP, see `verify_esp_files`
 esp_files="/var/lib/sdbootutil/esp-files"
 
 update_predictions=
-# Set only when "update-predictions" is the command.  This tells it
-# apart from the predictions that another command makes as a side effect
+# Set only by the update-predictions command, not by a side effect
 
 tracked_devices=()
 
 rollback=()
 
-# Set by `enroll` while /etc/crypttab already asks for an unlock method
-# that no keyslot has yet.  Cleared once the enrollment succeeds
+# Set by enroll while /etc/crypttab asks for a method that no slot has
+# yet.  Cleared once the enrollment succeeds
 restore_crypttab=
-# The same for the UKI mode, while `enroll` writes the entries for a new
-# mode.  No slot has changed yet, so the slots still give the old mode
-# (see `settle_uki_mode`)
+# The same for the UKI mode, while enroll writes the entries
 restore_uki=
 
-# Lifetime of the keys that sdbootutil adds to the kernel keyring.  The
-# countdown starts again when the script exits.  So it measures how long
-# a secret lives after the run that published it.  It never expires in
-# the middle of a run
+# Lifetime of the keys added to the kernel keyring.  It starts again at
+# exit, so it never expires during a run
 keyctl_timeout=600
 created_keys=()
 
-# Purposes already reported by `deprecated_keyring_secret`.  With
-# several devices, the same warning is not repeated for each device
+# Purposes already warned by deprecated_keyring_secret, once per run
 warned_keyring_secret=
 
 declare -A eventlog
 
-# Where the kernel shows the PCR values of the TPM2.  The tests point
-# it at the values of a software TPM with SDB_TPM_SYSFS
+# The tests point it at a software TPM with SDB_TPM_SYSFS
 tpm_sysfs="${SDB_TPM_SYSFS:-/sys/class/tpm/tpm0}"
 
 tmpdir=$(mktemp -d -t sdbootutil.XXXXXX)
@@ -187,11 +151,8 @@ cleanup()
 {
 	local i
 
-	# Start again the countdown of the keys that this run created, so
-	# that the run itself does not use it up.  Only the keys that we
-	# created are touched.  An installer can leave an entry behind, and
-	# a shorter lifetime can make it disappear while the installer
-	# still needs it
+	# Restart the countdown of the keys of this run.  Only ours: an
+	# installer may still need its own
 	for i in "${created_keys[@]}"; do
 		keyctl timeout "$i" "$keyctl_timeout" 2> /dev/null || \
 			warn "Failed to set the timeout of the key $i"
@@ -206,18 +167,10 @@ cleanup()
 			rm -f "$i"
 		fi
 	done
-	# A device can keep the option in /etc/crypttab but have no slot
-	# for it.  During the boot it then falls back to the password
-	# prompt, and this hides the failed enrollment.  The initrd embeds
-	# /etc/crypttab, so the initrd has to be generated again.
-	#
-	# This is here and not in `enroll`, because every fatal path after
-	# the options are added has to undo them.  There are several such
-	# paths: `install_all_kernels`, `generate_tpm2_predictions` (when
-	# the prediction cannot be signed), and a PIN that cannot be asked
-	# because there is no terminal.  This runs after the rollback
-	# above.  So the initrds are rebuilt from the restored file, and
-	# the rollback does not undo them
+	# Undo the crypttab options of a failed enrollment: a device without the
+	# slot falls back to the password and hides the failure.  Every fatal
+	# path needs it, so it is here.  After the rollback, so the initrds come
+	# from the restored file
 	local rebuild=
 	if [ -n "$restore_crypttab" ] && ! cmp -s "$tmpdir/crypttab" /etc/crypttab; then
 		info "Restoring /etc/crypttab"
@@ -229,12 +182,9 @@ cleanup()
 		settle_uki_mode
 		rebuild=1
 	fi
-	# In a subshell because `err` calls `exit`.  Inside the trap, that
-	# would skip the rest of this function, and $tmpdir would not be
-	# removed
+	# A subshell: err exits, and the trap would skip the rest
 	if [ -n "$rebuild" ]; then
-		# The addon of the root is written once per run.  The run
-		# may have written it for the failed mode
+		# The addon of the root is written once per run, maybe for the failed mode
 		dps_addon_done=
 		( install_all_kernels "$root_snapshot" ) || \
 			warn "The boot entries still carry the failed enrollment"
@@ -255,8 +205,7 @@ devicefile="$tmpdir/devices.json"
 
 helpandquit()
 {
-	# Tabs are removed from the start of the line.  Use spaces to
-	# indent
+	# <<- removes the leading tabs.  Indent with spaces
 	cat <<-EOF
 		Usage: $0 [OPTIONS] [COMMAND]
 		OPTIONS:
@@ -593,18 +542,9 @@ set_default_config_values()
 	fi
 
 	if is_rootfs_crypt; then
-		# PCR 15 in the TPM2 policy protects from impostor
-		# LUKS2 volumes, as it measures the volume key.  But a
-		# non-encrypted device (USB, for example) can have a
-		# volume with the same metadata as the internal volume
-		# in the encrypted root device.  /etc/fstab refers to
-		# that metadata.  So there is a chance that this
-		# volume gets mounted in /sysroot.  systemd can
-		# measure data of the file system (like the UUID or
-		# /etc/machine-id) with systemd-validatefs@.service.
-		# But this data is public and can be copied
-		#
-		# See bsc#1229934 for more details
+		# A plain device (USB) can copy the metadata of the volume in the
+		# encrypted root, and fstab would mount it.  PCR 15 does not see
+		# that, so the root is named by device (bsc#1229934)
 		ROOTFS="device"
 	else
 		ROOTFS="uuid"
@@ -656,14 +596,12 @@ load_config_file()
 
 	set_default_config_values
 
-	# The variables of /etc/sysconfig/bootloader come from there only.
-	# They are already in use here.  A copy of one in these files goes
-	# into these locals, and is dropped
+	# The variables of /etc/sysconfig/bootloader come only from there.  A
+	# copy in these files lands in these locals, and is dropped
 	local LOADER_TYPE="${LOADER_TYPE-}" SECURE_BOOT="${SECURE_BOOT-}"
 	local UPDATE_NVRAM="${UPDATE_NVRAM-}" UKI="${UKI-}"
 
-	# Prioritize sdbootutil configuration file, and use fde-tools
-	# as a fallback
+	# sdbootutil first, fde-tools as a fallback
 	for f in /usr/etc/default/sdbootutil \
 			 /etc/default/sdbootutil \
 			 /usr/etc/default/fde-tools \
@@ -677,16 +615,13 @@ load_config_file()
 		}
 	done
 
-	# Force back "device" for ROOTFS if the root is encrypted.  This
-	# is not a user error.  The config file is generated before
-	# disk-encryption-tool encrypts the root on first boot, so it
-	# keeps "uuid".  `status` already reports the value as forced
+	# The config is written before disk-encryption-tool encrypts the root,
+	# so it can say "uuid".  Not a user error
 	if is_rootfs_crypt; then
 		[ "$ROOTFS" = "device" ] || dbg "ROOTFS=$ROOTFS in the config file, forcing 'device' as the root is encrypted"
 		ROOTFS="device"
 	fi
 
-	# If arguments are passed, use them
 	FDE_SEAL_PCR_LIST="${arg_pcr:-$FDE_SEAL_PCR_LIST}"
 	ROOTFS="${arg_rootfs:-$ROOTFS}"
 	ESP_FREE_SPACE="${arg_esp_free_space:-$ESP_FREE_SPACE}"
@@ -700,7 +635,6 @@ is_secure_boot()
 
 bootloader_type()
 {
-	# If LOADER_TYPE is set, use that
 	if [ -n "$LOADER_TYPE" ]; then
 		echo "$LOADER_TYPE"
 		return
@@ -711,13 +645,11 @@ bootloader_type()
 	sdboot="$(find_sdboot "${1-$root_snapshot}")"
 	grub2_bls="$(find_grub2_bls "${1-$root_snapshot}")"
 
-	# If LOADER_TYPE is unset and only systemd-boot is installed, use that
 	if [ -e "$sdboot" ] && ! [ -e "$grub2_bls" ]; then
 		echo "systemd-boot"
 		return
 	fi
 
-	# Otherwise, use grub2-bls
 	echo "grub2-bls"
 }
 
@@ -731,13 +663,9 @@ is_grub2_bls()
 	[ "$(bootloader_type "${1-$root_snapshot}")" = "grub2-bls" ]
 }
 
-# UKI, from /etc/sysconfig/bootloader, selects the kind of boot entry.
-# "no", empty or unset is a Type #1 entry (kernel and initrd).  "yes" is
-# the UKI of the kernel package, signed by the distribution.  "local" is
-# a UKI built here, signed with the local key when SECURE_BOOT is "yes".
-# Only systemd-boot boots the UKIs.  It loads the addons of an entry,
-# and the snapshot is in an addon.  With another boot loader the entries
-# use the kernel and the initrd
+# UKI: "no" (or empty) is a kernel and an initrd, "yes" the UKI of the
+# kernel package, "local" a UKI built and signed here.  Only systemd-boot
+# boots UKIs: the snapshot is in an addon
 assert_uki_config()
 {
 	case "${UKI:-}" in
@@ -751,8 +679,7 @@ assert_uki_config()
 		return 0
 	}
 
-	# The tools of the UKIs are checked once, here.  With UKI="yes"
-	# only the addon of the snapshot is built and signed
+	# With UKI="yes" only the addon of the snapshot is built and signed
 	local tool missing=()
 	for tool in openssl systemd-creds objcopy objdump "$systemd_sbsign" \
 		    $([ "$UKI" = "local" ] && echo "$systemd_measure") $(is_shim_installed && echo mokutil); do
@@ -761,18 +688,13 @@ assert_uki_config()
 	[ "${#missing[@]}" -eq 0 ] || err "UKI=\"$UKI\" needs ${missing[*]}"
 }
 
-# The UKI of /etc/sysconfig/bootloader.  After `settle_uki_mode`, UKI
-# is the mode in effect
+# The configured UKI.  After settle_uki_mode, the mode in effect
 uki_config=
 
-# The TPM2 slots decide the mode in effect.  A slot made for the UKIs
-# (signed PCR 11) never opens a kernel and an initrd.  So the UKI of the
-# configuration takes effect only with "enroll", that replaces the
-# slots.  A signed slot with the key of this system is for UKI="local".
-# A signed slot with another key is for UKI="yes".  A slot bound to PCR
-# 15 without a signature is for the kernel and the initrd.  The other
-# slots work with both modes, so they do not decide.  An example is the
-# pcrlock slot of a device that the initrd does not open
+# The TPM2 slots decide the mode in effect: a signed PCR 11 slot never
+# opens a kernel and an initrd, so a new UKI takes effect only with
+# enroll.  Signed with our key: "local".  Another key: "yes".  Bound to
+# PCR 15 without a signature: "no".  Other slots do not decide
 settle_uki_mode()
 {
 	uki_config="${UKI:-}"
@@ -802,12 +724,9 @@ uki_selected()
 	[ "${UKI:-}" = "local" ] || [ "${UKI:-}" = "yes" ]
 }
 
-# Check if the system follows the Discoverable Partitions Specification
-# (DPS), and if not, print why.  The UKIs of the distribution have no
-# "root=", so they need DPS.  udev names the partitions of the boot disk
-# the same way as the discovery does (90-image-dissect.rules).  udev
-# names a LUKS2 root only when it is opened as "root".  A btrfs over
-# several devices is found, but its other devices are not opened
+# Print why the system does not follow DPS, or nothing.  The UKIs of the
+# distribution have no root=, so they need it.  udev names a LUKS2 root
+# only when it is opened as "root", and a multi-device btrfs is not opened
 dps_root_problem()
 {
 	local dev fstype
@@ -835,10 +754,8 @@ uki_mode_text()
 	esac
 }
 
-# UKI_CMDLINE, in words.  With "no", it lists the options of the kernel
-# command line that the UKIs do not have.  They are listed one by one.
-# This is because the order, and the values that override others,
-# cannot be known here
+# UKI_CMDLINE in words.  With "no", it lists the options the UKIs lack,
+# one by one: the order and the overrides are not known here
 uki_cmdline_text()
 {
 	[ "$UKI_CMDLINE" = "no" ] || {
@@ -862,10 +779,8 @@ uki_cmdline_text()
 	echo "no${lost[*]:+, not used: ${lost[*]}}"
 }
 
-# With UKI="yes" each kernel needs its UKI from the distribution, in
-# /usr/lib/modules/<version>/vmlinuz-<variant>.efi.  sdbootutil cannot
-# install the package, so it prints the kernels that have no UKI.  The
-# dash matters: vmlinuz.efi is a kernel (arm64 zboot), not a UKI
+# Print the kernels without a UKI of the distribution, for UKI="yes".
+# The dash matters: vmlinuz.efi is a kernel (arm64 zboot), not a UKI
 uki_missing_kernels()
 {
 	[ "${UKI:-}" = "yes" ] || return 0
@@ -877,19 +792,13 @@ uki_missing_kernels()
 	done
 }
 
-# The keys of UKI="local".
-# The private keys are only stored encrypted by systemd-creds, with the
-# TPM2 and the host key.  They are never written in clear.  They live in
-# a variable and pass through pipes.
-#  - The Secure Boot key signs the UKIs and the addons.  It is enrolled
-#    with mokutil.  It is RSA 4096, like the keys of OBS
-#  - The PCR key signs the PCR 11 policy of the initrd, only with FDE.
-#    The TPM2 loads it.  So it is RSA 4096 only if the TPM2 supports it,
-#    else RSA 2048
+# The keys of UKI="local", stored only encrypted by systemd-creds (TPM2
+# and host key).  The Secure Boot key (RSA 4096, like OBS) signs the
+# UKIs and the addons.  The PCR key signs the PCR 11 policy, only with
+# FDE: RSA 4096 when the TPM2 supports it, else 2048
 secureboot_certificate=/etc/kernel/secureboot-certificate.pem
-# ukify uses this name for a key that signs only the enter-initrd phase.
-# The name is not tpm2-pcr-public-key.pem: in /etc, that file would hide
-# the key of the distribution (UKI="yes") from every systemd tool
+# ukify uses this name for a key of the enter-initrd phase.  In /etc,
+# tpm2-pcr-public-key.pem would hide the key of the distribution
 pcr_public_key=/etc/systemd/tpm2-pcr-initrd-public-key.pem
 credstore=/etc/credstore.encrypted
 
@@ -900,9 +809,8 @@ private_key()
 	systemd-creds decrypt --name="$1" "$credstore/$1" -
 }
 
-# Pass the private key NAME to "openssl CMD..." on stdin, to write the
-# public part.  A missing key is made with BITS bits, and stored
-# encrypted
+# Pass the private key NAME to "openssl CMD..." to write the public part.
+# A missing key is made with BITS bits
 public_part()
 {
 	local -; set +x
@@ -921,16 +829,10 @@ public_part()
 	echo "$key" | openssl "$@" || err "Cannot write the public part of $name"
 }
 
-# Print why the private keys of the UKIs can be stolen, or nothing.
-# systemd-creds encrypts them with the TPM2 and the host key
-# (/var/lib/systemd/credential.secret).  The TPM2 part has no PCR
-# policy, so it opens for any system booted on this machine.  So only
-# the host key protects them, and only on an encrypted disk.  It matters
-# with Secure Boot: shim trusts the key, as it is in MOK.  The key is
-# not bound to PCR 7.  Without encryption, whoever boots another system
-# can also change this one, and use the key at its next boot.  And PCR 7
-# changes with updates of dbx or of the SBAT level of shim: the key
-# would be lost
+# Print why the keys of the UKIs can be stolen, or nothing.  The TPM2
+# part of systemd-creds has no PCR policy, so only the host key protects
+# them, and only on an encrypted disk.  Not PCR 7: dbx and SBAT updates
+# change it, and the key would be lost
 uki_keys_exposed()
 {
 	is_secure_boot || return 0
@@ -938,10 +840,8 @@ uki_keys_exposed()
 	echo "The key that signs the UKIs and their addons is on a disk without encryption: with access to the machine, another system can read it, and sign UKIs and addons that shim accepts.  Encrypt the disk of /var/lib/systemd to protect it"
 }
 
-# During update-mok, the new key waits for MokManager as the next key.
-# Then it becomes the current key, and the current certificate becomes
-# the old one.  The last file has the fingerprint of the key that
-# signed the UKIs again
+# update-mok: the new key waits for MokManager as the next key, then the
+# current one becomes old.  mok_resigned has the key that signed the UKIs
 secureboot_certificate_next=/etc/kernel/secureboot-certificate.next.pem
 secureboot_certificate_old=/etc/kernel/secureboot-certificate.old.pem
 mok_resigned=/var/lib/sdbootutil/mok-resigned
@@ -951,8 +851,7 @@ make_uki_key()
 {
 	local key="$1" cert="$2" name exposed
 	info "Making the Secure Boot key that signs the UKIs"
-	# The date tells two keys apart, for example in MokManager.  A
-	# common name has at most 64 characters, also with a long host name
+	# The date tells two keys apart in MokManager.  A CN has at most 64 characters
 	name="SecureBoot key $(date -u +%F) on $(uname -n)"
 	name="${name:0:64}"
 	exposed="$(uki_keys_exposed)"
@@ -972,10 +871,8 @@ uki_keys()
 {
 	uki_selected || return 0
 
-	# The key does not open after a clear of the TPM2, on another
-	# machine, or without /var/lib/systemd/credential.secret.  A new key
-	# needs a new enrollment in MOK, so a person decides it.  Until then,
-	# the entries have the kernel and the initrd
+	# The key does not open after a TPM2 clear or on another machine.  A new
+	# key needs a new MOK enrollment, so a person decides
 	if [ -e "$credstore/secureboot-private-key.pem" ] && \
 	   ! private_key secureboot-private-key.pem > /dev/null 2>&1; then
 		warn "The key that signs the UKIs and their addons does not open.  Run 'sdbootutil update-mok' to make a new one.  Until then, new entries have the kernel and the initrd"
@@ -983,11 +880,9 @@ uki_keys()
 	fi
 
 	if [ ! -e "$credstore/secureboot-private-key.pem" ] || [ ! -e "$secureboot_certificate" ]; then
-		# An image build, an installer or combustion run in a chroot.
-		# A key made there would be in every copy of the image.  So
-		# the key is made at boot, by sdbootutil-sync-mok.service (see
-		# `uki_key_sync`).  Until then, the entries have the kernel
-		# and the initrd
+		# Not in a chroot (image build, installer, combustion): every copy
+		# of the image would share the key.  sdbootutil-sync-mok.service
+		# makes it at boot (see uki_key_sync)
 		if foreign_system; then
 			info "The key that signs the UKIs is made at the next boot"
 			systemctl --quiet enable sdbootutil-sync-mok.service 2> /dev/null || :
@@ -1009,10 +904,8 @@ uki_keys()
 	fi
 }
 
-# The public key of the signed PCR 11 policy of the UKIs, for the TPM2
-# slot.  With UKI="local" it is our own key.  With UKI="yes" it is the
-# key of the package, or else the key inside the UKI of the running
-# kernel
+# The key of the signed PCR 11 policy: ours with UKI="local", else the
+# key of the package or the one inside the running UKI
 uki_pcr_public_key()
 {
 	local uki
@@ -1059,18 +952,14 @@ pe_add_sections()
 	objcopy "${args[@]}" "$in" "$out"
 }
 
-# The time written in the UKIs and the addons is the start date of the
-# certificate.  So a file built again with the same content is the same
-# file, and its measurement does not change.  objcopy (for the time of
-# the PE header) and systemd-sbsign (for the signing time) read it from
-# SOURCE_DATE_EPOCH
+# The UKIs and addons carry the start date of the certificate, so the same
+# content gives the same file and measurement (SOURCE_DATE_EPOCH)
 signing_epoch()
 {
 	date -d "$(openssl x509 -in "$secureboot_certificate" -noout -startdate | cut -d= -f2)" +%s
 }
 
-# A signed addon in OUT, that adds CMDLINE to the kernel command line,
-# and the initrd INITRD if there is one.  The addon has no .uname, so
+# A signed addon in OUT with CMDLINE, and INITRD if given.  No .uname, so
 # it works with any kernel
 build_addon()
 {
@@ -1092,11 +981,9 @@ build_addon()
 	rm -f "$tmpdir/addon.cmdline" "$tmpdir/addon.sbat" "$tmpdir/addon.efi"
 }
 
-# The lines of /etc/crypttab that dracut puts in a host-only initrd.
-# These are the lines with "x-initrd.attach" or "force", and the devices
-# that the system needs (root, resume...).  `dracut --print-cmdline`
-# names those devices in "rd.luks.uuid=".  This is for the initrd of a
-# UKI, that knows nothing of the disks (see `update_dps_addon`)
+# The crypttab lines that dracut puts in a host-only initrd: the ones with
+# x-initrd.attach or force, and the devices of rd.luks.uuid=.  For the
+# initrd of a UKI, which knows no disks (see update_dps_addon)
 dracut_crypttab()
 {
 	local param uuids="" line name device _ opts uuid
@@ -1105,8 +992,7 @@ dracut_crypttab()
 		read -r name device _ opts <<<"$line"
 		[ -n "$name" ] && [[ "$name" != \#* ]] || continue
 		if [[ ",$opts," != *",x-initrd.attach,"* ]] && [[ ",$opts," != *",force,"* ]]; then
-			# dracut takes seconds to answer, so it is asked only
-			# here, once
+			# dracut takes seconds, so it is asked once
 			if [ -z "$uuids" ]; then
 				uuids=" "
 				while read -r param; do
@@ -1125,9 +1011,8 @@ dracut_crypttab()
 	done < /etc/crypttab
 }
 
-# The lines of `dracut_crypttab` for the addon of the root.  With DPS
-# (DPS is not empty), the discovery opens the root and /usr by itself,
-# as "root" and "usr".  So their lines are left out
+# dracut_crypttab for the addon of the root.  With DPS the discovery
+# opens root and /usr, so their lines are left out
 addon_crypttab()
 {
 	local dps="$1" line name
@@ -1140,9 +1025,8 @@ addon_crypttab()
 	done < <(dracut_crypttab)
 }
 
-# A cpio archive in OUT with a crypttab with the lines LINES.  The same
-# lines give the same bytes.  So the addon that carries the archive is
-# only written again when the lines change
+# A cpio in OUT with a crypttab of LINES.  The same lines give the same
+# bytes, so the addon changes only with them
 crypttab_cpio()
 {
 	local out="${1:?}" lines="$2" dir="$tmpdir/crypttab-cpio"
@@ -1157,10 +1041,8 @@ crypttab_cpio()
 	rm -rf "$dir"
 }
 
-# A signed UKI in OUT, from the kernel LINUX, the initrd INITRD, the
-# kernel command line CMDLINE, the os-release file OSREL and the kernel
-# version UNAME.  With FDE it also carries the signed PCR 11 policy of
-# the initrd.  The TPM2 slots of the UKIs need this policy
+# A signed UKI in OUT from LINUX, INITRD, CMDLINE, OSREL and UNAME.  With
+# FDE it carries the signed PCR 11 policy that the slots need
 build_uki()
 {
 	local linux="$1" initrd="$2" cmdline="$3" osrel="$4" uname="$5" out="$6"
@@ -1171,8 +1053,7 @@ build_uki()
 	echo -n "$uname" > "$tmpdir/uki.uname"
 	local sections=(.osrel "$osrel" .cmdline "$tmpdir/uki.cmdline" .uname "$tmpdir/uki.uname")
 
-	# The signature is made from the files that go in the UKI,
-	# including the .sbat of the stub.  Each byte of them is measured
+	# The signature covers every measured byte, the .sbat of the stub too
 	if [ -e "$credstore/tpm2-pcr-initrd-private-key.pem" ]; then
 		objcopy -O binary --only-section=.sbat "$stub" "$tmpdir/uki.sbat"
 		SYSTEMD_LOG_LEVEL=warning "$systemd_measure" sign \
@@ -1222,13 +1103,9 @@ mok_certificate()
 	fi
 }
 
-# With Secure Boot, systemd-boot starts the UKIs, and shim verifies them
-# with the certificates in MOK.  So a missing certificate is imported.
-# The user confirms it in MokManager at the next boot, with a password
-# (see `mok_request`).  With "$1", a person runs the command, so a
-# one-time password can be printed.  If that boot did not enroll it
-# (skipped, wrong password), the next run imports it again.  During
-# update-mok, it imports the next certificate
+# shim verifies the UKIs with MOK, so a missing certificate is imported.
+# The user confirms it in MokManager at the next boot (see mok_request).
+# With "$1", a person runs it, so a one-time password can be printed
 mok_enroll()
 {
 	local -; set +x
@@ -1275,9 +1152,8 @@ mok_enroll()
 	fi
 }
 
-# The MOK password given by the user, in the variable named $1:
-# --ask-mok-pw, MOK_PW or %user:sdbootutil-mok-pw.  Empty when there
-# is none
+# The MOK password in the variable named $1: --ask-mok-pw, MOK_PW or
+# %user:sdbootutil-mok-pw.  Empty when there is none
 # shellcheck disable=SC2034  # the nameref is written for the caller
 mok_password()
 {
@@ -1293,16 +1169,11 @@ mok_password()
 	fi
 }
 
-# Ask MOK to import or to delete ("$1": --import or --delete) the DER
-# certificate "$2".  Then print the line "$3" and what to do in
-# MokManager at the next boot.  MokManager asks for a password:
-# - the MOK password, when the user gives one (see `mok_password`);
-# - else the root password, when MokManager can check its hash;
-# - else a one-time password, printed on stdout.  Only with "$4": a
-#   person runs the command and reads it.  Without "$4" it returns 2,
-#   and nothing is asked.  This is because the output of a snapper hook
-#   or a kernel scriptlet goes to a log, or nowhere.
-# The password is hashed from stdin, so it is not in any command line
+# Ask MOK to import or delete ($1) the DER certificate $2, then print $3
+# and the MokManager steps.  MokManager asks for the MOK password, else the
+# root password, else a one-time password printed on stdout.  That one
+# only with $4, else it returns 2: a hook or a scriptlet logs its output.
+# The password goes through stdin, never in a command line
 mok_request()
 {
 	local -; set +x
@@ -1349,9 +1220,8 @@ certificate_name()
 		sed -n 's/^subject=.*CN=\([^,]*\).*/\1/p'
 }
 
-# The SHA256 fingerprints of the certificates in the signatures of the
-# PE file "$1", one per line, with their chains.  The certificate table
-# is the data directory 4 ("Entry 4" in objdump).  Each entry is a
+# The SHA256 fingerprints of the signers of the PE file $1, with chains.
+# The certificate table is data directory 4 ("Entry 4" in objdump): a
 # length (4 bytes), 4 more bytes and a PKCS#7, padded to 8 bytes
 pe_signers()
 {
@@ -1476,11 +1346,9 @@ resign_uki()
 	rm -rf "$dir"
 }
 
-# Sign the UKIs and the addons of the entries of every snapshot with the
-# new key.  `install_local_uki` signs the UKIs again during a rotation,
-# and the name of an addon has the certificate (see `addon_name`), so
-# they are made again.  Only the kernels with a UKI entry: the others
-# would go to dracut
+# Sign the UKIs and addons of every snapshot with the new key.  An addon
+# name has the certificate (see addon_name), so they are made again.
+# Only kernels with a UKI entry: the others would go to dracut
 resign_all_ukis()
 {
 	local snapshot kv pairs snapshots=()
@@ -1550,9 +1418,8 @@ update_mok()
 			"$secureboot_certificate_next" "$credstore/secureboot-private-key.next.pem" \
 			"$mok_resigned" /var/lib/sdbootutil/mok-import
 		uki_keys || err "There is no key that signs the UKIs"
-		# The entries became the kernel and the initrd when the key did
-		# not open.  Without Secure Boot, they are UKIs again now.  With
-		# Secure Boot, after MokManager (see `uki_key_sync`)
+		# The entries fell back to a kernel and an initrd when the key did
+		# not open.  They are UKIs now, or after MokManager with Secure Boot
 		if is_secure_boot; then
 			mok_enroll one-time
 		else
@@ -1619,15 +1486,9 @@ uki_key_promote()
 	rm -f "$credstore/secureboot-private-key.next.pem" "$mok_resigned"
 }
 
-# Bring the key that signs the UKIs and MOK in line, at boot: go on with
-# a rotation, or set up the UKIs of a new system.  Nothing here prints a
-# password: the import uses the MOK password or the root password (see
-# `mok_request`), and the deletion of the old certificate is
-# `remove-mok`, run by a person, as its password must not go to the
-# journal.  sdbootutil-sync-mok.service runs it at boot.  The unit is
-# enabled when there is work for the next boot (see `uki_keys`,
-# `mok_enroll` and `remove_mok`), and it disables itself when there is
-# none left
+# At boot: go on with a rotation, or set up the UKIs of a new system.
+# Nothing here prints a password.  sdbootutil-sync-mok.service runs it;
+# the unit is enabled when there is work, and disables itself after
 uki_key_sync()
 {
 	# The next key takes over once MOK has it.  When MOK cannot be read,
@@ -1650,12 +1511,8 @@ uki_key_sync()
 			echo "The change of the key that signs the UKIs is finished" >&2
 		fi
 	elif [ "$uki_config" = "local" ] || [ "$uki_config" = "yes" ]; then
-		# A new system.  The key is made here, and not in the image
-		# (see `uki_keys`).  Once its certificate is enrolled, or
-		# without Secure Boot, the entries of this snapshot become
-		# UKIs.  A key that does not open waits for `update-mok`.  The
-		# configured mode is the goal, also when the TPM2 slots are for
-		# another one (see `settle_uki_mode`)
+		# A new system: the key is made here, not in the image.  The
+		# configured mode is the goal, also when the slots are for another
 		local slots="${UKI:-}" UKI="$uki_config"
 		uki_keys || return 0
 		if is_secure_boot && [ "$(mok_state)" != "enrolled" ]; then
@@ -1667,9 +1524,8 @@ uki_key_sync()
 			install_all_kernels "$root_snapshot"
 		fi
 	fi
-	# The work left: a rotation, or a certificate that MokManager did
-	# not enroll yet.  An old certificate waits for `remove-mok`, run
-	# by a person, that enables the unit again
+	# Work left: a rotation, or a certificate not enrolled yet.  An old
+	# certificate waits for remove-mok, which enables the unit again
 	if [ ! -e "$secureboot_certificate_next" ] && ! uki_resign_pending && \
 	   ! { [ -e "$secureboot_certificate_old" ] && mok_deletion_pending "$secureboot_certificate_old"; } && \
 	   ! { uki_selected && is_secure_boot && [ "$(mok_state)" != "enrolled" ]; }; then
@@ -1692,12 +1548,9 @@ is_transactional()
 	findmnt --fstab / -O ro &> /dev/null
 }
 
-# %user:sdbootutil is a single entry.  It is read as a different secret
-# for each method: the new recovery key, the new password, the TPM2 PIN,
-# or the recovery PIN of the pcrlock NVIndex.  So a value left there for
-# one purpose is used for another one.  Now each purpose has its own
-# entry.  This old entry is still read, last, only for the installers
-# that have not moved yet
+# %user:sdbootutil was one entry, read as a different secret per method.
+# Now each purpose has its own.  The old one is still read, last, for the
+# installers that did not move yet
 deprecated_keyring_secret()
 {
 	local purpose="${1:?}"
@@ -1709,11 +1562,8 @@ deprecated_keyring_secret()
 	warn "Reading the $purpose from %user:$old is deprecated. Use %user:$name"
 }
 
-# The recovery PIN used to live in %user:sdbootutil-pin.  That name is
-# one character away from %user:sdbootutil-tpm2-pin, that holds the PIN
-# typed at every boot.  They are different secrets: the recovery PIN
-# rewrites the pcrlock policy.  So the old name is deprecated, but it is
-# still read
+# The recovery PIN used to be %user:sdbootutil-pin, one character from
+# %user:sdbootutil-tpm2-pin, the boot PIN.  The old name is still read
 recovery_pin_keyid()
 {
 	local keyid
@@ -1730,23 +1580,14 @@ recovery_pin_keyid()
 
 # Secrets and --start-trace-code
 #
-# The trace records every command after its expansion.  So a secret
-# that reaches a traced line ends in /var/log/sdbootutil.log, and users
-# attach that file to bug reports.  Two rules keep the secrets out:
-#
-# - A function that needs the value of a secret starts with
-#   `local -; set +x`.  `local -` makes the shell options local to the
-#   function.  So the trace comes back when the function returns, also
-#   on error.  The function reaches the secrets of the caller by name
-#   (`local -n`).  So its own locals have a prefix, as a local with the
-#   same name would hide the secret of the caller
-# - Everywhere else a secret is only named.  It is passed as the name
-#   of the variable that holds it.  It is tested with "${var:+set}",
-#   that expands to "set" and never to the value
+# The trace logs every expanded command, and users attach the log to bug
+# reports.  So a function that needs a secret value starts with
+# `local -; set +x`, and reaches it by name (`local -n`, with prefixed
+# locals that do not hide it).  Elsewhere a secret is only named, and
+# tested with "${var:+set}"
 
-# Run "$@" with the secret in the variable named $2 exported as $1.
-# The traced call shows the whole command, with the name of the
-# variable in place of the value
+# Run "$@" with the secret in the variable named $2 exported as $1.  The
+# trace shows the name of the variable, not the value
 run_with_secret()
 {
 	local -; set +x
@@ -1763,13 +1604,9 @@ keyctl_add_with_timeout()
 	local kawt_name="$1"
 	local -n kawt_value="$2"
 
-	# Installers do not agree on the keyring.  yast-bootloader,
-	# disk-encryption-tool and jeos-firstboot use @u, but
-	# yast-storage-ng uses @s.  `keyctl padd` only updates an entry
-	# that is already in the *target* keyring.  `keyctl link` replaces
-	# (and destroys) an entry with the same name in the destination.
-	# So any fixed keyring damages one of them.  `keyctl pupdate`
-	# rewrites the payload where the entry already lives
+	# Installers use different keyrings (@u, or @s for yast-storage-ng).
+	# padd or link would damage one of them.  pupdate rewrites the entry
+	# where it lives
 	local kawt_keyid
 	if kawt_keyid="$(keyctl id %user:"$kawt_name" 2> /dev/null)"; then
 		info "Updating key $kawt_name"
@@ -1781,28 +1618,19 @@ keyctl_add_with_timeout()
 	fi
 
 	info "Creating key $kawt_name with timeout"
-	# When we create a new key with sudo, no new login session is
-	# created, so the key is not accessible to the owner.
-	# See https://mjg59.dreamwidth.org/37333.html
+	# Under sudo no login session is created, so the key would not reach
+	# the owner (https://mjg59.dreamwidth.org/37333.html)
 	kawt_keyid="$(echo -n "$kawt_value" | keyctl padd user "$kawt_name" @u)"
-	# Remove the permissions of the possessor.  For some reason that I
-	# do not understand, this can fail in YaST when called via cheetah.
-	# Returning here would leave the secret in the keyring with no
-	# expiry at all.  That is worse than the wrong permissions
+	# Drop the possessor permissions.  This can fail in YaST under cheetah.
+	# Do not return: a secret without expiry is worse
 	keyctl setperm "$kawt_keyid" 0x003f0000 2> /dev/null || \
 		warn "Failed to change the permissions of $kawt_name"
-	# The countdown starts here only as a backstop, for a run that is
-	# killed before `cleanup` can start it again.  Every consumer comes
-	# after a slow step (dracut, `systemd-pcrlock make-policy`), or in
-	# the next invocation.  `sdbootutil-enroll` chains
-	# --method=recovery-key and --method=tpm2.  The first one leaves
-	# the recovery key here, and the second one uses it to authorize
-	# the new slot
+	# A backstop for a killed run: cleanup restarts the countdown.  The
+	# consumers come after slow steps, or in the next run (sdbootutil-enroll
+	# chains recovery-key and tpm2)
 	keyctl timeout "$kawt_keyid" "$keyctl_timeout"
 	created_keys+=("$kawt_keyid")
-	# systemd tools do `keyctl request user "$kawt_name"`.  For some
-	# reason, this means that the key must also be reachable from the
-	# session keyring
+	# systemd tools do `keyctl request`, which needs the key in @s too
 	keyctl link "$kawt_keyid" @s
 }
 
@@ -1810,13 +1638,9 @@ ask_password()
 {
 	local msg="$1"
 	local -n nameref_pw="$2"
-	# `read -p` prints the prompt only when the input is a terminal.
-	# Without this check, a non-interactive caller gets an empty
-	# password, and no hint of why
+	# read -p prompts only on a terminal, else the password is silently empty
 	[ -t 0 ] || err "\"$msg\" is required, but there is no terminal to ask for it"
-	# A closed terminal (^D) makes `read` fail.  As a bare command
-	# under `set -e`, that ends the script without a message.  The case
-	# just above (no terminal at all) does print a message
+	# A ^D makes read fail, which set -e would end without a message
 	read -r -s -p "$msg: " nameref_pw || err "\"$msg\" was not provided"
 	echo >&2
 }
@@ -1830,11 +1654,8 @@ ask_new_password()
 	while :; do
 		ask_password "New $msg" pw1
 		ask_password "Re-type $msg" pw2
-		# Pressing only Enter is not an answer.
-		# `systemd-cryptenroll` enrolls an empty password as a
-		# keyslot that nothing can open afterwards, and it reports
-		# success.  An empty TPM2 PIN makes it abort on an
-		# assertion
+		# systemd-cryptenroll enrolls an empty password as a slot that nothing
+		# opens, and aborts on an empty TPM2 PIN
 		if [ -z "$pw1" ]; then
 			warn "The $msg cannot be empty!"
 		elif [ "$pw1" != "$pw2" ]; then
@@ -1956,9 +1777,7 @@ get_rootfs()
 			;;
 	esac
 	rootfs_data="${arg_rootfs_data:-$rootfs_data}"
-	# In a chroot, "/" can be a directory and not a mount point.  Then
-	# there is no file system to name.  An entry with an empty "root="
-	# does not boot
+	# In a chroot "/" may not be a mount point.  An empty root= does not boot
 	[ -n "$rootfs_data" ] || err "Cannot find the file system of /.  Is / a mount point?"
 
 	if [ "$ROOTFS" = "device" ]; then
@@ -1975,10 +1794,8 @@ get_all_rootfs()
 	read -r rootfs_data < <(findmnt / -v -n -o SOURCE)
 	rootfs="$rootfs_data"
 
-	# Add every device of the file system.  btrfs can span several
-	# devices.  Each device is added by two names: "/dev/<kernel
-	# name>" and its path.  This is because older entries can use
-	# "/dev/dm-N"
+	# Every device of the file system (btrfs can span several), by its
+	# kernel name and its path: old entries use /dev/dm-N
 	read -r rootfs_data < <(findmnt / -v -n -o UUID)
 	[ -z "$rootfs_data" ] || while read -r kname path; do
 		rootfs="$rootfs|/dev/$kname|$path"
@@ -2004,26 +1821,13 @@ sedrootflags()
 	local root_param
 	root_param="$(get_rootfs)" || return
 
-	# The sed expressions do this:
-	# - Delete everything before BOOT_IMAGE= and initrd=
-	#   (see https://github.com/openSUSE/sdbootutil/issues/182)
-	# - Delete BOOT_IMAGE= and initrd=
-	# - Replace or add root=.  It names [PART]{UUID, LABEL}, or the
-	#   mapped device
-	# - Replace or add rootflags=, so it points to the right subvolume
-	# - Delete systemd.machine_id= when /etc/machine-id is present
-	#
-	# From the sed manual:
-	# ‘t’
-	#     branch conditionally (that is: jump to a label) _only
-	#     if_ a ‘s///’ command has succeeded since the last input
-	#     line was read or another conditional branch was taken.
-	#
-	# Some expressions append a parameter.  When the replace before
-	# them succeeded, the parameter was already there.  Then the "t"
-	# command jumps over the append.  All the work is on one line, so
-	# the condition is never reset by a new line.  An "empty" "t" jump
-	# resets it after every s///
+	# The sed expressions:
+	# - delete everything before BOOT_IMAGE= and initrd=, and those too
+	#   (issue 182)
+	# - replace or add root= and rootflags= (the subvolume)
+	# - delete systemd.machine_id= when /etc/machine-id exists
+	# An append follows a replace.  "t" jumps over it when the replace
+	# worked.  An empty "t" after each s/// resets the condition
 	local sed_arguments=("-e s/[ \t]\+/ /g"
 		"-e s/^.*\(initrd=[^ ]*\|BOOT_IMAGE=[^ ]*\)\s*/\1 /"
 		"-e s/\<\(BOOT_IMAGE\|initrd\)=[^ ]* \?//"
@@ -2034,14 +1838,12 @@ sedrootflags()
 	sed "${sed_arguments[@]}"
 }
 
-# Entries written before the "N_" prefix use "N@" in the version.
-# systemd >= v262 warns about the "@" every time it parses the entry.
-# It is only a warning.  The entry is accepted and sorts the same
+# Entries older than the "N_" prefix use "N@".  systemd 262 warns about
+# the "@" at every parse, but accepts the entry
 bootctl_noise="^.*: Version string '[0-9]+@[^']*' is not a valid version, accepting anyway\.$"
 
-# Run `bootctl` for the commands that parse the entries.  It hides the
-# warning in "bootctl_noise".  The warning is kept when the user asked
-# for more output, with `--verbose` or with SYSTEMD_LOG_LEVEL
+# bootctl for the commands that parse the entries, without bootctl_noise.
+# The warning stays with --verbose or SYSTEMD_LOG_LEVEL
 bootctl_entries()
 {
 	if [ -n "$verbose" ] || [ -n "$SYSTEMD_LOG_LEVEL" ]; then
@@ -2056,8 +1858,7 @@ bootctl_entries()
 	return "$rc"
 }
 
-# Write the entries to "$entryfile", through the filter "$@".  Without
-# a filter, all the entries are written
+# Write the entries to $entryfile through the filter "$@" (none: all)
 update_entries()
 {
 	local filter=("${@:-cat}")
@@ -2066,25 +1867,20 @@ update_entries()
 	dbg_cat "$entryfile"
 }
 
-# Read the root devices of this system into $all_rootfs_cache (see
-# `get_all_rootfs`).  They do not change during a run, so they are read
-# only once.  Call it as a command: in "$(...)" the cache is lost
+# The root devices into $all_rootfs_cache, once per run (see
+# get_all_rootfs).  Call it as a command: "$(...)" loses the cache
 all_rootfs_cache=
 all_rootfs()
 {
 	[ -n "$all_rootfs_cache" ] || all_rootfs_cache="$(get_all_rootfs)"
 }
 
-# The jq function "has_root": the options of the entry have a "root="
-# with one of the root devices of this system.  The devices are in
-# $roots, separated by "|" (see `get_all_rootfs`).  They are compared
-# as strings.  A label can have characters that a regex reads, such as
-# "(" or "."
+# jq "has_root": a root= of the entry is one of $roots ("|" separated,
+# see get_all_rootfs).  Compared as strings: a label can hold "(" or "."
 # shellcheck disable=SC2016  # jq variables
 jq_has_root='def has_root: ($roots | split("|")) as $r | any(.options // "" | split(" ")[]; startswith("root=") and (.[5:] | IN($r[])));'
 
-# The entries of this system come in two forms.  The ones that
-# sdbootutil writes name the root and the snapshot in "options".  The
+# The entries of sdbootutil name the root and the snapshot in "options".  The
 # ones made by "bootctl link" have no "options": their file name is
 # "<entry token>-commit_<snapshot>.<version>.conf".  bootctl also lists
 # the entries that the boot loader saw at boot.  When the file is gone,
@@ -2122,19 +1918,10 @@ entry_conf_file()
 	local snapshot="$2"
 	local tries="$3"
 
-	# GRUB2 with the BLS patches does not follow the expected
-	# ordering rules.  It only uses rpmvercmp() on the entry file
-	# name.  To get an order, entries that are not read-only get the
-	# prefix "system".  Read-only entries get the prefix "snapper".
-	# "system" > "snapper", so the "system" entry is newer than any
-	# "snapper" entry.
-	#
-	# Without snapshots there is only one entry per kernel version.
-	# There is nothing to order it against, so no prefix is needed.
-	# A prefix would also give the entry a second name.  kernel-install
-	# and older versions of this script write the name without a
-	# prefix.  Both files would then be in the ESP, for the same
-	# system
+	# grub2-bls orders the entries only by rpmvercmp() of the file name.
+	# Writable snapshots get the prefix "system", read-only ones "snapper",
+	# so "system" sorts newer.  Without snapshots there is one entry per
+	# kernel, and a prefix would give it a second name
 	local prefix=""
 	local subvol=""
 	if [ -n "$have_snapshots" ] && ! is_transactional && is_grub2_bls; then
@@ -2149,15 +1936,9 @@ entry_conf_file()
 	echo "${prefix:+$prefix-}$entry_token-$kernel_version${snapshot:+-$snapshot}${tries:++$tries}.conf"
 }
 
-# An entry name without the ".conf" suffix and the boot counter.  This
-# way a name from `bootctl` and a name from a boot loader can be
-# compared.
-#
-# `bootctl` reports the ID with the ".conf" suffix.  It does not have
-# the boot counter that `entry_conf_file` puts in the file name.
-# grub2-bls writes "LoaderEntrySelected" the other way around: there is
-# no suffix, and the counter is still there.  This is because grub2-bls
-# records the name before "systemd-bless-boot" renames the file
+# An entry name without ".conf" and the boot counter, to compare a name of
+# bootctl (".conf", no counter) with one of grub2-bls (LoaderEntrySelected:
+# no suffix, and the counter from before systemd-bless-boot renames it)
 entry_key()
 {
 	# The counter is "+3" until the loader counts a boot.  After
@@ -2176,18 +1957,10 @@ find_conf_file()
 	entry_file "$(entry_conf_file "${1:?}" "$2")"
 }
 
-# The only place that knows how a type#1 entry is written: a key, a run
-# of blanks and the value.  There is one pair per line.  There can be
-# comments and empty lines in between.  This prints the pairs, one per
-# line.
-#
-# The pairs are printed one by one, not stored in an associative array.
-# This is because a key can appear more than once.  "initrd" does when
-# there is a microcode image.  The specification also allows several
-# "options".
-#
-# A missing file is not an error.  Every caller treats an empty entry
-# and a missing entry in the same way
+# The only place that knows the type #1 format: one "key value" pair per
+# line, maybe with comments and empty lines.  Prints the pairs, one per
+# line: a key can repeat ("initrd" with microcode, "options").  A missing
+# file is the same as an empty entry
 entry_fields()
 {
 	local conf="${1:?}"
@@ -2215,10 +1988,8 @@ entry_field()
 	done < <(entry_fields "$conf")
 }
 
-# The keys whose value is a file in the ESP.  Everything else in an
-# entry is text that describes the system.  Different people own the
-# two parts.  This script writes the files.  The command line can be
-# edited by hand
+# The keys whose value is a file in the ESP.  This script owns the files.
+# The rest (the command line) can be edited by hand
 entry_file_keys=" linux initrd devicetree uki extra "
 
 entry_is_file_key()
@@ -2239,15 +2010,10 @@ entry_files()
 	done < <(entry_fields "$conf")
 }
 
-# Print the lines of the entry as they were written, split in two by
-# `entry_is_file_key`.  "files" prints the lines that name a file.
-# "text" prints everything else, with the comments and empty lines.
-#
-# `entry_fields` normalizes the blanks, and here that would be a bug.
-# The result is written back as a boot entry.  An entry that differs
-# from the one on disk only in its blanks is still a different file.
-# It loses the name it had.  With the name, it also loses the boot
-# counter of the kernel that did boot
+# The lines of the entry as written, split by entry_is_file_key: "files"
+# or "text" (with the comments and empty lines).  Not entry_fields: it
+# normalizes the blanks, and an entry written back with other blanks is a
+# new file that loses its boot counter
 entry_lines()
 {
 	local conf="${1:?}"
@@ -2266,10 +2032,8 @@ entry_lines()
 	done < "$conf"
 }
 
-# The files that the entry names but that are not in the ESP.  Nothing
-# else reports them.  `bootctl list` prints such an entry like any
-# other.  The boot loader shows it in the menu.  So the first sign of
-# the problem is a firmware error, on the boot that needed the entry
+# The files that the entry names and the ESP lacks.  bootctl and the menu
+# show such an entry, so else the first sign is a firmware error
 entry_missing_files()
 {
 	local conf="${1:?}"
@@ -2282,15 +2046,10 @@ entry_missing_files()
 	done < <(entry_files "$conf")
 }
 
-# Two jq functions.  "entry_version" gives the snapshot and the kernel
-# version of an entry, as {snapshot, kernel}.  "snapshot" gives only the
-# snapshot.  It reads it first from "rootflags=" in the options.
-#
-# The entries of sdbootutil have the version "N_<kernel>".  Older ones
-# have "N@<kernel>".  The entries of "bootctl link" have the snapshot in
-# the id ("-commit_N.").  Their version is "<commit>.<snapshot>.<kernel>",
-# or "<commit>.<kernel>" without snapshots.  It can end in ".<variant>".
-# Call jq with --arg snapshots "$have_snapshots"
+# jq "entry_version" gives {snapshot, kernel} of an entry, "snapshot" only
+# the snapshot, first from rootflags=.  Versions: "N_<kernel>", older
+# "N@<kernel>", and "<commit>.[<snapshot>.]<kernel>[.<variant>]" for
+# "bootctl link", with "-commit_N." in the id.  Needs --arg snapshots
 # shellcheck disable=SC2016  # jq variables
 jq_entry_version='def entry_version:
 	if (.id // "" | test("-commit_[0-9]+[.@+]")) then
