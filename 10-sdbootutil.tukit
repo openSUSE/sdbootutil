@@ -3,7 +3,7 @@
 shopt -s extglob nullglob
 set -e
 
-callExt_post()
+copy_regenerate_flag()
 {
     path="$1"
 
@@ -29,7 +29,9 @@ h()
 
 declare -A commands
 
-commands['callExt-post']=callExt_post
+# t-u run and shell use tukit call, which runs execute-post
+commands['callExt-post']=copy_regenerate_flag
+commands['execute-post']=copy_regenerate_flag
 commands['abort-post']=abort_post
 commands['help']=h
 
