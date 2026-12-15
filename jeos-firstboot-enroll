@@ -20,17 +20,8 @@ have_luks2() {
 	lsblk --noheadings -o FSTYPE | grep -q crypto_LUKS
 }
 
-# A dialog is the only report this module has, and once it is dismissed
-# nothing is left: jeos-firstboot.service has "StandardOutput=tty" and
-# lets StandardError inherit it, so not even stderr reaches the journal.
-# The captured output of sdbootutil is the whole diagnostic of a failed
-# enrollment, and this is the last place where it still exists.
-#
-# `sdbootutil-enroll` needs none of this: it is a service, so its output
-# is already journaled
-#
-# Never fails the caller: a missing logger must not turn a reportable
-# problem into an unreported one
+# jeos-firstboot sends stderr to the tty, so errors go to the journal
+# too.  A missing logger must not fail the caller
 log_enroll() {
 	logger -t jeos-firstboot-enroll -p "user.${1:?}" -- "$2" 2> /dev/null || :
 }
@@ -41,19 +32,14 @@ report_error() {
 	d --msgbox "$1" 0 0
 }
 
-# exit early without defining any helper functions if there are no luks devices
+# Without LUKS2 devices the module defines nothing
 have_luks2 || return 0
 
 enroll_systemd_firstboot() {
 	welcome_screen_with_console_switch
 
-	# There is a LUKS2 device, so returning quietly here means a
-	# machine that keeps asking for the password that the installer
-	# set, with nothing to say why.  The dialog times out because
-	# firstboot also runs unattended, when every other answer comes
-	# from a credential.  `d` is not used for it: dialog exits 255
-	# when the time is over, and that is the same code as ESC, so it
-	# would ask "Do you really want to quit?"
+	# Say why nothing is enrolled.  With a timeout, as firstboot can run
+	# unattended.  Not `d`: its timeout exits 255, like ESC
 	local msg
 	[ -e /usr/bin/systemd-cryptenroll ] || {
 		msg=$"systemd-cryptenroll is not installed, so the encrypted devices cannot be enrolled."
@@ -61,9 +47,7 @@ enroll_systemd_firstboot() {
 		d_styled --timeout 60 --msgbox "$msg" 0 0 || :
 		return 0
 	}
-	# The key that disk-encryption-tool adds lives only in the memory
-	# of the boot that created it, so a firstboot that is delayed to
-	# a later boot finds nothing here
+	# The key of disk-encryption-tool lives only in the boot that made it
 	crypt_keyid="$(keyctl id %user:cryptenroll 2> /dev/null)" || true
 	[ -n "$crypt_keyid" ] || {
 		msg=$"The password of the encrypted devices is not available, so they cannot be enrolled. Use 'jeos-config enroll' to do it later."
@@ -134,7 +118,6 @@ enroll_systemd_firstboot() {
 					d_styled --yesno $"Retry?" 0 0 || break
 					continue
 				fi
-				# Kept only once confirmed
 				pin="$result"
 				d --insecure --passwordbox  $"Confirm PIN" 0 0
 				[ "$pin" != "$result" ] || { crypt_tpm_pin="$pin"; with_tpm2="$has_tpm2"; with_tpm2_fido2="$fido2"; break; }
@@ -166,9 +149,7 @@ enroll_systemd_firstboot() {
 
 write_issue_file() {
 	local content="$1"
-	# The recovery key and the recovery PIN are different secrets
-	# that can both be produced by the same run, so they cannot
-	# share a file: the second call would truncate the first
+	# The recovery key and PIN can come from one run: one file each
 	local name="${2:-90-recovery-key}"
 	local issuefile="/run/issue.d/$name.issue"
 
@@ -177,65 +158,32 @@ write_issue_file() {
 	fi
 	mkdir -p "/run/issue.d"
 	echo "$content" > "$issuefile"
-	# Not a trailing `[ -x ... ] && run issue-generator`: as the
-	# last command of the function that returns 1 when the generator
-	# is not installed
+	# An if, not a trailing &&: the callers read the status
 	if [ -x '/usr/sbin/issue-generator' ]; then
 		run issue-generator
 	fi
 }
 
-# `systemd-pcrlock` generates a recovery PIN for the NV index when
-# nothing supplies one, and sdbootutil only prints it, so without this
-# the credential needed to re-authorize the policy later is lost with
-# the captured output.  When a recovery key was enrolled first it is
-# reused as the PIN, and then there is nothing new to show
+# Show a PIN that systemd-pcrlock generated.  A reused recovery key
+# prints none
 write_recovery_pin() {
 	grep -q "^Recovery PIN:" <<< "$1" || return 0
 	write_issue_file "$1" 91-recovery-pin
 }
 
-# Remove the keyslot that disk-encryption-tool left behind, which it
-# marks with a token of its own, of type "enrollment-key", and only
-# when it generated the key itself: with a user-supplied key there is
-# no token, the keyslot is an ordinary passphrase and it is left alone
-#
-# The type comes from the LUKS2 JSON and not from the "SLOT TYPE" table
-# that systemd-cryptenroll prints, where every token it does not know
-# is "other".  A Clevis or a tang binding also prints "other", and
-# wiping that removes somebody else's way into the device
-#
-# The slot to remove is the one that carries the token, and not the
-# slot 0: they are the same only when disk-encryption-tool was the first
-# to write to the header.  When it was not, wiping the slot 0 removes
-# the password of whoever owns the machine and keeps the transient key,
-# which is exactly backwards
-#
-# And it is removed only once a slot that somebody can actually use is
-# left.  systemd-cryptenroll does refuse to empty a header, but counting
-# slots is not enough here: the key of this one is random, never shown,
-# and gone when the boot ends, so a device left with only that is a
-# device nobody can open
-#
-# Keep this identical to the copy in sdbootutil-enroll.  Nothing is
-# reported from here so that both can share it, as this one has a dialog
-# instead of a terminal.  Returns 1 when the slot was kept because
-# nothing else opens the device, and 2 when the wipe itself failed
+# Wipe the slot of the "enrollment-key" token of disk-encryption-tool,
+# only when another slot opens the device.  The type comes from the JSON:
+# cryptenroll shows every unknown token as "other".  Keep it the same as
+# in sdbootutil-enroll.  Returns 1 when kept, 2 when the wipe failed
 wipe_enrollment_key() {
 	local dev="${1:?}"
 	local slot header usable
 	local transient=()
 	local rc=0
 
-	# luksDump reads the metadata, so there is no password to give
 	header="$(cryptsetup luksDump --dump-json-metadata "$dev" 2> /dev/null)" || return 2
 
-	# The keyslots the tokens point at ($t) and the keyslots that
-	# exist ($s).  Only the intersection is wiped, as wiping a slot
-	# that is not there is just an error.  cryptsetup on its own does
-	# not produce that: it refuses to import a token naming a missing
-	# slot, and empties the "keyslots" of a token whose slot is
-	# killed.  But this header is written by several tools
+	# The token slots ($t) that exist ($s): other tools can leave stale ones
 	# shellcheck disable=SC2016 # $t and $s are jq variables
 	local q='[.tokens[]? | select(.type == "enrollment-key") | .keyslots[]?] as $t
 		| [.keyslots | keys[]] as $s | '
@@ -244,9 +192,7 @@ wipe_enrollment_key() {
 
 	[ "${#transient[@]}" -ne 0 ] || return 0
 
-	# Everything else opens the device: a keyslot with no token is a
-	# passphrase, and one with a token of another type belongs to
-	# whoever enrolled it
+	# Every other slot opens the device: a password or another tool's token
 	usable="$(jq -r "$q"'($s - $t) | length' <<< "$header")" || return 2
 
 	[ "$usable" -gt 0 ] || return 1
@@ -268,28 +214,15 @@ enroll_post() {
 do_enroll() {
 	local out r error=0
 
-	# `sdbootutil` writes the secrets it generates (the recovery key,
-	# the recovery PIN) in stdout, and every diagnostic in stderr, so
-	# the two are captured apart.  Merging them with "2>&1" is what
-	# would hand a secret to `report_error` the moment an enrollment
-	# fails after having printed one, and half of that report is the
-	# `logger` call in `log_enroll`, which reaches the journal on disk
-	# and stays there.  The dialog is fine, it dies with the tty, but
-	# both get the same text.  What has to be reported is the
-	# diagnostic, and that is stderr
+	# Secrets go to stdout, diagnostics to stderr.  Keep them apart: the
+	# errors reach the journal
 	local errfile
 	errfile="$(mktemp -t jeos-firstboot-enroll.XXXXXX)"
 
-	# What was chosen, so that the journal can answer "was anything
-	# enrolled at all, and what" without the person who ran firstboot
-	# having to remember the menu
 	log_enroll info "Enrolling:${with_recovery_key:+ recovery-key}${crypt_pw:+ password}${with_tpm2:+ tpm2}${crypt_tpm_pin:+ (with PIN)}${with_tpm2_fido2:+ (with FIDO2)}${with_fido2:+ fido2}"
 
 	[ -z "$with_recovery_key" ] || {
-		# Note that if --no-reuse-initrd is used, then a new
-		# initrd will be created and will break the
-		# measurement of the initial components if later the
-		# TPM2 enrollment is called
+		# A new initrd breaks the initial components of a later TPM2 enrollment
 		extra=
 		if [ -z "$with_tpm2" ] && [ -z "$with_fido2" ]; then
 			extra="--no-reuse-initrd"
@@ -306,10 +239,7 @@ do_enroll() {
 	}
 
 	[ -z "$crypt_pw" ] || {
-		# Note that if --no-reuse-initrd is used, then a new
-		# initrd will be created and will break the
-		# measurement of the initial components if later the
-		# TPM2 enrollment is called
+		# A new initrd breaks the initial components of a later TPM2 enrollment
 		extra=
 		if [ -z "$with_tpm2" ] && [ -z "$with_fido2" ]; then
 			extra="--no-reuse-initrd"
@@ -345,10 +275,7 @@ do_enroll() {
 	fi
 
 	[ -z "$with_fido2" ] || {
-		# systemd-cryptenroll requires the presence of the user
-		# on the security token, but it prints the request in
-		# the output that is captured here, so the user needs
-		# to be warned in advance
+		# The touch request is in the captured output, so warn first
 		d --infobox "Enrolling FIDO2 ...\n\nConfirm the presence on the security token when it blinks" 6 60
 		out="$(FIDO2_PIN="$crypt_fido2_pin" run sdbootutil enroll --method=fido2 2> "$errfile")"
 		r="$?"
@@ -361,13 +288,8 @@ do_enroll() {
 	if [ "$error" -eq 1 ]; then
 		report_error "One or more enrollment methods failed. Resolve the issue and re-try with 'jeos-config enroll'"
 	elif [ -n "$with_recovery_key$crypt_pw$with_tpm2$with_fido2" ]; then
-		# Clean the enrollment key that disk-encryption-tool
-		# created
-		#
-		# Only when something else was enrolled: "Done" can leave
-		# the menu with nothing selected under jeos-config, and
-		# then that keyslot is still the only one that opens the
-		# device
+		# Only when something was enrolled: under jeos-config "Done" can
+		# leave with nothing, and then that slot is the only way in
 		local dev
 		while read -r dev; do
 			wipe_enrollment_key "$dev"
@@ -382,17 +304,13 @@ do_enroll() {
 	rm -f "$errfile"
 }
 
-# A password that does not open the device is only noticed by the
-# enrollment itself, one initrd rebuild later, and is reported as an
-# enrollment failure
+# Check the password now, not one initrd rebuild later
 valid_password() {
 	local pw="$1" dev
 
 	[ -n "$pw" ] || return 1
 	while read -r dev; do
-		# Without --disable-external-tokens an enrolled TPM2 or
-		# FIDO2 token opens the device and any password is
-		# reported as valid
+		# Else an enrolled token opens the device and any password passes
 		cryptsetup luksOpen --test-passphrase --disable-external-tokens "$dev" <<<"$pw" &> /dev/null && return 0
 	done < <(sdbootutil list-devices)
 	return 1
@@ -406,8 +324,7 @@ enroll_jeos_config() {
 		valid_password "$result" && break
 		d_styled --yesno $"The password does not open any encrypted device. Retry?" 0 0 || return 0
 	done
-	# Everything that comes next takes the password from here, so
-	# without it the enrollment can only fail, once per method
+	# Every method reads the password from here
 	echo -n "$result" | keyctl padd user cryptenroll @u &> /dev/null || {
 		report_error $"Failed to store the password in the kernel keyring"
 		return 0

@@ -7,23 +7,18 @@ get_credential() {
 	local value=''
 	keyid="$(keyctl id %user:"$name" 2> /dev/null)" || true
 
-	# A plain `read` splits on IFS and stops at the first newline,
-	# so it silently mangles a password that has leading or
-	# trailing blanks, or more than one line.  Reading until NUL
-	# keeps the payload verbatim
+	# Read until NUL: a password can have blanks or more than one line
 	if [ -n "$CREDENTIALS_DIRECTORY" ] && [ -e "$CREDENTIALS_DIRECTORY/$name" ]; then
 		IFS= read -r -d '' value < "$CREDENTIALS_DIRECTORY/$name"
 	elif [ -n "$keyid" ]; then
 		IFS= read -r -d '' value < <(keyctl pipe "$keyid")
 	fi
 
-	# Only the single trailing newline that a credential file
-	# usually ends with is removed
+	# Drop only the one trailing newline of a credential file
 	printf -v "$var" '%s' "${value%$'\n'}"
 }
 
-# The PIN of the FIDO2 key in the credential "$1".  "1", "yes" and
-# "true" mean a key without PIN
+# "1", "yes" and "true" mean a key without PIN
 fido2_pin() {
 	case "$1" in
 		1|yes|true) ;;
@@ -38,9 +33,7 @@ have_luks2() {
 write_issue_file()
 {
 	local content="$1"
-	# The recovery key and the recovery PIN are different secrets
-	# that can both be produced by the same run, so they cannot
-	# share a file: the second call would truncate the first
+	# The recovery key and PIN can come from one run: one file each
 	local name="${2:-90-recovery-key}"
 	local issuefile="/run/issue.d/$name.issue"
 
@@ -49,52 +42,24 @@ write_issue_file()
 	fi
 	mkdir -p "/run/issue.d"
 	echo "$content" > "$issuefile"
-	# Not a trailing `[ -x ... ] && issue-generator`: as the last
-	# command of the function that returns 1 when the generator is
-	# not installed, and the callers read this status
+	# An if, not a trailing &&: the callers read the status
 	if [ -x '/usr/sbin/issue-generator' ]; then
 		issue-generator
 	fi
 }
 
-# `systemd-pcrlock` generates a recovery PIN for the NV index when
-# nothing supplies one, and sdbootutil only prints it.  Under
-# sdbootutil-enroll.service that means the journal, where nobody looks,
-# and it is the credential needed to re-authorize the policy later.
-# When a recovery key was enrolled first it is reused as the PIN, and
-# then there is nothing new to show
+# Show a PIN that systemd-pcrlock generated.  A reused recovery key
+# prints none
 write_recovery_pin()
 {
 	grep -q "^Recovery PIN:" <<< "$1" || return 0
 	write_issue_file "$1" 91-recovery-pin
 }
 
-# Remove the keyslot that disk-encryption-tool left behind, which it
-# marks with a token of its own, of type "enrollment-key", and only
-# when it generated the key itself: with a user-supplied key there is
-# no token, the keyslot is an ordinary passphrase and it is left alone
-#
-# The type comes from the LUKS2 JSON and not from the "SLOT TYPE" table
-# that systemd-cryptenroll prints, where every token it does not know
-# is "other".  A Clevis or a tang binding also prints "other", and
-# wiping that removes somebody else's way into the device
-#
-# The slot to remove is the one that carries the token, and not the
-# slot 0: they are the same only when disk-encryption-tool was the first
-# to write to the header.  When it was not, wiping the slot 0 removes
-# the password of whoever owns the machine and keeps the transient key,
-# which is exactly backwards
-#
-# And it is removed only once a slot that somebody can actually use is
-# left.  systemd-cryptenroll does refuse to empty a header, but counting
-# slots is not enough here: the key of this one is random, never shown,
-# and gone when the boot ends, so a device left with only that is a
-# device nobody can open
-#
-# Nothing is reported from here, so that this function can be the same
-# in jeos-firstboot-enroll, which has a dialog instead of a terminal.
-# Returns 1 when the slot was kept because nothing else opens the
-# device, and 2 when the wipe itself failed
+# Wipe the slot of the "enrollment-key" token of disk-encryption-tool,
+# only when another slot opens the device.  The type comes from the JSON:
+# cryptenroll shows every unknown token as "other".  Keep it the same as
+# in jeos-firstboot-enroll.  Returns 1 when kept, 2 when the wipe failed
 wipe_enrollment_key()
 {
 	local dev="${1:?}"
@@ -102,15 +67,9 @@ wipe_enrollment_key()
 	local transient=()
 	local rc=0
 
-	# luksDump reads the metadata, so there is no password to give
 	header="$(cryptsetup luksDump --dump-json-metadata "$dev" 2> /dev/null)" || return 2
 
-	# The keyslots the tokens point at ($t) and the keyslots that
-	# exist ($s).  Only the intersection is wiped, as wiping a slot
-	# that is not there is just an error.  cryptsetup on its own does
-	# not produce that: it refuses to import a token naming a missing
-	# slot, and empties the "keyslots" of a token whose slot is
-	# killed.  But this header is written by several tools
+	# The token slots ($t) that exist ($s): other tools can leave stale ones
 	# shellcheck disable=SC2016 # $t and $s are jq variables
 	local q='[.tokens[]? | select(.type == "enrollment-key") | .keyslots[]?] as $t
 		| [.keyslots | keys[]] as $s | '
@@ -119,9 +78,7 @@ wipe_enrollment_key()
 
 	[ "${#transient[@]}" -ne 0 ] || return 0
 
-	# Everything else opens the device: a keyslot with no token is a
-	# passphrase, and one with a token of another type belongs to
-	# whoever enrolled it
+	# Every other slot opens the device: a password or another tool's token
 	usable="$(jq -r "$q"'($s - $t) | length' <<< "$header")" || return 2
 
 	[ "$usable" -gt 0 ] || return 1
@@ -137,27 +94,15 @@ wipe_enrollment_key()
 [ ! -e "/var/lib/YaST2/reconfig_system" ] || exit 0
 have_luks2 || exit 0
 
-# The password that already opens the devices.  disk-encryption-tool
-# leaves the key it generated in %user:cryptenroll, which is also where
-# systemd-cryptenroll and sdbootutil look for it, so normally there is
-# nothing to provide.
-#
-# Neither this one nor the recovery PIN below is exported: an exported
-# secret is in the environment of every child process from here on, and
-# stays readable in /proc/PID/environ for as long as they live.  They
-# are passed as a prefix to the single command that needs them, like
-# the KEY, PW and PIN below
+# disk-encryption-tool leaves its key in %user:cryptenroll, so this is
+# usually empty.  Secrets are never exported, only passed to one command
 current_pw=
 get_credential current_pw "sdbootutil-enroll.current-pw"
 
-# disk-encryption-tool-dracut uses "cryptenroll" for the keyring
-# parameter, if we use a different one we need to move it back to
-# "cryptenroll", to do the enrollment via sdbootutil without
-# requesting a password
+# Without that key or a password nothing can be enrolled
 enroll_keyid="$(keyctl id %user:cryptenroll 2> /dev/null)" || true
 [ -n "$enroll_keyid$current_pw" ] || exit 0
 
-# Proceed with the enrollment
 rk=
 get_credential rk "sdbootutil-enroll.rk"
 
@@ -170,37 +115,28 @@ get_credential tpm2_pin "sdbootutil-enroll.tpm2+pin"
 tpm2=
 get_credential tpm2 "sdbootutil-enroll.tpm2"
 
-# The value of ".fido2" and ".tpm2+fido2" is the PIN of the key, or
-# "1" (or "yes"/"true") for a key without PIN
+# ".fido2" and ".tpm2+fido2": the PIN of the key, or "1" for none
 fido2=
 get_credential fido2 "sdbootutil-enroll.fido2"
 
-# The TPM2 and a FIDO2 key together.  The value of ".tpm2+pin+fido2"
-# is the PIN of the TPM2, and of the key
+# ".tpm2+pin+fido2": one PIN for the TPM2 and the key
 tpm2_fido2=
 get_credential tpm2_fido2 "sdbootutil-enroll.tpm2+fido2"
 
 tpm2_pin_fido2=
 get_credential tpm2_pin_fido2 "sdbootutil-enroll.tpm2+pin+fido2"
 
-# The methods with a TPM2 or a FIDO2 key.  Only one TPM2 method is
-# enrolled, as each one replaces the others
+# Only one TPM2 method is enrolled: each replaces the others
 token_methods="$tpm2_pin$tpm2$fido2$tpm2_fido2$tpm2_pin_fido2"
 
-# The recovery PIN re-authorizes the pcrlock NVIndex when the
-# prediction stops matching the system.  Without one systemd-pcrlock
-# generates it, and it is only shown in the issue file.  Every method
-# gets it, not only the TPM2 ones: any of them can rebuild the initrd,
-# and sdbootutil regenerates the predictions when that happens
+# Every method gets the recovery PIN: any of them can rebuild the
+# initrd, and then the predictions are made again
 recovery_pin=
 get_credential recovery_pin "sdbootutil-enroll.recovery-pin"
 
-# Without a single credential nothing was requested.  But a device that
-# still has the keyslot of disk-encryption-tool is opened only by a key
-# that nobody saw, and its initrd does not know about /etc/crypttab, so
-# the next boot waits forever for the root device.  Enroll a recovery
-# key as if it was requested: it is shown in the issue file, and the
-# initrd is regenerated
+# Nothing requested, but a device still has the slot of
+# disk-encryption-tool, whose key nobody saw.  Enroll a recovery key: it
+# is shown, and the new initrd knows the crypttab
 if [ -z "$rk$pw$token_methods" ]; then
 	while read -r dev; do
 		cryptsetup luksDump --dump-json-metadata "$dev" 2> /dev/null \
@@ -211,35 +147,24 @@ if [ -z "$rk$pw$token_methods" ]; then
 	echo "No enrollment method requested. Enrolling a recovery key" >&2
 fi
 
-# A method that fails must not be mistaken for one that worked: the
-# keyslot that disk-encryption-tool left behind is wiped at the end of
-# this script, and it is the last one that still opens the device
+# A failure keeps the slot of disk-encryption-tool, the last way in
 error=0
 
 [ -z "$rk" ] || {
 	echo "Enrolling recovery key"
-	# Note that if --no-reuse-initrd is used, then a new initrd
-	# will be created and will break the measurement of the
-	# initial components if later the TPM2 enrollment is called
+	# A new initrd breaks the initial components of a later TPM2 enrollment
 	extra=
 	if [ -z "$token_methods" ]; then
 		extra="--no-reuse-initrd"
 	fi
-	# Like ".pw" and ".tpm2+pin", this credential can carry the
-	# secret itself.  A plain "1" (or "yes"/"true") only requests the
-	# method, and then systemd generates a random recovery key
+	# "1" asks systemd for a random key.  Any other value is the key
 	key=
 	case "$rk" in
 		1|yes|true) ;;
 		*) key="$rk" ;;
 	esac
-	# A failure leaves no key in the output, so the issue file would
-	# be empty.  With more than one device it can instead hold the
-	# key of the devices that were enrolled before the one that
-	# failed, which is worse: it announces a recovery key for a
-	# machine that cannot use it to boot
-	# Nothing is printed when the key was provided, and there is no
-	# point in announcing a secret that the deployment already knows
+	# A failed run could publish the keys of only some devices.  A given
+	# key is not shown
 	if recovery_key="$(CURRENT_PW="$current_pw" RECOVERY_PIN="$recovery_pin" \
 			   KEY="$key" sdbootutil enroll --method=recovery-key "$extra")"; then
 		[ -z "$recovery_key" ] || write_issue_file "$recovery_key"
@@ -251,9 +176,7 @@ error=0
 
 [ -z "$pw" ] || {
 	echo "Enrolling password"
-	# Note that if --no-reuse-initrd is used, then a new initrd
-	# will be created and will break the measurement of the
-	# initial components if later the TPM2 enrollment is called
+	# A new initrd breaks the initial components of a later TPM2 enrollment
 	extra=
 	if [ -z "$token_methods" ]; then
 		extra="--no-reuse-initrd"
@@ -296,20 +219,14 @@ fi
 	}
 }
 
-# Clean the enrollment key that disk-encryption-tool created
-#
-# This is the point of no return: that slot is what still opens the
-# device, so it is removed only once there is something else that can
-# open it.  Exiting non-zero also makes the failure visible, as
-# sdbootutil-enroll.service is the only trace that this ran
+# The point of no return: that slot still opens the device.  Exit 1, so
+# the service shows the failure
 [ "$error" -eq 0 ] || {
 	echo "Keeping the enrollment key, as some enrollment failed" >&2
 	exit 1
 }
 
-# The enrollments reported success, but that is what they think they
-# did.  The header is what decides, and it is read per device: a device
-# that "sdbootutil enroll" never reached still lists here
+# The header decides, per device, also for a device enroll never reached
 while read -r dev; do
 	wipe_enrollment_key "$dev"
 	case "$?" in
