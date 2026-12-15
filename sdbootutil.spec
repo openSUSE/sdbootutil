@@ -201,6 +201,7 @@ install -D -m 644 %{name}-update-predictions.service \
 	%{buildroot}%{_unitdir}/%{name}-update-predictions.service
 install -D -m 644 %{name}-sync-mok.service \
 	%{buildroot}%{_unitdir}/%{name}-sync-mok.service
+install -D -m 755 sdbootutil-pcrlock-generator.sh %{buildroot}%{_systemdgeneratordir}/sdbootutil-pcrlock-generator
 
 # fwupd unlocks the firmware measurements through systemd-pcrlock
 install -D -m 644 pcrlock-socket-override.conf \
@@ -317,6 +318,7 @@ tests/unit || test $? = 77
 %{_mandir}/man8/%{name}.8%{?ext_man}
 %{_unitdir}/%{name}-update-predictions.service
 %{_unitdir}/%{name}-sync-mok.service
+%{_systemdgeneratordir}/sdbootutil-pcrlock-generator
 %dir %{_unitdir}/systemd-pcrlock.socket.d
 %{_unitdir}/systemd-pcrlock.socket.d/sdbootutil-override.conf
 %dir %{_unitdir}/systemd-pcrlock@.service.d

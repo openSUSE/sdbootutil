@@ -398,7 +398,9 @@ The variables of _/etc/sysconfig/bootloader_ are ignored here.
 
 _/etc/crypttab_::
 The encrypted devices.  A device with the option *x-sdbootutil.ignore*
-is left alone.
+is left alone.  A TPM2 device opened after the initrd waits for _/var_,
+which has the TPM2 policy.  It does not wait when _/var_ is on a device
+opened that late too.
 
 _/etc/kernel/cmdline_::
 The kernel command line of the boot entries.  If it is missing,
