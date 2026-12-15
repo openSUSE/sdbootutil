@@ -2,38 +2,21 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
 #
-# Unit tests for the library half of sdbootutil.  They cover how the
-# secrets are routed: which source wins, what goes to the keyring, and
-# which warnings are printed.  They also cover the entry names that the
-# boot loaders spell differently, the versions that the status report
-# compares, `grubenv`, the entries that may be removed to make room in
-# the ESP, and the files of the ESP that may reach a TPM2 policy.
+# Unit tests for the library half of sdbootutil: the secrets, entry
+# names, versions, grubenv, ESP space and ESP files, the PCR 15 binding.
 #
-# The tool takes these decisions *before* it writes anything to the
-# TPM2.  So the tests need no TPM2, and no guest either.  A scratch
-# LUKS2 container on a loop device answers `cryptsetup` and
-# `systemd-cryptenroll` exactly like a real root device does.  The
-# pcrlock NVIndex cannot be tested here: authorizing with the old PIN,
-# and the "not needed, so not validated" skip.  That needs a real TPM2,
-# and it destroys the enrollment of the machine it runs on.  So it
-# belongs to a guest, not to this file.
-#
-# `tests/run` drives the boot and FDE state of a whole guest.  It never
-# writes outside a copy of the ESP.  This file is the opposite: it
-# writes LUKS2 headers, but only the ones that it made itself.
+# sdbootutil decides these before it writes to the TPM2, so no TPM2 is
+# needed.  A scratch LUKS2 on a loop device answers like a real root.
+# The pcrlock NVIndex PIN needs a real TPM2 and destroys its enrollment,
+# so it belongs to a guest.
 #
 # Usage:
 #   tests/unit [-h]
 #
-# As root, all the cases run, in a mount namespace and with a loop
-# device.  Without root, the cases that need a mount, a loop device or
-# root itself are skipped.
+# Without root, the cases that need a mount or a loop device are skipped.
 #
-# The tests use the real keyring entries, because the names are in the
-# code.  So the tests refuse to start when one of these entries is
-# already there.  The entry can hold a secret that an installer or an
-# interrupted enrollment left behind, and the tests must not overwrite
-# it.
+# The tests use the real keyring entries, and refuse to start when one
+# exists: it can hold a secret that an installer left behind.
 
 set -e
 shopt -s nullglob
@@ -43,13 +26,10 @@ PATH="$PATH:/usr/sbin"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 top="$(dirname "$here")"
 
-# The password of the scratch container, and the credential that
-# authorizes every enrollment below
+# The password of the scratch container; it authorizes every enrollment
 BOOTSTRAP="bootstrap-password"
 
-# The keyring entries that sdbootutil reads or writes.  They are purged
-# between cases, so that a case does not inherit what the case before
-# it left
+# Purged between cases, so a case does not inherit the keys of the one before
 KEYS=(cryptenroll sdbootutil sdbootutil-key sdbootutil-pw sdbootutil-pin
       sdbootutil-recovery-pin sdbootutil-tpm2-pin sdbootutil-mok-pw
       sdbootutil-fido2-pin fido2-pin)
@@ -74,8 +54,7 @@ die()
 	exit 1
 }
 
-# Without root there is no loop device and no mount.  The LUKS2 header
-# goes to a plain file, and the cases that mount are skipped
+# Without root, the LUKS2 header is a plain file and the cases that mount are skipped
 as_root=
 [ "$(id -u)" != 0 ] || as_root=1
 for cmd in cryptsetup systemd-cryptenroll keyctl jq ${as_root:+losetup}; do
@@ -93,19 +72,14 @@ for key in "${KEYS[@]}"; do
 		die "%user:$key is in the keyring. Purge it first: keyctl purge user $key"
 done
 
-# The PCR 15 cases read and write fixed paths of the host (/etc/crypttab,
-# /var/lib/sdbootutil, /var/lib/pcrlock.d, the measurement log).  They
-# put scratch mounts over these paths.  So everything runs in a mount
-# namespace of its own, and nothing reaches the host
+# The PCR 15 cases mount scratch dirs over host paths (/etc/crypttab,
+# /var/lib/...), so everything runs in a mount namespace of its own
 if [ -n "$as_root" ] && [ -z "${SDBOOTUTIL_UNIT_NS:-}" ]; then
 	command -v unshare > /dev/null || skip "unshare is not installed"
 	exec env SDBOOTUTIL_UNIT_NS=1 unshare --mount --propagation private "${BASH_SOURCE[0]}" "$@"
 fi
 
-# The library half of sdbootutil.  Everything below the "main" marker
-# is the command dispatcher, and it would run when sourced.  Everything
-# above the marker is definitions.  The marker is already there for the
-# completion data
+# Below the "main" marker is the dispatcher, which would run when sourced
 lib=
 dev=
 workdir="$(mktemp -d -t sdbootutil-unit.XXXXXX)"
@@ -138,10 +112,8 @@ extract_lib()
 	( . "$lib" ) || die "the library half of sdbootutil does not source cleanly"
 }
 
-# A fresh LUKS2 header for every case, so that the slots of one case do
-# not reach the next.  pbkdf2 with the lowest iteration count keeps a
-# format under a tenth of a second.  No test here measures the key
-# derivation
+# A fresh header per case, so slots do not leak.  pbkdf2 at the lowest
+# count keeps a format under 0.1 s
 format_device()
 {
 	cryptsetup luksFormat --type luks2 --batch-mode \
@@ -164,9 +136,8 @@ needs_ask_password()
 
 ####### the assertions #######
 #
-# They report a failure and continue.  So one case shows all its
-# mistakes, not only the first one.  `case_failed` is a plain variable,
-# because every case runs in its own subshell
+# They report and continue, so a case shows all its mistakes.  A plain
+# variable is enough, as every case runs in its own subshell
 
 fail()
 {
@@ -187,9 +158,7 @@ says()
 	esac
 }
 
-# The content of the section NAME of the PE file FILE.  It does not
-# write to /dev/stdout.  This is because objcopy renames a new file
-# over its output
+# objcopy renames a new file over its output, so it cannot write to /dev/stdout
 pe_section_text()
 {
 	objcopy -O binary --only-section="$2" "$1" "$workdir/section"
@@ -226,8 +195,7 @@ opens()
 		fail "$2: the value does not open the device"
 }
 
-# Run "$@" with the trace of --start-trace-code going to $workdir/trace,
-# as sdbootutil does it: `set -x` on a separate descriptor
+# Run "$@" with the --start-trace-code trace in $workdir/trace, on its own descriptor
 traced()
 {
 	local fd
@@ -253,31 +221,25 @@ not_traced()
 	done
 }
 
-# Source the library with the environment that the case set.  Then turn
-# off the `set -e` that sdbootutil turns on.  This is because an
-# assertion must be able to fail without ending the case
+# Turn off the `set -e` of sdbootutil, so a failed assertion does not end the case
 load()
 {
 	# shellcheck source=/dev/null
 	. "$lib"
 	set +e
-	# `grubenv_set` and the installers record the files here, never in
-	# the file of the host
+	# The installers record the files here, never in the file of the host
 	# shellcheck disable=SC2034  # read by the sourced library
 	esp_files="$workdir/esp-files"
 	# A case never sees a key change of the host
 	# shellcheck disable=SC2034  # read by the sourced library
 	secureboot_certificate_next="$workdir/no-next.pem"
-	# A case never enables or disables a unit of the host.  The cases that
-	# look at the calls define their own
+	# A case never enables or disables a unit of the host
 	# shellcheck disable=SC2329  # called by the sourced library
 	systemctl() { :; }
 }
 
-# An empty tmpfs over "dir", for the cases that use a fixed path of the
-# host.  Only our own tmpfs is emptied.  This is because "dir" can be a
-# mount point of the host (/.snapshots is one), and its files are not
-# ours
+# An empty tmpfs over "dir".  Only our own tmpfs is emptied: "dir" can be
+# a mount point of the host (/.snapshots), and its files are not ours
 scratch_dir()
 {
 	local dir="$1"
@@ -291,8 +253,7 @@ scratch_dir()
 
 ####### the cases #######
 #
-# `get_device_password`: every source of a *current* password.  Also
-# the rule that a candidate is validated before it is used
+# `get_device_password`: every source of a current password, validated before use
 
 t_gdp_current_pw()
 {
@@ -320,9 +281,7 @@ t_gdp_pw()
 	is "returned" "$BOOTSTRAP" "$device_pw"
 }
 
-# The recovery PIN is the recovery key while the two are linked.  So
-# the variable RECOVERY_PIN must unlock exactly like the keyring entry
-# in the next case
+# RECOVERY_PIN unlocks like the keyring entry while the recovery key is the PIN
 t_gdp_recovery_pin()
 {
 	RECOVERY_PIN="$BOOTSTRAP" load
@@ -340,8 +299,7 @@ t_gdp_keyring_recovery_pin()
 	is "returned" "$BOOTSTRAP" "$device_pw"
 }
 
-# %user:sdbootutil holds "any secret".  The name is deprecated, but the
-# entry is still a candidate.  It is validated like the others
+# The deprecated %user:sdbootutil entry is still a candidate, and validated
 t_gdp_keyring_deprecated()
 {
 	load
@@ -357,8 +315,7 @@ t_gdp_all_wrong()
 
 	get_device_password "$dev"
 	is "returned" "" "$device_pw"
-	# A wrong candidate must not replace a good entry.  So nothing is
-	# written when no candidate is valid
+	# A wrong candidate must not replace a good entry
 	no_key cryptenroll
 }
 
@@ -385,16 +342,14 @@ t_erk_key_env()
 	out="$(enroll_recovery_key "$dev" 2>&1)"
 
 	opens "the-recovery-key" "enrolled key"
-	# There is no PIN anywhere, so this key becomes the PIN.  The user
-	# has a single secret
+	# No PIN anywhere, so this key becomes the PIN
 	key_is sdbootutil-recovery-pin "the-recovery-key"
 	says_not "output" "$out" "are now different"
 	# The key never goes through a file
 	is "key files" "" "$(ls -A "$TMPDIR")"
 }
 
-# No key was given.  systemd-cryptenroll generates the key.  The key is
-# printed, and it is also published as the recovery PIN
+# A key that systemd-cryptenroll generates is printed and published as the recovery PIN
 t_erk_generated()
 {
 	CURRENT_PW="$BOOTSTRAP" load
@@ -409,10 +364,7 @@ t_erk_generated()
 	key_is sdbootutil-recovery-pin "$key"
 }
 
-# With an escrow certificate, the device gets its own random key.  It is
-# not printed and not published as the recovery PIN.  The escrow record
-# has the LUKS2 UUID and the key slot in clear, and the key only in the
-# payload, that the escrow key decrypts
+# With escrow, the key is random, not printed, not the PIN, and only in the record payload
 # shellcheck disable=SC2034  # read by the sourced library
 t_erk_escrow()
 {
@@ -437,8 +389,7 @@ t_erk_escrow()
 	return 0
 }
 
-# The escrow record cannot be written.  Then the new recovery key is
-# removed again: nobody could get it
+# A recovery key that cannot be escrowed is removed again
 # shellcheck disable=SC2034  # read by the sourced library
 t_erk_escrow_fails()
 {
@@ -457,9 +408,7 @@ t_erk_escrow_fails()
 	return 0
 }
 
-# `status_escrow` reports the certificates and what is escrowed, and
-# warns about a recovery key without a record, a key escrowed only to
-# certificates that are gone, and a failed upload
+# `status_escrow` reports the certificates and warns about keys not safely escrowed
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_status_escrow()
 {
@@ -500,8 +449,7 @@ t_status_escrow()
 	return 0
 }
 
-# `recovery_key_escrowed` tells an escrowed recovery key (made for this
-# device, never the recovery PIN) by an escrow record of its LUKS2 UUID
+# `recovery_key_escrowed` finds an escrowed key by the escrow record of its LUKS2 UUID
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_recovery_key_escrowed()
 {
@@ -518,9 +466,7 @@ t_recovery_key_escrowed()
 	return 0
 }
 
-# A recovery PIN is given, and there is no recovery key yet.  So the
-# enrolled key is the PIN, and the user still has one secret.  The
-# entry that holds the PIN is not rewritten
+# A given recovery PIN with no recovery key yet is enrolled as the key, and its entry is kept
 t_erk_recovery_pin_env()
 {
 	needs_ask_password
@@ -532,9 +478,7 @@ t_erk_recovery_pin_env()
 	says_not "output" "$out" "are now different"
 }
 
-# The key and the PIN are both given, and they are different.  The key
-# is enrolled.  The PIN is left alone, because it cannot be replaced.
-# The difference is reported
+# A key that differs from the given PIN is enrolled, the PIN is kept, and this is reported
 t_erk_diverging()
 {
 	needs_ask_password
@@ -547,11 +491,7 @@ t_erk_diverging()
 	no_key sdbootutil-recovery-pin
 }
 
-# A PIN already seals an NVIndex, and the PIN is not known here.  So
-# this key is not the PIN, and it is not published as the recovery
-# PIN.  No policy update could use it.  `status` would then report a
-# PIN that is not there (github issue 250).  The TPM2 slot is faked,
-# because the answer must not depend on having a TPM2
+# A key is not published as the PIN when an unknown PIN seals the NVIndex (github issue 250)
 t_erk_unreachable_pin()
 {
 	needs_ask_password
@@ -573,9 +513,7 @@ t_erk_unreachable_pin()
 	no_key sdbootutil-recovery-pin
 }
 
-# All the devices share one NVIndex.  A TPM2 slot in another device
-# means that a PIN already seals the NVIndex.  A policy file means the
-# same.  In both cases this key is not the PIN
+# A TPM2 slot in another device, or a policy file, means the key is not the PIN
 t_erk_shared_nvindex()
 {
 	CURRENT_PW="$BOOTSTRAP" KEY="the-recovery-key" load
@@ -620,8 +558,7 @@ t_erk_change_fails()
 	is "no slot of an unknown key" "" "$(systemd-cryptenroll "$dev" | grep recovery)"
 }
 
-# A new recovery key replaces the old one only after the new key opens
-# the device
+# A new recovery key replaces the old one only after it opens the device
 t_erk_replace()
 {
 	CURRENT_PW="$BOOTSTRAP" KEY="the-old-key" load
@@ -649,9 +586,7 @@ t_erk_replace()
 	is "one recovery slot" 1 "$(systemd-cryptenroll "$dev" | grep -c recovery)"
 }
 
-# A TPM2 slot bound to PCR 15 in the initrd cannot authorize a new slot
-# on the running system.  So `can_unlock` does not use it.  A slot
-# bound to PCR 15 after the initrd can authorize, and it is used
+# `can_unlock` uses a slot bound to PCR 15 after the initrd, never one bound in the initrd
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_can_unlock_bound()
 {
@@ -675,8 +610,7 @@ t_can_unlock_bound()
 	return 0
 }
 
-# `get_top_entry_id` prints only the id of the top entry.  This is also
-# true when it must install the kernels first
+# `get_top_entry_id` prints only the id, also when it installs the kernels first
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_top_entry_install()
 {
@@ -693,8 +627,7 @@ t_top_entry_install()
 	return 0
 }
 
-# The anchor is the first encrypted device behind the root file system.
-# This is also true when --devices names only some of the devices
+# The anchor is the first encrypted device behind the root, also with a partial --devices
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_measure_anchor_devices()
 {
@@ -717,8 +650,7 @@ t_measure_anchor_devices()
 	return 0
 }
 
-# `get_top_entry_id` does not install every kernel when bootctl fails.
-# This is because a failed bootctl does not mean an empty ESP
+# `get_top_entry_id` does not install every kernel when bootctl fails
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_top_entry_bootctl_fails()
 {
@@ -733,8 +665,7 @@ t_top_entry_bootctl_fails()
 	return 0
 }
 
-# `entry_snapshot` finds the entry when the id has no ".conf", as
-# grub2-bls writes it.  It also finds it when the id has a boot counter
+# `entry_snapshot` finds an id without ".conf" (grub2-bls) or with a boot counter
 t_entry_snapshot_id()
 {
 	load
@@ -746,9 +677,7 @@ t_entry_snapshot_id()
 	return 0
 }
 
-# `update_entry_conf` writes the options in one line.  This works when
-# the options have "&" or "|", and when the entry had more than one
-# options line.  The new entry is recorded
+# `update_entry_conf` writes one options line, also with "&", "|" or several old lines
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_update_entry_conf()
 {
@@ -764,9 +693,7 @@ t_update_entry_conf()
 	return 0
 }
 
-# `update_entry` and `update_all_entries` install the kernel again for
-# a UKI.  This is because the options of a UKI are in the addon of its
-# entry.  They do it only when the UKIs are selected
+# `update_entry` reinstalls the kernel of a UKI entry, only when the UKIs are selected
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_update_entry_uki()
 {
@@ -797,10 +724,7 @@ t_update_entry_uki()
 	return 0
 }
 
-# `rewrite_old_entry_versions` writes "N_" instead of "N@" in the
-# version of the entries of this system.  It records these entries, and
-# asks for new predictions.  Other lines, other entries and the entries
-# of other systems stay unchanged
+# `rewrite_old_entry_versions` changes "N@" to "N_" only in the entries of this system
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_rewrite_old_entry_versions()
 {
@@ -828,8 +752,7 @@ t_rewrite_old_entry_versions()
 	return 0
 }
 
-# `remove_kernel` changes the default entry only when it removed the
-# default entry
+# `remove_kernel` changes the default only when it removed the default entry
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_remove_kernel_default()
 {
@@ -849,10 +772,7 @@ t_remove_kernel_default()
 	return 0
 }
 
-# `unlink_other_entries` removes the entries of the kernel that were
-# not just written.  These are entries of another kind, or of a variant
-# that is gone.  It does not remove the booted entry.  The default moves
-# to the first kept entry
+# `unlink_other_entries` removes stale entries of the kernel, keeps the booted one, moves the default
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_unlink_other_entries()
 {
@@ -898,11 +818,8 @@ t_unlink_other_entries()
 	return 0
 }
 
-# `entry_key`: the spellings that a boot loader can leave in
-# "LoaderEntrySelected".  All are reduced to the ID that `bootctl`
-# reports.  systemd-boot writes that ID as it is.  grub2-bls drops the
-# ".conf" suffix and keeps the boot counter.  This is because grub2-bls
-# records the name before "systemd-bless-boot" renames the file
+# `entry_key`: grub2-bls drops ".conf" and keeps the boot counter, as it
+# records the name before systemd-bless-boot renames the file
 
 t_ek_systemd_boot()
 {
@@ -937,15 +854,12 @@ t_ek_not_a_counter()
 {
 	load
 
-	# Only "+" followed by digits is a counter.  So an entry token
-	# with a "+" keeps it
+	# Only "+" followed by digits is a counter
 	is "a + in the name" "my+entry-1" "$(entry_key "my+entry-1.conf")"
 	is "nothing to reduce" "" "$(entry_key "")"
 }
 
-# `status_version_text`: the three answers that the report can give
-# about a binary in the ESP.  They are the same answers that
-# `bootloader_needs_update` gives
+# `status_version_text`: the same three answers as `bootloader_needs_update`
 
 t_svr_current()
 {
@@ -968,8 +882,7 @@ t_svr_newer()
 	is "text" "newer than the 261.2 of the system" "$(status_version_text 262 261.2)"
 }
 
-# The shim reports a major.minor version that does not change between
-# builds.  So the modification time appended to the version decides
+# The modification time decides between shim builds with the same major.minor
 t_svr_shim_mtime()
 {
 	load
@@ -985,8 +898,7 @@ t_svr_no_system()
 	is "text" "the version of the system cannot be read" "$(status_version_text 16.1-202506170714 "")"
 }
 
-# `grubenv_set`: GRUB2 reads a block of exactly 1024 bytes.  So the
-# padding must always give this size
+# `grubenv_set`: GRUB2 reads exactly 1024 bytes, so the padding must give that size
 
 t_grubenv_size()
 {
@@ -1004,8 +916,7 @@ t_grubenv_size()
 	is "timeout" 5 "$(grubenv_get timeout)"
 }
 
-# A block that the variables already fill needs no padding at all.
-# Before, one byte of padding was written anyway in this case
+# A block that the variables already fill gets no padding
 t_grubenv_full()
 {
 	load
@@ -1020,9 +931,8 @@ t_grubenv_full()
 	is "size" 1024 "$(stat -c %s "$workdir/grubenv")"
 }
 
-# The default entry and the timeout of grub2-bls.  Since GRUB2 2.13
-# they go to the EFI variables of BLI.  Before, or without the
-# variables, they go to `grubenv`.  Never to loader.conf
+# The default entry and timeout of grub2-bls: BLI EFI variables since
+# GRUB2 2.13, else `grubenv`, never loader.conf
 
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 grub2_bls_setup()
@@ -1160,9 +1070,8 @@ t_grub2_bls_get_timeout()
 	is "--no-variables" 3 "$(get_timeout_grub2_bls)"
 }
 
-# The same for systemd-boot.  The fallback is loader.conf.  With the
-# "preferred" feature, the entry is the preferred one, and the default
-# one is removed
+# The same for systemd-boot: the fallback is loader.conf.  With
+# "preferred", the entry is the preferred one and the default is removed
 
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 sdboot_setup()
@@ -1473,8 +1382,7 @@ t_bootloader_update()
 	return 0
 }
 
-# The pcrlock helpers of grub2-bls record what they lock, and each
-# record says which file it came from
+# The grub2-bls pcrlock helpers record each locked file and its source
 # shellcheck disable=SC2329  # called by the sourced library
 grub2_bls_pcrlock_stubs()
 {
@@ -1612,22 +1520,17 @@ t_pcrlock_grub2_bls()
 	says "2.12 drive in 710" "$(paste -sd '|' "$workdir/locks")" "710 initrd-1|BOOT_IMAGE=(hd3,gpt1)/t/linux o=1|1"
 }
 
-# `removable_entries`: the entries that `make_free_space` may unlink
-# when the ESP is short of space.  A new snapshot reuses the initrd of
-# an entry of its parent (github issue 449).  Unlinking that entry would
-# free the initrd that the new entry is about to use
+# `removable_entries`: a new snapshot reuses the initrd of a parent
+# entry, so that entry is never unlinked (github issue 449)
 
-# The ESP of a Tumbleweed where snapshot 11 is being created from
-# snapshot 10.  Snapshot 10 is the default, and it has two kernels.
-# Snapshot 5 is a leftover
+# Snapshot 11 is created from the default 10 (two kernels); 5 is a leftover
 removable_setup()
 {
 	load
 	# shellcheck disable=SC2034  # read by the sourced library
 	have_snapshots=1 root_snapshot=10 entryfile="$workdir/entries.json"
 
-	# The stubs for what reads the system: bootctl, and the snapper
-	# database
+	# Stubs for bootctl and the snapper database
 	# shellcheck disable=SC2329  # both are called by the sourced library
 	update_entries_for_this_system() { :; }
 	# shellcheck disable=SC2329
@@ -1649,8 +1552,7 @@ t_re_order()
 {
 	removable_setup
 
-	# The leftover comes first.  The default snapshot is the last
-	# resort.  The default entry is never a candidate
+	# The leftover first, the default snapshot last, the default entry never
 	is "candidates" \
 	   "opensuse-tumbleweed-6.1.0-1-default-5.conf opensuse-tumbleweed-6.1.0-1-default-10.conf" \
 	   "$(removable_entries 11 | paste -sd' ')"
@@ -1666,8 +1568,7 @@ t_re_reused()
 	   "$(removable_entries 11 | paste -sd' ')"
 }
 
-# `pending_kernel_size`: a kernel that is already in the ESP is reused.
-# So it needs no space
+# `pending_kernel_size` counts no space for a kernel already in the ESP
 t_pks_reused()
 {
 	load
@@ -1677,18 +1578,12 @@ t_pks_reused()
 	is "a 4K kernel" 5 "$(pending_kernel_size "$workdir/linux")"
 }
 
-# `kernel_cmdline_files` and `create_boot_options`: the kernel command
-# line of an entry.  The drop-ins follow the UAPI configuration files
-# specification.  A drop-in in "/etc" replaces the one with the same
-# name in "/usr/lib".  An empty drop-in, or a symlink to "/dev/null",
-# masks it.  All the drop-ins are sorted by name, wherever they are.
-# The whole command line comes from one system.  This is the snapshot
-# of the entry, or the running system when the snapshot configures
-# nothing
+# `kernel_cmdline_files` and `create_boot_options` follow the UAPI config
+# files spec: /etc replaces /usr/lib, empty or /dev/null masks, sorted by
+# name.  The whole line comes from one system: the snapshot, else the host
 
-# Set up empty scratch copies of the configuration of the running
-# system.  Also a "/proc/cmdline" with the content of "$1", and an
-# empty snapshot in "$root".  As a subvolume, the snapshot is "@$root"
+# Empty scratch copies of the host configuration, /proc/cmdline from "$1",
+# and an empty snapshot "$root" (subvolume "@$root")
 cmdline_setup()
 {
 	load
@@ -1699,8 +1594,7 @@ cmdline_setup()
 		mkdir "$d/cmdline.d"
 	done
 
-	# The file is rewritten in place.  So the bind mount of an earlier
-	# case sees the new content
+	# Rewritten in place, so a bind mount of an earlier case sees the new content
 	echo "${1:-BOOT_IMAGE=/vmlinuz quiet}" > "$workdir/proc-cmdline"
 	grep -q ' /proc/cmdline ' /proc/self/mountinfo || \
 		mount --bind "$workdir/proc-cmdline" /proc/cmdline
@@ -1720,11 +1614,8 @@ cmdline_setup()
 	foreign_system() { return 1; }
 }
 
-# Run a function of sdbootutil under `set -e`, like sdbootutil does.
-# It needs a shell of its own.  This is because every case is called in
-# a `||` list, and there bash ignores `set -e`, even when it is set
-# again inside.  The new shell gets the functions of the case (also the
-# stubs), and the variables named in "strict_vars"
+# Run a function under `set -e`, in a shell of its own: every case runs in
+# a `||` list, where bash ignores `set -e`.  It gets the case functions and "strict_vars"
 strict()
 {
 	# shellcheck disable=SC2086  # a list of names
@@ -1733,15 +1624,13 @@ strict()
 	"$BASH" -c '. "$1"; . "$2"; shift 2; "$@"' _ "$lib" "$workdir/strict.sh" "$@"
 }
 
-# The files of the command line of "subvol", in one line.  "$root" is
-# written as "S"
+# The command line files of "subvol" in one line, "$root" written as "S"
 cmdline_files()
 {
 	strict kernel_cmdline_files "$1" | sed "s|^$root/|S/|" | paste -sd' '
 }
 
-# The drop-ins that packages ship are next to "/usr/lib/kernel/cmdline"
-# (github issue 467).  An empty drop-in in "/etc" masks them
+# Package drop-ins next to /usr/lib/kernel/cmdline are read, an empty /etc one masks (github issue 467)
 t_kcf_dropins()
 {
 	cmdline_setup
@@ -1797,8 +1686,7 @@ t_kcf_mask_symlink()
 	is "files" "S/usr/lib/kernel/cmdline.d/20-b.conf" "$(cmdline_files "@$root")"
 }
 
-# An empty "/etc/kernel/cmdline" masks the one in "/usr/lib".  It also
-# masks "/proc/cmdline".  The drop-ins are still read
+# An empty /etc/kernel/cmdline masks /usr/lib and /proc/cmdline, but not the drop-ins
 t_kcf_mask_base()
 {
 	cmdline_setup
@@ -1813,8 +1701,7 @@ t_kcf_mask_base()
 	is "vendor base" "/usr/lib/kernel/cmdline /usr/lib/kernel/cmdline.d/10-a.conf" "$(cmdline_files "")"
 }
 
-# Directories and hidden files are not drop-ins.  The files that rpm
-# and the editors leave behind are not drop-ins either
+# Directories, hidden files, and rpm or editor leftovers are not drop-ins
 t_kcf_not_dropins()
 {
 	cmdline_setup
@@ -1835,9 +1722,7 @@ t_kcf_not_dropins()
 	is "running" "/etc/kernel/cmdline" "$(cmdline_files "@$root")"
 }
 
-# A snapshot that has a configuration uses only its own files.  The
-# files of the running system are not added.  They also do not mask the
-# files of the snapshot (github issue 483)
+# A configured snapshot uses only its own files (github issue 483)
 t_kcf_same_name()
 {
 	cmdline_setup
@@ -1859,8 +1744,7 @@ t_kcf_same_name()
 	   "$(cmdline_files "@$root")"
 }
 
-# A snapshot without any configuration takes the whole configuration of
-# the running system.  This includes its masks
+# A snapshot without configuration takes the whole one of the running system, masks included
 t_kcf_fallback()
 {
 	cmdline_setup
@@ -1874,9 +1758,7 @@ t_kcf_fallback()
 	   "$(cmdline_files "@$workdir/missing")"
 }
 
-# A snapshot with drop-ins and no base file has a configuration.  So
-# the base file of the running system is not used, and "/proc/cmdline"
-# is not used either
+# A snapshot with drop-ins and no base file uses neither the host base nor /proc/cmdline
 t_kcf_no_base()
 {
 	cmdline_setup
@@ -1886,9 +1768,7 @@ t_kcf_no_base()
 	is "files" "S/etc/kernel/cmdline.d/10-a.conf" "$(cmdline_files "@$root")"
 }
 
-# "/proc/cmdline" is the last resort of the running system.  It is
-# never used for a foreign system.  Without it, a foreign system with
-# no files has nothing configured
+# /proc/cmdline is the last resort of the running system only
 t_kcf_proc()
 {
 	cmdline_setup
@@ -1904,8 +1784,7 @@ t_kcf_proc()
 	strict kernel_cmdline_files "" > /dev/null && fail "nothing is configured"
 }
 
-# The snapshot that is running is "/".  So "/proc/cmdline" is its last
-# resort too.  Its files are read only once (github issue 411)
+# The running snapshot falls back to /proc/cmdline and reads its files once (github issue 411)
 t_kcf_running()
 {
 	cmdline_setup
@@ -1931,9 +1810,7 @@ t_kcf_prefix()
 	is "files" "S/etc/kernel/cmdline" "$(cmdline_files "@root$root")"
 }
 
-# A drop-in only extends a command line.  So drop-ins without a base
-# file are not a configured command line.  They are still listed
-# (github issue 489)
+# Drop-ins without a base file are listed but are not a configured command line (github issue 489)
 t_kcf_dropins_only()
 {
 	cmdline_setup
@@ -1945,23 +1822,18 @@ t_kcf_dropins_only()
 	is "files" "/usr/lib/kernel/cmdline.d/10-a.conf" "$(cmdline_files "")"
 	strict kernel_cmdline_files "" > /dev/null && fail "a drop-in alone is not configured"
 
-	# The same for a snapshot.  The base file of the running system
-	# does not help, because the snapshot keeps its own drop-ins
+	# A snapshot keeps its own drop-ins, so the base file of the host does not help
 	echo "b=1" > "$root/etc/kernel/cmdline.d/20-b.conf"
 	echo "quiet" > /etc/kernel/cmdline
 	strict kernel_cmdline_files "@$root" > /dev/null && fail "a snapshot with drop-ins alone is not configured"
 
 	strict kernel_cmdline_files "" > /dev/null || fail "the base file configures the command line"
-	# An empty base file is a configured command line made only of
-	# the drop-ins
+	# An empty base file is a configured command line of only the drop-ins
 	: > /etc/kernel/cmdline
 	strict kernel_cmdline_files "" > /dev/null || fail "an empty base file configures the command line"
 }
 
-# `install_kernel` skips the kernel while the system is not configured
-# yet.  A vendor drop-in does not make it configured (github issue
-# 489).  "TRANSACTIONAL_UPDATE" stops `install_kernel` just after this
-# check, so nothing is installed in either case
+# `install_kernel` skips a system configured only by a vendor drop-in (github issue 489)
 t_ik_dropins_only()
 {
 	load
@@ -1989,8 +1861,7 @@ t_ik_dropins_only()
 	[[ "$out" == *"Inside transactional-update"* ]] || fail "the base file did not install the kernel: $out"
 }
 
-# Every line counts.  This includes the last line when it does not end
-# in a newline
+# Every line counts, also a last line without a newline
 t_cbo_newline()
 {
 	cmdline_setup
@@ -2020,8 +1891,7 @@ t_cbo_snapshot()
 	is "options" "quiet rootflags=subvol=@$root root=UUID=1" "$(strict create_boot_options "@$root")"
 }
 
-# "/proc/cmdline" already has the drop-ins of the boot.  They are not
-# added twice, and not once more on every boot
+# The drop-ins already in /proc/cmdline are not added again
 t_cbo_proc()
 {
 	cmdline_setup 'BOOT_IMAGE=/vmlinuz root=UUID=0 quiet a=1 dyndbg="file a.c +p" old=1'
@@ -2034,22 +1904,17 @@ t_cbo_proc()
 	echo "dyndbg=\"file\"" > /usr/lib/kernel/cmdline.d/20-dyndbg.conf
 	is "quoted" 'root=UUID=1 quiet dyndbg="file a.c +p" old=1 a=1 dyndbg="file"' "$(strict create_boot_options "")"
 
-	# A value in quotes is one parameter.  What is inside the quotes is
-	# kept
+	# A quoted value is one parameter, kept as is
 	cmdline_setup 'quiet opt="a b c"'
 	echo "b" > /usr/lib/kernel/cmdline.d/10-b.conf
 	is "inside quotes" 'quiet opt="a b c" b root=UUID=1' "$(strict create_boot_options "")"
 }
 
-# `install_extra_entries`: the boot entries that other packages add.  A
-# package adds a file in /usr/lib/sdbootutil/entries.d.  The file names
-# the EFI binary (EFI=) and its boot entry (ENTRY=).  The files of the
-# directory follow the UAPI configuration files specification, like
-# cmdline.d
+# `install_extra_entries`: a package adds a file in
+# /usr/lib/sdbootutil/entries.d (UAPI config files, like cmdline.d)
 
-# Set up a scratch ESP with a kernel entry.  Also a scratch snapshot 5
-# over "/.snapshots", in "$root".  The snapshot has the EFI binary
-# /usr/share/a/a.efi and its boot entry /usr/share/a/a.conf
+# A scratch ESP with a kernel entry, and snapshot 5 over /.snapshots in
+# "$root", with /usr/share/a/a.efi and /usr/share/a/a.conf
 extra_setup()
 {
 	load
@@ -2068,8 +1933,7 @@ extra_setup()
 
 	# shellcheck disable=SC2034  # read by the sourced library
 	have_snapshots=1
-	# Not "@".  This checks that the prefix of the subvolume is not
-	# part of the path
+	# Not "@", to check that the subvolume prefix is not part of the path
 	# shellcheck disable=SC2034  # read by the sourced library
 	subvol_prefix="@root"
 	# shellcheck disable=SC2034  # read by the sourced library
@@ -2103,8 +1967,7 @@ extras()
 	strict install_extra_entries 5 2>&1
 }
 
-# An entries.d file installs the EFI binary and the boot entry.  Both
-# come from the snapshot
+# An entries.d file installs the EFI binary and the entry from the snapshot
 t_iee_install()
 {
 	extra_setup
@@ -2114,8 +1977,7 @@ t_iee_install()
 	is "esp" "EFI/extra/a.efi loader/entries/a.conf loader/entries/linux.conf" "$(esp_state)"
 }
 
-# All these are valid: comments, blank lines, spaces around "=" and the
-# value, an "=" in the value, and a last line without a newline
+# Comments, blank lines, spaces, "=" in the value and no final newline all parse
 t_iee_parse()
 {
 	extra_setup
@@ -2126,8 +1988,7 @@ t_iee_parse()
 	is "esp" "EFI/extra/a=1.efi loader/entries/a.conf loader/entries/linux.conf" "$(esp_state)"
 }
 
-# A line that is not KEY=VALUE is reported and skipped.  The rest of
-# the file is still valid
+# A line that is not KEY=VALUE is reported and skipped
 t_iee_bad_line()
 {
 	extra_setup
@@ -2140,8 +2001,7 @@ t_iee_bad_line()
 	is "esp" "EFI/extra/a.efi loader/entries/linux.conf" "$(esp_state)"
 }
 
-# A file without EFI= installs nothing, and it is reported.  The same
-# happens with a file that names files that are not there
+# A file without EFI=, or naming missing files, installs nothing and is reported
 t_iee_invalid()
 {
 	extra_setup
@@ -2170,8 +2030,7 @@ t_iee_override()
 	is "esp" "EFI/extra/b.efi loader/entries/linux.conf" "$(esp_state)"
 }
 
-# An empty file in /etc, or a symlink to /dev/null, masks the file in
-# /usr/lib.  What the masked file installed is removed
+# An empty or /dev/null file in /etc masks the /usr/lib one and removes what it installed
 t_iee_mask()
 {
 	extra_setup
@@ -2189,8 +2048,7 @@ t_iee_mask()
 	is "symlink" "loader/entries/linux.conf" "$(esp_state)"
 }
 
-# What is not in entries.d anymore is removed from the ESP.  Nothing
-# else is removed: the kernel entries stay
+# Only what left entries.d is removed from the ESP
 t_iee_remove()
 {
 	extra_setup
@@ -2221,8 +2079,7 @@ t_iee_entry_changed()
 	is "dropped" "EFI/extra/a.efi loader/entries/linux.conf" "$(esp_state)"
 }
 
-# Two files cannot install the same name.  The first file, in the order
-# of the names, wins.  It still wins on the next run
+# When two files install the same name, the first by name wins, also on the next run
 t_iee_same_name()
 {
 	extra_setup
@@ -2237,8 +2094,7 @@ t_iee_same_name()
 	is "second run" "a" "$(cat "$esp/EFI/extra/a.efi")"
 }
 
-# A file that changed is copied again.  A file that did not change is
-# left alone
+# Only a changed file is copied again
 t_iee_update()
 {
 	extra_setup
@@ -2255,11 +2111,9 @@ t_iee_update()
 	is "entry unchanged" "1" "$(stat -c %Y "$esp/loader/entries/a.conf")"
 }
 
-# `verify_esp_files`: only the files that sdbootutil installed in the
-# ESP can reach a new TPM2 policy (github issue 465)
+# `verify_esp_files`: only files that sdbootutil installed reach a new TPM2 policy (github issue 465)
 
-# Set up a scratch ESP with an entry, a kernel and an initrd.  The
-# record is in the working directory, not in /var/lib/sdbootutil
+# A scratch ESP; the record is in the working directory, not /var/lib/sdbootutil
 esp_setup()
 {
 	load
@@ -2267,8 +2121,7 @@ esp_setup()
 	esp_files="$workdir/esp-files" esp_root="$workdir/esp" boot_root="$workdir/esp" esp_dst="/EFI/systemd" arg_force=
 	rm -rf "$workdir/esp" "$esp_files"
 	mkdir -p "$workdir/esp/loader/entries" "$workdir/esp/token/7.2.3" /var/lib/pcrlock.d
-	# A refusal puts back the components.  It must never put back the
-	# components of the host
+	# A refusal puts back the components, never the ones of the host
 	scratch_dir /var/lib/pcrlock.d
 	echo "options root=UUID=x" > "$workdir/esp/loader/entries/$ENTRY+3.conf"
 	echo "kernel" > "$workdir/esp/token/7.2.3/linux-1"
@@ -2318,8 +2171,7 @@ t_vef_seed()
 	   "$(esp_file_digest "$workdir/esp/token/7.2.3/initrd-1")"
 }
 
-# The first record also has the UKI and the addons of an entry.
-# Otherwise the next prediction refuses them as foreign files
+# The first record has the UKI and the addons of an entry
 # shellcheck disable=SC2329  # called by the sourced library
 t_vef_seed_uki()
 {
@@ -2367,8 +2219,7 @@ t_vef_modified()
 	verify_esp_files &> /dev/null
 
 	echo "options root=UUID=x quiet" > "$workdir/esp/loader/entries/$ENTRY+3.conf"
-	# The components made from the entry, and the components from
-	# before
+	# The components made from the entry, and the ones from before
 	mkdir -p /var/lib/pcrlock.d/710-c.pcrlock.d "$tmpdir/pcrlock.d/710-c.pcrlock.d"
 	echo "new" > /var/lib/pcrlock.d/710-c.pcrlock.d/cmdline-1.pcrlock
 	echo "old" > "$tmpdir/pcrlock.d/710-c.pcrlock.d/cmdline-1.pcrlock"
@@ -2386,8 +2237,7 @@ t_vef_new_file()
 	esp_track
 	verify_esp_files &> /dev/null
 
-	# A file that sdbootutil installs is accepted.  A file that
-	# appears by other means is refused
+	# A file that sdbootutil installs is accepted, any other is refused
 	echo "initrd 2" > "$tmpdir/initrd"
 	install_with_rollback "$tmpdir/initrd" "$workdir/esp/token/7.2.3/initrd-2" &> /dev/null
 	echo "unknown" > "$workdir/esp/token/7.2.3/initrd-3"
@@ -2419,15 +2269,12 @@ t_vef_force()
 ####### The real `enroll` runs on the loop device, with the TPM2, the
 ####### prediction and the initrds replaced by stubs that record
 
-# The values of PCR 15 that the stubs give.  B is the value after the
-# anchor.  C is the value after the end of the initrd too
+# The PCR 15 values of the stubs: B after the anchor, C also after the initrd
 pcr15_b="$(printf 'b%.0s' {1..64})"
 pcr15_c="$(printf 'c%.0s' {1..64})"
 
-# Set up a TPM2 enrollment of "$dev" with the anchor "$anchor".  The
-# initrd unlocks the devices in "$initrd_crypttab".  "$workdir/log" has
-# the order of the slow steps.  "$workdir/args" has the arguments of
-# the TPM2 enrollment
+# A TPM2 enrollment of "$dev" with anchor "$anchor".  "$workdir/log" has
+# the order of the slow steps, "$workdir/args" the enrollment arguments
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 enroll_setup()
 {
@@ -2472,9 +2319,7 @@ enroll_setup()
 	}
 }
 
-# Run `enroll` in a subshell.  This is because it ends with `err` on
-# failure.  The subshell has the trap of sdbootutil that puts
-# /etc/crypttab back
+# A subshell, as `enroll` ends in `err`; the sdbootutil trap restores /etc/crypttab
 run_enroll()
 {
 	( trap cleanup EXIT; enroll ) > "$workdir/out" 2>&1
@@ -2487,10 +2332,7 @@ crypttab_opts()
 	echo "$opts"
 }
 
-# The anchor measures its volume key.  Its slot is bound to the value
-# of PCR 15 before any measurement.  The changed crypttab rebuilds the
-# initrds.  Only after that does the initrd say which devices it
-# unlocks
+# The anchor measures, binds to PCR 15 zero, and rebuilds the initrds before they are read
 t_enroll_anchor()
 {
 	enroll_setup
@@ -2502,8 +2344,7 @@ t_enroll_anchor()
 	says "no signed policy" "$(cat "$workdir/args")" "--tpm2-public-key="
 }
 
-# A device that is not the anchor does not measure.  When the initrd
-# unlocks it, its slot is bound to PCR 15 after the anchor
+# A device unlocked by the initrd binds to PCR 15 after the anchor
 t_enroll_after_anchor()
 {
 	enroll_setup
@@ -2514,8 +2355,7 @@ t_enroll_after_anchor()
 	says "PCR 15" "$(cat "$workdir/args")" "--tpm2-pcrs=15:sha256=$pcr15_b"
 }
 
-# When the initrd does not unlock the device, its slot is bound to
-# PCR 15 after the initrd
+# A device not unlocked by the initrd binds to PCR 15 after the initrd
 t_enroll_after_initrd()
 {
 	enroll_setup
@@ -2524,8 +2364,7 @@ t_enroll_after_initrd()
 	says "PCR 15" "$(cat "$workdir/args")" "--tpm2-pcrs=15:sha256=$pcr15_c"
 }
 
-# --no-measure-pcr: there is no anchor.  So nothing measures, and no
-# slot is bound to PCR 15
+# --no-measure-pcr has no anchor and binds no slot to PCR 15
 # shellcheck disable=SC2034  # read by the sourced library
 t_enroll_no_measure()
 {
@@ -2537,9 +2376,7 @@ t_enroll_no_measure()
 	is "steps" "install predict" "$(paste -sd ' ' "$workdir/log")"
 }
 
-# Switching to the UKIs writes the entries again before the initrd is
-# read.  This is because the UKI decides which devices are unlocked in
-# the initrd.  The slot adds the signed PCR 11 policy
+# Switching to UKIs writes the entries before the initrd is read, and adds signed PCR 11
 t_enroll_uki_switch()
 {
 	enroll_setup
@@ -2553,27 +2390,21 @@ t_enroll_uki_switch()
 	says "PCR 15" "$(cat "$workdir/args")" "--tpm2-pcrs=15:sha256=$pcr15_b"
 }
 
-# With the UKIs, a device that the initrd does not unlock opens after
-# PCR 15 has the identity of the system.  So its slot has only the
-# pcrlock policy
+# With UKIs, a device opened after the initrd has only the pcrlock policy
 t_enroll_uki_late()
 {
 	enroll_setup
 	echo "cr_test $dev none x-initrd.attach,tpm2-device=auto" > /etc/crypttab
 	UKI=local uki_config=local anchor=/dev/the-anchor
 	run_enroll || fail "enroll failed: $(cat "$workdir/out")"
-	# The entries are checked, because the UKIs must carry the PCR 11
-	# key
+	# The entries are checked, as the UKIs must carry the PCR 11 key
 	is "steps" "install:local initrd predict" "$(paste -sd ' ' "$workdir/log")"
 	says "no signed policy" "$(cat "$workdir/args")" "--tpm2-public-key="
 	says_not "PCR 15" "$(cat "$workdir/args")" "--tpm2-pcrs=15"
 }
 
 
-# The slots are for UKIs only when the UKIs can boot now.  In a chroot
-# there is no key yet.  With Secure Boot, MOK needs the certificate
-# first, and enroll asks for it.  Until then, the entries are for the
-# kernel and the initrd, and a second slot is for the UKIs
+# Before UKIs can boot (chroot, MOK pending), entries stay kernel+initrd and a 2nd slot is for UKIs
 # shellcheck disable=SC2329  # called by the sourced library
 t_enroll_uki_not_yet()
 {
@@ -2604,8 +2435,7 @@ t_enroll_uki_not_yet()
 	is "after MokManager: one slot" 1 "$(grep -c -x -- --tpm2-device=auto "$workdir/args")"
 	says "signed policy" "$(cat "$workdir/args")" "--tpm2-public-key=$workdir/pcr.pem"
 }
-# A failed enrollment puts /etc/crypttab back.  It also builds the
-# initrds again
+# A failed enrollment puts /etc/crypttab back and rebuilds the initrds
 t_enroll_fails()
 {
 	enroll_setup
@@ -2615,15 +2445,13 @@ t_enroll_fails()
 	is "steps" "install initrd predict install" "$(paste -sd ' ' "$workdir/log")"
 }
 
-# A failed switch to the UKIs writes the entries of the old mode again.
-# This is because the slots that are still there are for that mode
+# A failed switch to UKIs writes the entries of the old mode again
 t_enroll_fails_uki()
 {
 	enroll_setup
 	echo "cr_test $dev none x-initrd.attach,tpm2-device=auto" > /etc/crypttab
 	uki_config=local cryptenroll_fails=1
-	# The addon of the root is written once per run.  The rollback
-	# must write it again (`dps_addon_done`)
+	# The root addon is written once per run, so the rollback must write it again
 	install_all_kernels() { echo "install${UKI:+:$UKI}${dps_addon_done:+:addon-done}" >> "$workdir/log"; dps_addon_done=1; }
 	# The slots that are there are for the kernel and the initrd
 	settle_uki_mode() { UKI=""; }
@@ -2658,8 +2486,7 @@ t_tr_recovery_pin()
 	not_traced "$SECRET"
 }
 
-# The PIN that systemd-pcrlock generates is printed, because the user
-# must see it.  It is kept in the keyring.  It is never traced
+# The generated pcrlock PIN is printed and kept in the keyring, never traced
 t_tr_generated_pin()
 {
 	load
@@ -2677,8 +2504,7 @@ t_tr_generated_pin()
 	not_traced "$SECRET"
 }
 
-# With an escrow certificate, the generated PIN is escrowed and not
-# printed.  It is still kept in the keyring, and never traced
+# With escrow, the generated PIN is escrowed, not printed, kept in the keyring, never traced
 # shellcheck disable=SC2034  # read by the sourced library
 t_tr_generated_pin_escrow()
 {
@@ -2703,8 +2529,7 @@ t_tr_generated_pin_escrow()
 	return 0
 }
 
-# The generated PIN cannot be escrowed (a certificate that a TPM2
-# cannot load).  It already seals the policy, so it is printed instead
+# A generated PIN that cannot be escrowed is printed instead
 # shellcheck disable=SC2034  # read by the sourced library
 t_tr_generated_pin_escrow_fails()
 {
@@ -2725,8 +2550,7 @@ t_tr_generated_pin_escrow_fails()
 	return 0
 }
 
-# The secret reaches the environment of the command.  This also works
-# when the command is a shell function, like `pcrlock`
+# The secret reaches the command environment, also for a shell function
 t_tr_run_with_secret()
 {
 	load
@@ -2749,8 +2573,7 @@ t_tr_enroll_password()
 	CURRENT_PW="$BOOTSTRAP" PW="$SECRET" load
 	# shellcheck disable=SC2034  # read by the sourced library
 	arg_method=password
-	# What `enroll` does with the secret, without the rest of
-	# `enroll`.  Called through `traced`
+	# The secret handling of `enroll`, called through `traced`
 	# shellcheck disable=SC2329
 	enroll_password_device()
 	{
@@ -2792,14 +2615,12 @@ t_tr_generated_key()
 	not_traced "$key" "$BOOTSTRAP"
 }
 
-# PCR 15: the measurement log and the report.  The digests were
-# measured on a guest.  They are the volume key of its root, and the
-# end of the initrd
+# PCR 15: the measurement log and the report.  The digests come from a
+# guest: its root volume key and the end of the initrd
 
 VK="3dc9970202dc971eff4a39c3282e850e7218af84d60334b5937f988da8ddf0bb"
 LEAVE="3be261aff7db92bf507eae947f4003ffa2bcad0bffe3524601d62d0bc8be7135"
-# PCR 15 after the volume key, and then also after the end of the
-# initrd
+# PCR 15 after the volume key, then also after the end of the initrd
 PCR15_VK="47213c494b32c9f1f7905887bbb66101672b94fa628c225ecef188abd4a8d6b3"
 PCR15_VK_LEAVE="af1580f2a8d43bc468264f3ae5e5bf2e46f2d2458f4e52533532525287b58dbf"
 # PCR 15 after only the end of the initrd.  No volume key was measured
@@ -2819,8 +2640,7 @@ pcr15_setup()
 	mountpoint -q /etc/crypttab || mount --bind "$workdir/crypttab" /etc/crypttab
 }
 
-# Write a systemd measurement log (RFC 7464 JSON-seq).  It has one
-# record per argument, "PCR:TYPE:DIGEST[:STRING]"
+# A systemd measurement log (RFC 7464 JSON-seq), one "PCR:TYPE:DIGEST[:STRING]" record per argument
 pcr15_log()
 {
 	local r pcr type digest string
@@ -2850,11 +2670,7 @@ t_p15_events()
 	is "end of initrd" "$LEAVE" "$(pcr15_events /run/log/systemd/tpm2-measure.log phase)"
 }
 
-# `pcr15_bound_value` reads from the log the value of PCR 15 after the
-# anchor is measured.  It gives a value only when the log explains the
-# current PCR 15.  The current value is read from a scratch directory
-# instead of /sys/class/tpm/tpm0.  The kernel writes it in upper case.
-# Also, the record of the anchor must come before the end of the initrd
+# `pcr15_bound_value` gives PCR 15 after the anchor only when the log explains the current value
 t_p15_bound()
 {
 	pcr15_setup
@@ -2880,10 +2696,7 @@ t_p15_bound()
 	is "another device" "" "$(pcr15_bound_value "$dev" "")"
 }
 
-# The anchor is bound to zero.  The other devices are bound to PCR 15
-# after the anchor.  When the crypttab of the initrd names a device,
-# this is the value in the initrd.  Otherwise it is the value after the
-# initrd
+# The anchor binds to zero, initrd devices to after the anchor, the rest to after the initrd
 t_p15_slot_value()
 {
 	[ -b "$dev" ] || skip "needs a loop device"
@@ -3128,8 +2941,7 @@ pcrlock_variation()
 	printf '{"records":[{"pcr":5,"digests":[{"hashAlg":"sha256","digest":"%s"}]}]}\n' "$1"
 }
 
-# `shift_component` sets aside the variation of the current boot.
-# `restore_shifts` puts it back only when the new prediction differs
+# `restore_shifts` puts back the shifted variation only when the prediction differs
 t_shift()
 {
 	pcr15_setup
@@ -3152,26 +2964,21 @@ t_shift()
 	restore_shifts
 	is "changed: the boot is kept" "generated.pcrlock shift-generated.pcrlock" "$(ls "$d" | tr '\n' ' ' | sed 's/ $//')"
 
-	# The kept variation still matches on the next run, under its own
-	# name
+	# The kept variation still matches on the next run, under its own name
 	pcrlock_variation "$PCR15_VK" > "$d/generated.pcrlock"
 	shift_component 641-test
 	pcrlock_variation "$PCR15_VK" > "$d/generated.pcrlock"
 	restore_shifts
 	is "still changed" "generated.pcrlock shift-generated.pcrlock" "$(ls "$d" | tr '\n' ' ' | sed 's/ $//')"
 
-	# Nothing matches the event log.  Then the old variations are also
-	# removed.  Otherwise the variations of entries that are gone would
-	# stay in the policy
+	# Nothing matches, so the old variations go too, or gone entries stay in the policy
 	rm -f "${d:?}"/*
 	pcrlock_variation "$LEAVE" > "$d/generated.pcrlock"
 	shift_component 641-test
 	is "no match" "" "$(ls "$d")"
 }
 
-# `restore_shifts` keeps the current boot in a full component.  To make
-# room, it removes the last variation.  So the PCR stays inside the
-# PolicyOR limit
+# `restore_shifts` drops the last variation of a full component to stay in the PolicyOR limit
 t_shift_limit()
 {
 	pcr15_setup
@@ -3207,10 +3014,7 @@ t_shift_limit()
 	rm -rf "$d"
 }
 
-# `entries_bind_pcr15` accepts the entries only when every initrd does
-# all of this: it measures only the anchor, it orders the other devices
-# after the anchor, it measures the end of the initrd, and it unlocks
-# the same devices as the initrd of the default entry
+# `entries_bind_pcr15` accepts only initrds that measure, order and unlock like the default one
 # shellcheck disable=SC2329  # the stubs are called by the sourced library
 t_entries_bind()
 {
@@ -3251,8 +3055,7 @@ swap UUID=2 none tpm2-device=auto"
 	generator='After=systemd-cryptsetup@$anchor.service' boundary=
 	entries_bind_pcr15 root && fail "an initrd without the boundary was accepted"
 
-	# A UKI of the packages has no crypttab in its initrd.  The
-	# crypttab of its addon counts
+	# A packaged UKI has no crypttab in its initrd, so the addon one counts
 	boundary=1 ct_a=""
 	touch "$boot_root/u.efi"
 	update_entries_for_this_system() { echo '[{"type":"type1","uki":"/u.efi","addons":[{"localAddon":"/c.addon.efi"}]}]' > "$entryfile"; }
@@ -3268,8 +3071,7 @@ swap UUID=2 none tpm2-device=auto"
 	addons_crypttab() { :; }
 	entries_bind_pcr15 root && fail "a UKI without a crypttab was accepted"
 
-	# With DPS, the addon has only the other devices.  This is because
-	# the discovery opens the anchor and measures it
+	# With DPS, the discovery opens and measures the anchor, so the addon has the others
 	# shellcheck disable=SC2034  # read by the sourced library
 	ct_default="swap UUID=2 none tpm2-device=auto" initrd_crypttab_read=
 	addons_crypttab() { [ "$*" != /c.addon.efi ] || echo "$ct_default"; }
@@ -3280,8 +3082,7 @@ swap UUID=2 none tpm2-device=auto"
 	return 0
 }
 
-# `addons_crypttab` reads the crypttab in the initrd of the addons.  It
-# skips the addons without a crypttab
+# `addons_crypttab` reads the crypttab of the addon initrds and skips the rest
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_addons_crypttab()
 {
@@ -3322,9 +3123,7 @@ t_p15_status()
 	says "nothing measured" "$out" "NOTHING was measured"
 }
 
-# UKI from /etc/sysconfig/bootloader: empty, "no", "yes" or "local".
-# "yes" and "local" need systemd-boot.  With grub2-bls, sdbootutil
-# falls back to the kernel and the initrd
+# UKI= from sysconfig; "yes" and "local" fall back to kernel+initrd with grub2-bls
 # shellcheck disable=SC2034  # UKI is read by the sourced library
 t_uki_config()
 {
@@ -3367,8 +3166,7 @@ t_uki_config()
 	return 0
 }
 
-# `uki_mode_text` gives the UKI row of "status".  `uki_missing_kernels`
-# gives the kernels that have no UKI file with UKI="yes"
+# `uki_mode_text` and `uki_missing_kernels` give the UKI row of status
 # shellcheck disable=SC2034  # UKI is read by the sourced library
 t_uki_status()
 {
@@ -3393,9 +3191,7 @@ t_uki_status()
 	return 0
 }
 
-# `uki_keys` makes the keys of UKI="local" when they are missing.  It
-# stores the private parts only encrypted.  `private_key` gives them
-# back
+# `uki_keys` makes missing UKI="local" keys, stores them encrypted, `private_key` reads them
 # shellcheck disable=SC2034  # read by the sourced library
 t_uki_keys()
 {
@@ -3434,10 +3230,7 @@ t_uki_keys()
 	return 0
 }
 
-# `mok_enroll` imports a missing certificate once.  It waits while the
-# import is pending.  It imports the certificate again when a boot did
-# not enroll it.  The password is the MOK password, the root password,
-# or a one-time password, only when a person runs the command
+# `mok_enroll` imports, waits, re-imports, and picks the password only for a person
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_mok()
 {
@@ -3474,8 +3267,7 @@ t_mok()
 	}
 	rm -f /var/lib/sdbootutil/mok-import
 
-	# root has no password.  A kernel update does not ask MOK, as
-	# nobody would read the one-time password
+	# root has no password, and nobody would read a one-time one in a kernel update
 	mok_enroll > "$workdir/out" 2>&1
 	is "not imported without a person" "0" "$imports"
 	says "told to run install-mok" "$(cat "$workdir/out")" "Run 'sdbootutil install-mok'"
@@ -3495,8 +3287,7 @@ t_mok()
 	mok_enroll > /dev/null 2>&1
 	is "imported once" "1" "$imports"
 
-	# A boot did not enroll the certificate.  A MOK password is given,
-	# so also a kernel update imports it again, and prints nothing
+	# A boot did not enroll it; with a MOK password, a kernel update re-imports it silently
 	local env_mok_pw="mok secret"
 	state=missing
 	mok_enroll > "$workdir/out" 2>&1
@@ -3540,9 +3331,7 @@ t_mok()
 	return 0
 }
 
-# `build_addon` makes a signed addon with the exact command line.  It
-# also adds the initrd when one is given.  `pe_add_sections` puts each
-# section after the last one
+# `build_addon` signs the exact command line and initrd, sections go after the last one
 # shellcheck disable=SC2034  # read by the sourced library
 t_addon()
 {
@@ -3561,8 +3350,7 @@ t_addon()
 	private_key() { cat "$workdir/sb.key"; }
 
 	build_addon "rootflags=subvol=@/.snapshots/42/snapshot" "$addon" || fail "build_addon failed"
-	# Signed again, it is the same file.  So the measurement does not
-	# change
+	# Signed again it is the same file, so the measurement does not change
 	sleep 1
 	build_addon "rootflags=subvol=@/.snapshots/42/snapshot" "$workdir/again.addon.efi" || fail "build_addon failed"
 	cmp -s "$addon" "$workdir/again.addon.efi" || fail "the same addon signed again is another file"
@@ -3616,8 +3404,7 @@ $(certificate_fingerprint "$workdir/new.pem")" "$(pe_signers "$boot_root/both.ef
 	return 0
 }
 
-# `build_uki` makes a signed UKI.  With the PCR key, its .pcrsig is the
-# signature of the exact sections that the UKI carries
+# `build_uki` signs a UKI whose .pcrsig covers the exact sections
 # shellcheck disable=SC2034  # read by the sourced library
 t_uki()
 {
@@ -3663,9 +3450,7 @@ t_uki()
 		--private-key="$workdir/pcr.key" --public-key="$pcr_public_key" --json=short > "$x/resign" 2> /dev/null
 	is "signature of the sections" "$(jq -c . "$x/resign")" "$(jq -c . "$x/pcrsig")"
 
-	# A new snapshot reuses the UKI of its parent.  An entry reuses its
-	# own UKI.  Both happen only with the same command line and the
-	# same kernel
+	# A snapshot reuses its parent UKI, an entry its own, only with the same cmdline and kernel
 	local boot_root="$workdir/esp" entry_token=t
 	mkdir -p "$boot_root/t" "$boot_root/loader/entries"
 	cp "$uki" "$boot_root/t/uki.efi"
@@ -3682,17 +3467,14 @@ t_uki()
 	detect_parent() { parent_snapshot=""; }
 	is "its own" "$boot_root/loader/entries/t-commit_5.5.7.3.4-1-default.conf" \
 		"$(reusable_uki 5 @/.snapshots/5/snapshot 7.3.4-1-default "root=UUID=1 quiet" "$workdir/linux")"
-	# The UKI must carry the current PCR 11 key.  Without that key, no
-	# UKI is reused
+	# Without the current PCR 11 key, no UKI is reused
 	rm "$credstore/tpm2-pcr-initrd-private-key.pem"
 	reusable_uki 5 @/.snapshots/5/snapshot 7.3.4-1-default "root=UUID=1 quiet" "$workdir/linux" && \
 		fail "reused with a PCR 11 key that is not the one of now"
 	return 0
 }
 
-# The addon of an entry is built again for another command line, or for
-# a new signing key.  This is because the name in the ESP decides if
-# the addon is there already
+# The addon is rebuilt for a new command line or signing key, as its name decides
 # shellcheck disable=SC2034  # read by the sourced library
 t_addon_name()
 {
@@ -3709,9 +3491,7 @@ t_addon_name()
 	return 0
 }
 
-# `link_uki` links the addon of the snapshot.  It never links an addon
-# with an initrd.  This is because the crypttab is in the addon of the
-# root, and that addon is not linked
+# `link_uki` links the snapshot addon, never one with an initrd
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_link_uki_addon()
 {
@@ -3735,11 +3515,7 @@ t_link_uki_addon()
 	return 0
 }
 
-# The addon of the root has "root=" and the crypttab when the discovery
-# does not find the root.  With DPS, it has only the crypttab, without
-# the root.  Then it exists only when the initrd opens other devices.
-# It is written again only when it changes: a new disk, or a new key.
-# It is removed when there are no UKIs
+# The root addon has root= and crypttab, is rewritten only on change, removed without UKIs
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_update_dps_addon()
 {
@@ -3784,9 +3560,7 @@ t_update_dps_addon()
 	return 0
 }
 
-# `dps_addon_others`: the UKIs in the ESP that the addon of the root
-# reaches, but that are not of this system.  These are /EFI/Linux and
-# other entry tokens
+# `dps_addon_others` gives the UKIs that the root addon reaches but that are not of this system
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_dps_addon_others()
 {
@@ -3805,9 +3579,7 @@ t_dps_addon_others()
 	return 0
 }
 
-# The addon of the root is current while its initrd has the crypttab
-# that it would get now.  With DPS and no other device, the state is
-# current when there is no addon
+# The root addon is current while its crypttab matches, or absent with DPS and no other device
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_dps_addon_crypttab()
 {
@@ -3879,9 +3651,7 @@ t_config_bootloader_vars()
 	return 0
 }
 
-# The initrd of a UKI is always made new.  It has no crypttab and no
-# command line of the disks.  Its files come from a fixed path and with
-# a fixed time, because dracut keeps both in the initrd
+# The UKI initrd is always new, without crypttab or disk options, with fixed path and time
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_stage_initrd_uki()
 {
@@ -3900,10 +3670,7 @@ t_stage_initrd_uki()
 	return 0
 }
 
-# The command line of the addon of a UKI entry.  It has the
-# "rootflags=" of the snapshot.  It has the options of the system only
-# with UKI_CMDLINE="yes".  It never has "root=", because that is in the
-# addon of the root
+# The UKI entry addon has rootflags=, the options only with UKI_CMDLINE="yes", never root=
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_uki_addon_cmdline()
 {
@@ -3922,9 +3689,7 @@ t_uki_addon_cmdline()
 	return 0
 }
 
-# The UKI of an entry built here is used again when `reusable_uki`
-# finds it.  The entry is linked again anyway.  This is because its
-# addon can change while the UKI stays the same (see `link_uki`)
+# A reused local UKI is linked again, as its addon can change
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_install_local_uki_kept()
 {
@@ -3981,9 +3746,7 @@ t_bootctl_cleanup_records()
 	return 0
 }
 
-# The entries of a snapshot, and the entries of this system, include
-# the entries made by "bootctl link".  These have the name
-# <token>-commit_<snapshot>.<version>.conf, and no options
+# The entries of a snapshot include the ones made by "bootctl link"
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_entries_linked()
 {
@@ -4014,8 +3777,7 @@ t_entries_linked()
 	return 0
 }
 
-# `find_conf_file` finds the file of the entry of a kernel by its name.
-# The name can have a boot counter or not
+# `find_conf_file` finds the entry file with or without a boot counter
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_find_conf_file()
 {
@@ -4031,9 +3793,7 @@ t_find_conf_file()
 	return 0
 }
 
-# `update_entries_for_snapshot` without a snapshot gives the entries of
-# this system.  With a snapshot, it gives only the entries of that
-# snapshot
+# `update_entries_for_snapshot` gives the entries of this system, or of one snapshot
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_update_entries_for_snapshot()
 {
@@ -4059,8 +3819,7 @@ t_update_entries_for_snapshot()
 	return 0
 }
 
-# `uki_keys_exposed` warns only with Secure Boot, when the host key of
-# systemd-creds (/var/lib/systemd) is on a disk without encryption
+# `uki_keys_exposed` warns only with Secure Boot and an unencrypted host key
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_uki_keys_exposed()
 {
@@ -4077,10 +3836,7 @@ t_uki_keys_exposed()
 	return 0
 }
 
-# A key that does not open (a clear of the TPM2, another machine) is
-# not replaced: a new key needs a new enrollment in MOK, so `update-mok`
-# makes it.  `uki_keys` warns and returns 1, and the entries have the
-# kernel and the initrd
+# A key that does not open is not replaced; `uki_keys` warns and the entries use kernel+initrd
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_uki_key_lost()
 {
@@ -4101,8 +3857,7 @@ t_uki_key_lost()
 	return 0
 }
 
-# `list_mok` shows the certificate of the key that signs the UKIs and
-# its state in MOK; with --full also the other certificates in MOK
+# `list_mok` shows the UKI certificate and its MOK state, and with --full the others
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_list_mok()
 {
@@ -4144,8 +3899,7 @@ t_list_mok()
 	return 0
 }
 
-# `install_mok` needs the UKIs, does nothing without Secure Boot, says
-# so when the certificate is in MOK, and imports it otherwise
+# `install_mok` needs UKIs, skips without Secure Boot, and imports a missing certificate
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_install_mok()
 {
@@ -4219,9 +3973,7 @@ t_update_mok()
 }
 
 
-# A key that does not open is replaced in any state.  Without Secure
-# Boot, or before MOK has the certificate, nothing is kept.  With an
-# enrolled certificate, it is a rotation
+# `update-mok` replaces a key that does not open, as a rotation once enrolled
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_update_mok_lost()
 {
@@ -4275,8 +4027,7 @@ t_update_mok_lost()
 	return 0
 }
 
-# `remove_mok` refuses the certificate of the current key, and the old
-# one before the UKIs are signed with the new key
+# `remove_mok` refuses the current certificate, and the old one before the re-sign
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_remove_mok()
 {
@@ -4395,9 +4146,7 @@ t_uki_key_promote()
 	return 0
 }
 
-# `uki_keys` makes no key in a chroot (an image build, an installer,
-# combustion), as every copy of the image would have it.  It enables
-# the boot service, that makes the key on the running system
+# `uki_keys` makes no key in a chroot and enables the boot service instead
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_uki_keys_chroot()
 {
@@ -4413,9 +4162,7 @@ t_uki_keys_chroot()
 	return 0
 }
 
-# `uki_key_sync` sets up the UKIs of a new system at boot: it imports
-# the certificate, and makes the UKI entries once it is enrolled, or
-# without Secure Boot.  Then the boot unit disables itself
+# `uki_key_sync` imports the certificate, makes the UKI entries, then disables itself
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_uki_key_setup()
 {
@@ -4448,8 +4195,7 @@ t_uki_key_setup()
 	uki_key_sync > /dev/null 2>&1
 	is "a key that does not open" "keys" "$(paste -sd ' ' "$workdir/su-calls")"
 	: > "$workdir/su-calls"
-	# The TPM2 slots are for the kernel and the initrd: the key and MOK
-	# go on, but the entries wait for `enroll`
+	# The key and MOK go on, but the entries wait for `enroll`
 	UKI="" t_state=missing t_keys=0
 	uki_key_sync > /dev/null 2>&1
 	is "plain slots: imported" "keys enroll" "$(paste -sd ' ' "$workdir/su-calls")"
@@ -4464,8 +4210,7 @@ t_uki_key_setup()
 	return 0
 }
 
-# `uki_rotation_text` names each step of a rotation, also a request
-# that MokManager dropped
+# `uki_rotation_text` names each step of a rotation, also a dropped request
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_uki_rotation_text()
 {
@@ -4600,9 +4345,7 @@ t_resign_uki()
 	return 0
 }
 
-# The root devices are compared as strings, not as a regex.  A label
-# can have "(" (jq failed, and no entry was found) or "." (it matched
-# any character).  "root=" must start an option (not "xroot=")
+# Root devices match as strings, and "root=" must start an option
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_entries_root_names()
 {
@@ -4623,9 +4366,7 @@ t_entries_root_names()
 	return 0
 }
 
-# systemd-boot also takes a glob or "@saved" as the default entry.  Then
-# `default_entry_snapshot` takes the entry that bootctl selects.  An
-# exact id that is gone still gives nothing
+# A glob or "@saved" default uses the entry bootctl selects; a gone exact id gives nothing
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_default_entry_pattern()
 {
@@ -4648,9 +4389,7 @@ t_default_entry_pattern()
 	return 0
 }
 
-# `uki_addon_missing` tells when the booted UKI entry did not load the
-# addon of its snapshot: then the command line has no "rootflags=" of
-# that snapshot.  An entry with a kernel and an initrd has no addon
+# `uki_addon_missing` tells when the booted UKI did not load its snapshot addon
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_uki_addon_missing()
 {
@@ -4667,9 +4406,7 @@ t_uki_addon_missing()
 	return 0
 }
 
-# `escrow_certificates` merges the certificates of the package and of
-# the administrator by file name.  The administrator replaces one, masks
-# one with a link to /dev/null, and adds one.  Only *.pem files count
+# `escrow_certificates` merges package and admin *.pem files by name, with replace and mask
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_escrow_certificates()
 {
@@ -4685,8 +4422,7 @@ t_escrow_certificates()
 	return 0
 }
 
-# `escrow_certificate_problem` accepts the keys that a TPM2 can load as
-# the parent of a duplicate: RSA 2048 and ECC P-256
+# `escrow_certificate_problem` accepts only RSA 2048 and ECC P-256
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_escrow_certificate_problem()
 {
@@ -4706,10 +4442,7 @@ t_escrow_certificate_problem()
 	return 0
 }
 
-# `escrow_record` encrypts the secret to every escrow certificate (RSA
-# with OAEP, and ECC).  The record has the fields in clear, and the
-# secret only in the payload.  Each private key decrypts it.  Without a
-# certificate there is no record
+# `escrow_record` encrypts the secret to every certificate, and each key decrypts it
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_escrow_record()
 {
@@ -4733,10 +4466,7 @@ t_escrow_record()
 	return 0
 }
 
-# `escrow_upload` keeps the receipt of the hook and removes the payload.
-# A failed hook, or one without a valid receipt, leaves the payload and
-# the error.  Without a hook nothing changes.  `escrow_upload_pending`
-# only gives the records with a payload to the hook
+# `escrow_upload` keeps a valid receipt and drops the payload, else keeps the payload
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_escrow_upload()
 {
@@ -4783,9 +4513,7 @@ t_set_default_unknown()
 	return 0
 }
 
-# The snapshot and the kernel of every kind of entry.  `cleanup` removes
-# an entry when its kernel is not installed.  So a wrong kernel here
-# would delete a good entry
+# The snapshot and kernel of every entry kind, as a wrong kernel makes `cleanup` delete it
 # shellcheck disable=SC2154  # set by the sourced library
 t_entry_version()
 {
@@ -4820,8 +4548,7 @@ t_dangling_uki()
 	return 0
 }
 
-# The entries of the UKIs of a kernel.  There is one for UKI="local",
-# and one per variant.  The names can have a boot counter or not
+# The UKI entries of a kernel, one for local and one per variant, with or without boot counter
 # shellcheck disable=SC2034  # read by the sourced library
 t_linked_entry_ids()
 {
@@ -4840,9 +4567,7 @@ t_linked_entry_ids()
 }
 
 
-# The entries of "bootctl link" take part in the prediction.  Their
-# snapshot is in the id.  Their version is
-# "<commit>.<snapshot>.<kernel>"
+# "bootctl link" entries are predicted, with the snapshot taken from the id
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_prediction_entries_linked()
 {
@@ -4862,8 +4587,7 @@ t_prediction_entries_linked()
 	is "priorities" "0 0 1" "$(jq -r '[.[].priority] | join(" ")' "$entryfile")"
 	is "kernels" "6.12.10.1 6.2.1.1 7.3.5.1" "$(jq -r '[.[].kernel | join(".")] | join(" ")' "$entryfile")"
 
-	# When the UKIs are selected, only their entries are predicted.
-	# While there is no UKI entry yet, the other entries stay
+	# With UKIs selected, only their entries are predicted, once a UKI entry exists
 	local UKI=local
 	select_entries_for_prediction > /dev/null
 	is "only UKIs" "t-commit_5.5.6.12.10-1-default+3.conf t-commit_1.1.7.3.5-1-default.conf" \
@@ -4898,8 +4622,7 @@ t_prediction_entries_linked()
 	return 0
 }
 
-# The UKI of an entry is predicted with its addons.  The other extras
-# that "bootctl link" lists (credentials, extensions) are not predicted
+# A UKI is predicted with its addons, not with the other extras
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_pcrlock_uki_addons()
 {
@@ -4920,8 +4643,7 @@ t_pcrlock_uki_addons()
 	return 0
 }
 
-# The stub joins the command lines of the addons with a space.  It
-# measures them into PCR 12 as one event
+# The addon command lines are one PCR 12 event, joined with a space
 # shellcheck disable=SC2034  # read by the sourced library
 t_pcrlock_addons_cmdline()
 {
@@ -4938,10 +4660,7 @@ t_pcrlock_addons_cmdline()
 	return 0
 }
 
-# The command lines of the addons go to PCR 12 for as many entries as
-# fit in the PolicyOR limit.  This is like PCR 9 for the kernel
-# entries.  An entry with a missing addon is skipped.  The addons that
-# are read are tracked
+# Addon command lines go to PCR 12 within the PolicyOR limit, skipping missing addons
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_pcrlock_addons_limit()
 {
@@ -4962,8 +4681,7 @@ t_pcrlock_addons_limit()
 	return 0
 }
 
-# show-entry shows the entry of the UKI of a kernel, with its "uki" and
-# "extra" lines
+# show-entry shows a UKI entry with its "uki" and "extra" lines
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_show_entry_uki()
 {
@@ -4983,8 +4701,7 @@ t_show_entry_uki()
 	return 0
 }
 
-# A cached variation is written even when the directory of its
-# component is gone.  This happens because unenroll keeps the cache
+# A cached variation is written even when its component directory is gone
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_pcrlock_file_cache()
 {
@@ -5013,10 +4730,7 @@ t_list_devices_none()
 	return 0
 }
 
-# `dracut_crypttab` keeps the lines of /etc/crypttab that dracut puts
-# in a host-only initrd.  These are the lines with "x-initrd.attach" or
-# "force", and the devices that `dracut --print-cmdline` names (root,
-# resume)
+# `dracut_crypttab` keeps the crypttab lines that dracut puts in a host-only initrd
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_dracut_crypttab()
 {
@@ -5037,15 +4751,13 @@ t_dracut_crypttab()
 	EOF
 	mountpoint -q /etc/crypttab || mount --bind "$workdir/crypttab" /etc/crypttab
 	dracut() { echo "rd.driver.pre=btrfs rd.luks.uuid=luks-$luks_uuid root=UUID=4444"; }
-	# The stub does not use $dev.  This is because `device_path` has a
-	# local variable with that name
+	# The stub does not use $dev: `device_path` has a local of that name
 	local t_loop="$dev"
 	blkid() { [ "${*: -1}" != LABEL=data ] || echo "$t_loop"; }
 	is "lines" "swap $dev none tpm2-device=auto|root UUID=1111 none x-initrd.attach,tpm2-device=auto|cr_force UUID=2222 none force|cr_byuuid UUID=$luks_uuid none|cr_bylabel LABEL=data none" \
 		"$(dracut_crypttab | paste -sd '|')"
 
-	# dracut is asked only for a line without "x-initrd.attach" or
-	# "force"
+	# dracut is asked only for a line without "x-initrd.attach" or "force"
 	echo "root UUID=1111 none x-initrd.attach" > "$workdir/crypttab"
 	dracut() { echo asked >> "$workdir/dracut-asked"; }
 	is "only initrd lines" "root UUID=1111 none x-initrd.attach" "$(dracut_crypttab)"
@@ -5061,8 +4773,7 @@ t_dracut_crypttab()
 	return 0
 }
 
-# `crypttab_cpio` makes the same archive for the same crypttab.  The
-# file is in etc/crypttab
+# `crypttab_cpio` makes the same etc/crypttab archive for the same crypttab
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_crypttab_cpio()
 {
@@ -5080,9 +4791,7 @@ t_crypttab_cpio()
 	return 0
 }
 
-# The initrd of an addon goes to PCR 12 after the command lines of the
-# addons.  This is the order in which the stub measures them.  An addon
-# without an initrd adds nothing
+# An addon initrd goes to PCR 12 after the addon command lines
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_pcrlock_addons_initrd()
 {
@@ -5108,8 +4817,7 @@ t_pcrlock_addons_initrd()
 	return 0
 }
 
-# `uki_cmdline_text`: with UKI_CMDLINE="no", it lists one by one the
-# options of the kernel command line that the UKI does not have
+# `uki_cmdline_text` lists the options that a UKI_CMDLINE="no" UKI lacks
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_uki_cmdline_text()
 {
@@ -5124,9 +4832,7 @@ t_uki_cmdline_text()
 	return 0
 }
 
-# The addons are predicted in the order that systemd-stub loads them.
-# First the global addons, then the addons of the entry.  Each group is
-# sorted by name.  The order in the entry file does not matter
+# Addons are predicted global first, then per entry, each sorted by name
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_pcrlock_addons_order()
 {
@@ -5153,9 +4859,7 @@ t_pcrlock_addons_order()
 	return 0
 }
 
-# `boot_kind_changes` compares the kind of the next boot (a UKI or not)
-# with the kind of this boot.  This is because systemd measures
-# os-separator only on the boots of a UKI
+# `boot_kind_changes` tells when the next boot changes between UKI and not
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_boot_kind_changes()
 {
@@ -5176,10 +4880,7 @@ t_boot_kind_changes()
 	return 0
 }
 
-# When the kind of boot changes, the os-separator gets an empty
-# variation, next to the variation of the system.  A mask from an
-# earlier run is removed.  When the kind does not change, none of this
-# is left
+# A boot-kind change adds an empty os-separator variation, and nothing is left otherwise
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_os_separator_variations()
 {
@@ -5220,10 +4921,7 @@ t_pcr_lists()
 	return 0
 }
 
-# `snapshot_ids_for_prediction` gives the running snapshot, the
-# snapshot of the default entry, and the default and active snapshots
-# of snapper.  It gives no repeats.  It fills up to three with the
-# newest snapshots
+# `snapshot_ids_for_prediction` gives running, default and snapper snapshots, up to three
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_snapshot_ids_for_prediction()
 {
@@ -5273,8 +4971,7 @@ t_pcr15_measured()
 	return 0
 }
 
-# `get_final_pcrs` reports the PCRs that cannot be predicted, with the
-# reason.  It prints the PCRs of the policy
+# `get_final_pcrs` reports unpredictable PCRs with a reason and prints the policy PCRs
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_get_final_pcrs()
 {
@@ -5297,9 +4994,7 @@ t_get_final_pcrs()
 	return 0
 }
 
-# `pcrlock_cmdline_initrd` measures the command line once for PCR 9,
-# with the initrd.  It measures it once for the boot loader in PCR 12,
-# as UTF-16 with a NUL
+# `pcrlock_cmdline_initrd` measures the command line for PCR 9 and, as UTF-16, for PCR 12
 # shellcheck disable=SC2034  # read by the sourced library
 t_pcrlock_cmdline_initrd()
 {
@@ -5318,11 +5013,7 @@ t_pcrlock_cmdline_initrd()
 	return 0
 }
 
-# `settle_uki_mode`: the TPM2 slots decide the UKI mode in effect.  A
-# signed slot with the key of this system gives "local".  A signed slot
-# with another key gives "yes".  A slot bound to PCR 15 gives the
-# kernel and the initrd.  A pcrlock slot alone keeps the configuration.
-# It reads all the devices, also with --devices
+# `settle_uki_mode` takes the UKI mode from the TPM2 slots of all devices
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_settle_uki_mode()
 {
@@ -5330,8 +5021,7 @@ t_settle_uki_mode()
 	local UKI uki_config pcr_public_key="$workdir/settle-pcr.pem" header_a header_b key
 	echo "the local key" > "$pcr_public_key"
 	key="$(base64 -w0 < "$pcr_public_key")"
-	# Like the real function, it reads the devices only when there are
-	# none
+	# Like the real function, it reads the devices only when there are none
 	detect_tracked_devices() { [ "${#tracked_devices[@]}" -gt 0 ] || tracked_devices=(/dev/a /dev/b); }
 	luks_header() { if [ "$1" = /dev/a ]; then echo "$header_a"; else echo "$header_b"; fi; }
 	header_b='{"tokens": {}}'
@@ -5365,9 +5055,7 @@ t_settle_uki_mode()
 	return 0
 }
 
-# `rebind_tpm2_slots` makes the slot that enroll would make.  With the
-# UKIs, a device of the initrd gets the signed PCR 11, and a device
-# unlocked later gets nothing.  Without the UKIs, both get PCR 15
+# `rebind_tpm2_slots` makes the slot that enroll would make, with and without UKIs
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_rebind_uki()
 {
@@ -5503,8 +5191,7 @@ t_enroll_secret()
 	return 0
 }
 
-# `unenroll_device` wipes the slot kind of the method.  When the method
-# is not known, it names the methods of the device
+# `unenroll_device` wipes the method slots, or names the methods when unknown
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_unenroll_device()
 {
@@ -5526,8 +5213,7 @@ t_unenroll_device()
 	return 0
 }
 
-# `get_device_password` tries each different candidate only once.  This
-# is because every wrong candidate costs one Argon2 per keyslot
+# `get_device_password` tries each candidate once, as each costs one Argon2 per keyslot
 # shellcheck disable=SC2329  # called by the sourced library
 t_gdp_tried_once()
 {
@@ -5539,9 +5225,7 @@ t_gdp_tried_once()
 	return 0
 }
 
-# `reuse_initrd` takes the initrd of the parent.  It leaves the entry
-# token of the snapshot as it is, because the new entry is written
-# with it
+# `reuse_initrd` keeps the entry token of the snapshot
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_reuse_initrd_token()
 {
@@ -5566,9 +5250,7 @@ t_reuse_initrd_token()
 	return 0
 }
 
-# `initrd_inputs` hashes the files of dracut that people edit, with the
-# kernel version.  The same files in two roots give the same hash.  A
-# file that is not an input changes nothing
+# `initrd_inputs` hashes the edited dracut files with the kernel version, whatever the root
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_initrd_inputs()
 {
@@ -5590,8 +5272,7 @@ t_initrd_inputs()
 	return 0
 }
 
-# `reuse_initrd` reuses an initrd only when its inputs did not change.
-# An initrd without a record (made before the records) is reused
+# `reuse_initrd` reuses only an initrd with unchanged inputs, or with no record
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_reuse_initrd_inputs()
 {
@@ -5618,8 +5299,7 @@ t_reuse_initrd_inputs()
 	return 0
 }
 
-# `stage_initrd` stages the initrd of the package for every kernel.
-# This also works when the initrd of the previous kernel is still there
+# `stage_initrd` stages the package initrd for every kernel, also over an old one
 # shellcheck disable=SC2034  # read by the sourced library
 t_stage_initrd_twice()
 {
@@ -5633,8 +5313,7 @@ t_stage_initrd_twice()
 	return 0
 }
 
-# `pending_initrds_size` counts the size of the initrd that a link
-# points to
+# `pending_initrds_size` counts the size of a linked initrd
 t_pending_initrds_size()
 {
 	load
@@ -5653,11 +5332,7 @@ t_pending_initrds_size()
 	return 0
 }
 
-# `pcrlock_unlockable` must name every category that systemd-pcrlock
-# can remove through varlink, and the file that each one removes.
-# fwupd uses these categories before a firmware update.  A category
-# added upstream and missing here would be locked again by
-# `update-predictions` before the update is applied
+# `pcrlock_unlockable` names every varlink category and its file, as fwupd needs them all
 t_pcrlock_unlockable()
 {
 	local pcrlock=/usr/lib/systemd/systemd-pcrlock
@@ -5680,9 +5355,8 @@ t_pcrlock_unlockable()
 	done
 }
 
-# The EFI boot entries of hana02 (bsc#1294596).  The ESP is 67a96c82.
-# Boot0002 is stale.  Boot0003 is from the firmware.  Boot0004 is from
-# the shim fallback.  Boot0005 is not active.
+# The EFI boot entries of hana02 (bsc#1294596), ESP 67a96c82.  Boot0002 is
+# stale, 0003 firmware, 0004 shim fallback, 0005 inactive
 hana02_efibootmgr()
 {
 	cat <<'EOF'
@@ -5769,9 +5443,7 @@ run_case()
 	purge_keys
 	format_device
 
-	# The case runs in a subshell.  This is because it sources the
-	# library, it defines secrets in its environment, and it can
-	# replace a function
+	# A subshell: the case sources the library, holds secrets, and can replace functions
 	( set +e; case_failed=; "$fn"; [ -z "$case_failed" ] ) || rc=$?
 
 	# `skip` inside a case skips only that case

@@ -2,19 +2,13 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
 #
-# Tests of the TPM2 enrollment and of the predictions, with a software
-# TPM (swtpm) and a synthetic firmware event log (see tests/tcglog).
+# Tests of the TPM2 enrollment and the predictions, with swtpm and a
+# synthetic firmware event log (see tests/tcglog).  Each case runs the
+# real sdbootutil, then systemd-cryptsetup opens a LUKS2 image, so the
+# TPM2 really unseals or refuses.
 #
-# Each case runs the real sdbootutil, and then opens a LUKS2 image with
-# systemd-cryptsetup, so the TPM2 really unseals the key, or refuses.
-# Nothing touches the TPM2, the policy or the disks of the machine: the
-# test runs in a private mount namespace, with tmpfs over the state
-# directories, a copy of the ESP, and a LUKS2 image on a loop device.
-#
-# The log describes a boot of the boot loader and of the default entry
-# of this machine, so the predictions of sdbootutil can match it.  The
-# same events are extended into the swtpm, so its PCRs agree with the
-# log, as on a real machine.
+# Nothing of the machine is touched: a private mount namespace, tmpfs
+# over the state directories, a copy of the ESP, a loop device.
 #
 # Usage:
 #   tests/swtpm [CASE...]
@@ -27,10 +21,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 top="$(dirname "$here")"
 sdbootutil="$top/sdbootutil"
 
-# The keys that sdbootutil writes in the keyring of the user.  The
-# keyring is not in the mount namespace, so the keys are purged at the
-# end.  A key that is there before is somebody else's, so the test does
-# not start
+# The keyring is not in the mount namespace: the keys are purged at the
+# end, and a key that is already there stops the test
 KEYS=(cryptenroll sdbootutil sdbootutil-key sdbootutil-pw sdbootutil-pin
       sdbootutil-recovery-pin sdbootutil-tpm2-pin sdbootutil-fido2-pin fido2-pin)
 
@@ -45,8 +37,7 @@ if [ -z "${SWTPM_TEST_NS:-}" ]; then
 fi
 
 workdir="$(mktemp -d -p /var/tmp swtpm-test.XXXXXX)" || exit 1
-# A unix socket: the TCTI string has no comma, so it fits in a crypttab
-# option
+# A unix socket: the TCTI string has no comma, so it fits in a crypttab option
 tcti="swtpm:path=$workdir/swtpm.sock"
 loop=""
 late_loop=""
@@ -77,7 +68,7 @@ cleanup()
 	fi
 }
 trap cleanup EXIT
-# A signal must also clean up: the keyring and the loop devices are the ones of the host
+# A signal must also clean up: the keyring and the loop devices are of the host
 trap "exit 1" INT TERM HUP
 
 fail()
@@ -86,8 +77,7 @@ fail()
 	case_failed=1
 }
 
-# The PCR values of the swtpm, where sdbootutil reads them
-# (SDB_TPM_SYSFS)
+# The PCR values of the swtpm, where sdbootutil reads them (SDB_TPM_SYSFS)
 sync_pcrs()
 {
 	local pcr value
@@ -104,8 +94,7 @@ extend()
 	sync_pcrs
 }
 
-# Start the swtpm with the state in $workdir/tpm.  Its PCRs get the
-# events of the boot of the ESP as it is now
+# Start the swtpm; its PCRs get the boot events of the ESP as it is now
 power_on()
 {
 	swtpm socket --tpm2 --tpmstate dir="$workdir/tpm" \
@@ -129,21 +118,16 @@ start_tpm()
 	rm -rf "$workdir/tpm"
 	mkdir -p "$workdir/tpm"
 	swtpm_setup --tpm2 --tpmstate "$workdir/tpm" --overwrite > /dev/null 2>&1
-	# The PCRs of the boot are extended before the SRK is made, as at
-	# boot.  The SRK does not depend on them
+	# The PCRs are extended before the SRK is made, as at boot
 	power_on
-	# The SRK, as systemd-tpm2-setup.service makes it at boot.  Not
-	# --early: its public key goes to /var/lib/systemd, a tmpfs here.
-	# It fails later, on the EK certificate and the NvPCRs, that the
-	# tests do not need.  So check the SRK, not the exit status
+	# As systemd-tpm2-setup.service at boot, not --early (its key goes to a
+	# tmpfs here).  It fails later on the EK certificate, so check the SRK
 	/usr/lib/systemd/systemd-tpm2-setup --tpm2-device="$tcti" --early=no > /dev/null 2>&1 || :
 	tpm2_getcap handles-persistent | grep -q 0x81000001 || \
 		{ echo "systemd-tpm2-setup made no SRK" >&2; exit 1; }
 }
 
-# The boot of this machine, from its ESP copy: the Secure Boot
-# variables, the separators, shim, the boot loader, and the image of
-# the default entry with its addons
+# The boot of this machine from its ESP copy, up to the default entry and its addons
 boot_scenario()
 {
 	local esp="$workdir/esp" entry image extra i
@@ -187,35 +171,26 @@ boot_scenario()
 	} > "$workdir/boot.scenario"
 }
 
-# An overlay over /etc: sdbootutil replaces /etc/crypttab, and the
-# files of the machine stay as they are.  Each case gets a new one.
-# This is because sdbootutil also writes keys and certificates there
+# A new overlay over /etc per case: sdbootutil writes crypttab, keys and certificates there
 fresh_etc()
 {
-	# Only the overlay of the test is unmounted, lazily, as a process of
-	# the test can still have a file open.  On a transactional
-	# system, /etc is an overlay of the system too
+	# Only our overlay, lazily, as a process can still have a file open.
+	# On a transactional system /etc is an overlay too
 	[ "$(findmnt -n -o SOURCE /etc | tail -n 1)" != swtpm-etc ] || umount -l /etc || exit 1
 	rm -rf "${workdir:?}/etc" "${workdir:?}/etc.work"
 	mkdir -p "$workdir/etc" "$workdir/etc.work"
 	mount -t overlay swtpm-etc -o "lowerdir=/etc,upperdir=$workdir/etc,workdir=$workdir/etc.work" /etc || exit 1
-	# The configuration of the test, not the one of the machine: no
-	# UKIs, and the PCRs that the scenario has
+	# The configuration of the test: no UKIs, and the PCRs of the scenario
 	echo 'LOADER_TYPE="systemd-boot"' > /etc/sysconfig/bootloader
 	echo 'FDE_SEAL_PCR_LIST="4,7"' > /etc/default/sdbootutil
-	# The TPM2 slots of the devices of the machine decide the UKI mode
-	# (see `settle_uki_mode`), so they must not be seen
+	# The TPM2 slots of the machine decide the UKI mode (`settle_uki_mode`), so hide them
 	: > /etc/crypttab
-	# The keys of UKI="local" of the machine.  The TPM2 of the machine
-	# encrypted them, so the swtpm cannot read them.  Removing them from
-	# the overlay hides them, the files of the machine stay
+	# The UKI keys of the machine are sealed to its TPM2; hide them in the overlay
 	rm -rf /etc/credstore.encrypted /etc/kernel/secureboot-certificate.pem \
 		/etc/systemd/tpm2-pcr-initrd-public-key.pem
 }
 
-# The state directories of the machine become empty tmpfs, and its ESP,
-# /etc and EFI variables copies.  The images are the devices of the
-# test
+# Empty tmpfs over the state directories, copies of the ESP, /etc and EFI variables
 setup()
 {
 	local d f
@@ -223,7 +198,6 @@ setup()
 		mkdir -p "$d"
 		mount -t tmpfs tmpfs "$d" || exit 1
 	done
-	# sdbootutil and bootctl write the EFI variables of the boot loader.
 	# cat, as cp cannot read some files of efivarfs
 	mkdir "$workdir/efivars"
 	for f in /sys/firmware/efi/efivars/*; do
@@ -240,8 +214,7 @@ setup()
 	export SDB_TPM_SYSFS="$workdir/sysfs"
 	export SYSTEMD_ESP_PATH="$workdir/esp"
 
-	# A real ESP: a disk image with a GPT and one FAT partition, as
-	# sdbootutil measures the GPT of the disk of the ESP
+	# A real disk image with a GPT, as sdbootutil measures the GPT of the ESP disk
 	local size
 	size="$(du -sm /boot/efi | cut -f1)"
 	truncate -s "$((size * 2 + 64))M" "$workdir/esp.img"
@@ -253,16 +226,12 @@ setup()
 	mkdir -p "$workdir/esp"
 	mount "${esp_loop}p1" "$workdir/esp" || exit 1
 	cp -a /boot/efi/. "$workdir/esp/"
-	# The published policy belongs to the TPM2 of this machine.
-	# sdbootutil restores it from the ESP when /var/lib/systemd has
-	# none, and with the swtpm its objects do not authorize
+	# The published policy is of the machine TPM2.  sdbootutil restores it
+	# from the ESP when /var/lib/systemd has none, and it does not authorize here
 	rm -f "$workdir/esp"/EFI/*/pcrlock.json "$workdir/esp"/loader/credentials/pcrlock.*.cred
-	# The entries of the configuration of the test.  The ESP of the
-	# machine can have UKIs, and entries of other tools
+	# The ESP of the machine can have UKIs and entries of other tools
 	sdb add-all-kernels || { cat "$workdir/out" >&2; exit 1; }
-	# The newest of these entries is the default, and the only entry.
-	# With many entries PCR 4 has too many values for the PolicyOR, and
-	# it is dropped (bsc#1274948)
+	# Only the newest entry: with many, PCR 4 exceeds the PolicyOR and is dropped (bsc#1274948)
 	local default entry
 	sdb list-entries || { cat "$workdir/out" >&2; exit 1; }
 	default="$(grep -m1 '\.conf$' "$workdir/out")"
@@ -291,14 +260,11 @@ luks_format()
 		--pbkdf-force-iterations 1000 "$1" -
 }
 
-# Each case starts from the same state: no policy, no components, the
-# ESP and the EFI variables as they were copied, and one LUKS2 device in
-# /etc/crypttab, with only the password
+# Each case starts with no policy, the copied ESP and variables, and one password-only device
 reset()
 {
 	local d
-	# The directories are emptied.  So check that each one is the tmpfs of
-	# the test, and not the directory of the machine
+	# Check that each emptied directory is the tmpfs of the test
 	for d in /var/lib/systemd /var/lib/pcrlock.d /var/lib/sdbootutil /run/sdbootutil /sys/firmware/efi/efivars; do
 		[ "$(stat -f -c %T "$d")" = tmpfs ] || { echo "$d is not the tmpfs of the test" >&2; exit 1; }
 	done
@@ -317,8 +283,7 @@ reset()
 	: > "$workdir/userspace.log"
 }
 
-# A reboot: the swtpm keeps its state (the NV index, the SRK), and its
-# PCRs start again
+# A reboot: the swtpm keeps the NV index and the SRK, its PCRs start again
 reboot_tpm()
 {
 	kill "$(cat "$workdir/swtpm.pid")" 2> /dev/null
@@ -349,8 +314,7 @@ new_boot_loader()
 	exit 1
 }
 
-# Run sdbootutil.  A PCR dropped from the policy is a failure: the log
-# of the test does not match the predictions, and the TPM2 checks less
+# A PCR dropped from the policy is a failure: the TPM2 then checks less
 sdb()
 {
 	local rc=0
@@ -361,9 +325,7 @@ sdb()
 	return "$rc"
 }
 
-# A measurement of systemd into PCR 15: the event "$1" with the string
-# "$2" and the digest "$3".  It goes into the TPM2 and into the log, as
-# systemd does
+# A systemd measurement into PCR 15 (event "$1", string "$2", digest "$3"), in the TPM2 and the log
 measure_pcr15()
 {
 	extend 15 "$3"
@@ -373,8 +335,7 @@ measure_pcr15()
 		  content: {eventType: $type, string: $string}}' >> "$workdir/userspace.log"
 }
 
-# The initrd measures the volume key of the anchor "$1".  The digest is
-# made up: sdbootutil takes it from the log, and never computes it
+# The digest is made up: sdbootutil takes it from the log, never computes it
 measure_volume_key()
 {
 	measure_pcr15 volume-key "cryptsetup:cr_swtpm:$(cryptsetup luksUUID "$1")" \
@@ -387,8 +348,7 @@ measure_leave_initrd()
 	measure_pcr15 phase leave-initrd "$(echo -n leave-initrd | sha256sum | cut -d' ' -f1)"
 }
 
-# Whether the TPM2 opens the device "$1" (by default the one of the
-# test), as systemd-cryptsetup does at boot.  "$2" are more options
+# Whether the TPM2 opens device "$1" (default the test one) as at boot; "$2" more options
 unseals()
 {
 	local rc=0
@@ -407,10 +367,7 @@ t_enroll()
 	unseals || fail "the TPM2 does not open the device after the enrollment: $(tail -n 2 "$workdir/attach")"
 }
 
-# A boot loader update: the predictions are updated before the reboot,
-# so the next boot opens the device, with the new boot loader.  The test
-# copies the file itself, so sdbootutil first refuses it (github issue
-# 465), and --force accepts it, as for a change that is expected
+# A boot loader update with predictions first opens the device (--force: github issue 465)
 t_update()
 {
 	reset
@@ -427,12 +384,7 @@ t_update()
 	unseals || fail "the TPM2 does not open the device with the new boot loader: $(tail -n 2 "$workdir/attach")"
 }
 
-# Github issue 250: the boot loader changes and the predictions are not
-# updated before the reboot.  The TPM2 does not open the device.
-# Without the recovery PIN, update-predictions cannot replace the policy,
-# and it must say so.  With the recovery PIN it can, and the device
-# opens again.  --force, as the test copies the boot loader itself (see
-# `t_update`)
+# An unpredicted boot loader update locks; only the recovery PIN recovers (github issue 250)
 t_deadlock()
 {
 	reset
@@ -450,8 +402,7 @@ t_deadlock()
 	unseals || fail "the TPM2 does not open the device after the update with the recovery PIN: $(tail -n 2 "$workdir/attach")"
 }
 
-# Enroll the devices of /etc/crypttab.  The device of the test is the
-# anchor: it carries the root file system of the test (SDB_ROOT_MOUNT)
+# Enroll /etc/crypttab; the test device is the anchor, as it carries SDB_ROOT_MOUNT
 enroll_anchor()
 {
 	local rc=0
@@ -467,12 +418,7 @@ enroll_anchor()
 	return "$rc"
 }
 
-# PCR 15.  The anchor carries the root file system, and measures its
-# volume key in the initrd.  Its slot is bound to PCR 15 still zero.  The
-# initrd also opens a second device, so its slot is bound to PCR 15 after
-# the anchor.  A third device is opened after the initrd, so its slot is
-# also bound to PCR 15 after the end of the initrd.  So each slot opens
-# only at its own place in the boot
+# Each PCR 15 slot (anchor, initrd device, late device) opens only at its own place in the boot
 t_pcr15()
 {
 	reset
@@ -480,9 +426,8 @@ t_pcr15()
 	luks_format "$late_loop"
 	# Without encryption on the machine, dracut leaves out the crypttab
 	echo 'add_dracutmodules+=" crypt "' > /etc/dracut.conf.d/90-swtpm-test.conf
-	# The anchor measures already.  Adding the option changes
-	# /etc/crypttab, then sdbootutil installs all the kernels again.  With
-	# three kernels, PCR 4 has too many values (bsc#1274948)
+	# The changed crypttab reinstalls all kernels.  With three kernels, PCR 4
+	# has too many values (bsc#1274948)
 	echo "cr_swtpm $loop none tpm2-device=auto,tpm2-measure-pcr=yes" > /etc/crypttab
 	echo "cr_mid $mid_loop none tpm2-device=auto,x-initrd.attach" >> /etc/crypttab
 	echo "cr_late $late_loop none tpm2-device=auto" >> /etc/crypttab
@@ -520,20 +465,13 @@ t_pcr15()
 	unseals "$late_loop" || fail "the TPM2 does not open the third device after the initrd: $(tail -n 2 "$workdir/attach")"
 }
 
-# UKI="local".  The enrollment makes the keys, and builds and signs the
-# UKIs.  The slot of the anchor has the signed PCR 11 policy of the
-# UKIs, and PCR 15 still zero.  So it opens only in the initrd of a UKI
-# signed here: after systemd-pcrphase measures enter-initrd into PCR 11,
-# and before the anchor is measured.  systemd-cryptsetup gets the
-# signature from the UKI, as the stub passes it to the initrd.  Only PCR
-# 7 is in the pcrlock policy: with three UKIs, PCR 4 has too many values
-# (bsc#1274948)
+# UKI="local": the anchor opens only in the initrd of a UKI signed here (PCR 7 only: bsc#1274948)
 t_uki()
 {
 	# The UKIs need systemd 263: "bootctl link" with --entry-sort-key=
 	bootctl --help | grep -q -- --entry-sort-key || { case_skipped="bootctl link has no --entry-sort-key"; return; }
 	reset
-	# Secure Boot off: with it, enroll imports the UKI certificate in MOK, and mokutil cannot write the tmpfs
+	# Secure Boot off: else enroll imports the certificate in MOK, and mokutil cannot write the tmpfs
 	printf '\x06\0\0\0\0' > /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
 	echo 'UKI="local"' >> /etc/sysconfig/bootloader
 	echo 'FDE_SEAL_PCR_LIST="7"' > /etc/default/sdbootutil
@@ -560,8 +498,7 @@ t_uki()
 	! unseals "$loop" "$sig" || fail "the TPM2 opens the anchor after it was measured"
 }
 
-# The TPM2 and a FIDO2 key in one slot (systemd 263).  It needs a FIDO2
-# key, and SWTPM_TEST_FIDO2_PIN when the key has a PIN
+# TPM2 and FIDO2 in one slot (systemd 263); needs a key, SWTPM_TEST_FIDO2_PIN if it has a PIN
 t_tpm2_fido2()
 {
 	local pin="${SWTPM_TEST_FIDO2_PIN:-}"
