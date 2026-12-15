@@ -5883,24 +5883,12 @@ clean_pcrlock_d()
 {
 	[ -d /var/lib/pcrlock.d ] || return 0
 
-	# Remove the shifted measurements made before the last reboot.
-	# They link the current components with the event log, so
-	# pcrlock can align them.  For example, when a file is replaced
-	# (loader.conf), its new measurement is not in the event log.
-	# The event log has the old hash, so the alignment fails.
-	#
-	# The masks (see `mask_unmatched_components`) also describe the
-	# current event log, so they expire in the same way.  A
-	# measurement that is missing today can appear in a later boot.
-	# For example, the initrd can gain `systemd-pcrextend`.  Then
-	# the mask would hide the component of that measurement, and the
-	# new records would drop the PCR from the policy.  A missing
-	# component is reported and can be masked.  A record that no
-	# component claims cannot be fixed.  So the masks are dropped
-	# after every reboot, and checked again.  The name cannot
-	# identify a mask, because a mask must have the name of the
-	# component that it hides.  But the masks are the only empty
-	# files in the directory
+	# Shifted measurements and masks describe the event log of the
+	# last boot, so they expire at the next reboot.  A kept mask
+	# could hide a measurement that a later boot adds
+	# (systemd-pcrextend in the initrd), and drop its PCR.  A mask
+	# has the name of the component it hides, but the masks are the
+	# only empty files
 	local btime
 	read -r _ btime < <(grep btime /proc/stat)
 	local minutes=$((1 + ($(date +%s) - btime) / 60))
@@ -5914,8 +5902,7 @@ clean_pcrlock_d()
 
 get_predicted_hashes()
 {
-	# The directory is missing when nothing made a component yet.
-	# This is a valid state, so `find` must not print an error
+	# Missing when nothing made a component yet
 	[ -d /var/lib/pcrlock.d ] || return 0
 
 	find /var/lib/pcrlock.d/ -name "*.pcrlock" -type f -exec jq -r '.records[].digests[] | select(.hashAlg == "sha256") | .digest' {} + | sort -u
@@ -5923,10 +5910,8 @@ get_predicted_hashes()
 
 component_pcrs()
 {
-	# The PCRs that a component measures, read from its `.pcrlock`
-	# files.  A component is a single file or a directory of
-	# variations.  Both forms can be in any of the `systemd-pcrlock`
-	# directories, so all of them are read
+	# The PCRs of a component, from every pcrlock directory, as a
+	# file or a directory of variations
 	local component="$1"
 
 	local d f
@@ -5947,32 +5932,13 @@ component_pcrs()
 
 mask_unmatched_components()
 {
-	# `systemd-pcrlock` removes a PCR from the protection mask when
-	# a component that touches it is not found in the event log.
-	# Some components shipped in /usr/lib/pcrlock.d describe
-	# measurements that this system never does.  For example,
-	# `systemd-pcrextend` measures `750-enter-initrd` and
-	# `750-os-separator`, and it is not always in the initrd.
-	# `750-os-separator` touches PCRs 0-7, 9 and 12-14.  So one
-	# missing component can leave the policy with no PCR at all.
-	#
-	# A component is masked with an empty file in a directory with
-	# more priority.  The mask must have the name of the component.
-	# This is because `systemd-pcrlock` collects the components with
-	# `conf_files_list_strv`, and this function resolves the
-	# priority and the masks by file name.  A symlink to /dev/null
-	# is also a mask, but the SELinux policy does not allow
-	# `lnk_file` in the pcrlock directory.  Only the components
-	# shipped by the system are masked.  A component made here is
-	# already in the directory with more priority, so no file can
-	# hide it.
-	#
-	# The mask describes the current event log.  So
-	# `clean_pcrlock_d` drops it after a reboot, like the shifted
-	# measurements.
-	#
-	# Returns 0 if something was masked.  Then the caller knows that
-	# the prediction is stale
+	# systemd-pcrlock drops a PCR when a component that touches it
+	# is not in the event log.  Some components in
+	# /usr/lib/pcrlock.d describe what this system never measures:
+	# 750-os-separator touches PCRs 0-7, 9 and 12-14.  They are
+	# masked with an empty file of the same name in
+	# /var/lib/pcrlock.d (SELinux refuses a symlink to /dev/null).
+	# Returns 0 if something was masked, so the prediction is stale
 	local pcrs="$1"
 
 	local i
@@ -5987,15 +5953,11 @@ mask_unmatched_components()
 	while read -r component; do
 		[ -e "/usr/lib/pcrlock.d/$component.pcrlock" ] || \
 		    [ -d "/usr/lib/pcrlock.d/$component.pcrlock.d" ] || {
-			# A component made here has no copy with lower
-			# priority to hide, so it cannot be masked.
-			# This is only a problem when the component
-			# touches a sealed PCR.  For example, `600-gpt`
-			# cannot align in the boot that rewrites the
-			# partition table (a disk image grown to the
-			# size of the disk, or `systemd-repart`).  The
-			# firmware measured the old table.  PCR 5 is not
-			# in any of the default lists
+			# A component made here cannot be masked.  It
+			# matters only for a sealed PCR: 600-gpt does
+			# not align in the boot that rewrites the
+			# partition table, but PCR 5 is in no default
+			# list
 			local affected=
 			for i in $(component_pcrs "$component"); do
 				[ -n "${requested[$i]+_}" ] || continue
@@ -6021,9 +5983,8 @@ predict_pcrs()
 {
 	local pcrs="$1"
 
-	# `mask_unmatched_components` needs the components that cannot
-	# be aligned.  Since systemd 262 they are reported at `info`
-	# level (`notice` before).  So `notice` would hide them
+	# mask_unmatched_components needs the unaligned components.
+	# Since systemd 262 they are info, not notice
 	SYSTEMD_LOG_LEVEL=info pcrlock --pcr="$pcrs" --json=short predict 2>"$tmpfile"
 }
 
@@ -6034,10 +5995,9 @@ pcr15_measured()
 	grep -qsE '^[[:space:]]*[^#[:space:]].*tpm2-measure-pcr=yes' /etc/crypttab
 }
 
-# Print the PCRs of the list that can be in the pcrlock policy.  With
-# the UKIs, the slots check PCR 11 with the signed policy, and systemd
-# measures PCR 15 after the initrd.  A device that measures its volume
-# key also changes PCR 15.  Then these PCRs would stop the unlock
+# The PCRs of the list that the pcrlock policy can bind.  With the UKIs,
+# PCR 11 has its signed policy and systemd extends PCR 15 after the
+# initrd.  A device that measures its volume key changes PCR 15 too
 pcrlock_policy_pcrs()
 {
 	local pcrs="$1" uki="" i
@@ -6066,9 +6026,7 @@ remove_pcr()
 
 policy_missing_pcrs()
 {
-	# The requested PCRs that the current policy does not bind.  The
-	# policy stores its list of PCRs, so nothing has to be tracked
-	# here
+	# The requested PCRs that the current policy does not bind
 	local pcrs="$1"
 
 	[ -e /var/lib/systemd/pcrlock.json ] || return 0
@@ -6088,10 +6046,8 @@ policy_extra_pcrs()
 
 policy_stale_pcrs()
 {
-	# The bound PCRs whose current value is not one of the values
-	# that the policy accepts.  The TPM2 checks exactly this when it
-	# unseals the recovery PIN to authorize the NVIndex again.  Here
-	# the check costs two reads and needs no secret
+	# The bound PCRs whose value the policy does not accept.  The
+	# TPM2 checks the same to unseal the recovery PIN
 	[ -e /var/lib/systemd/pcrlock.json ] || return 0
 
 	local bank
@@ -6099,12 +6055,9 @@ policy_stale_pcrs()
 
 	local i current stale=
 	while read -r i; do
-		# A PCR that the kernel does not export cannot be
-		# compared.  Assuming the worst would report a problem
-		# that may not exist
+		# A PCR that sysfs does not export cannot be compared
 		[ -r "$tpm_sysfs/pcr-$bank/$i" ] || continue
-		# sysfs writes the values in upper case, the policy in
-		# lower case
+		# sysfs is upper case, the policy lower case
 		current="$(tr '[:upper:]' '[:lower:]' < "$tpm_sysfs/pcr-$bank/$i")"
 		jq -e --arg c "$current" --argjson p "$i" \
 		   '.pcrValues[] | select(.pcr == $p) | .values | index($c)' \
@@ -6115,9 +6068,8 @@ policy_stale_pcrs()
 	echo "$stale"
 }
 
-# What a PCR measures, and what changes it in a normal way.  The second
-# half of each line is what matters.  A PCR number alone does not tell
-# the user if they made the change
+# What a PCR measures, and what changes it.  The user can then tell if
+# they made the change
 pcr_meaning()
 {
 	case "${1:?}" in
@@ -6137,11 +6089,9 @@ pcr_meaning()
 	esac
 }
 
-# The two places where a recovery PIN can be read, as
-# "keyring:environment".  Each flag is "1" or empty, so a caller can
-# report them one by one.  When both are empty, the only copy left is
-# the one sealed in the TPM2.  It can only be unsealed while the PCRs
-# still match the policy
+# Where a recovery PIN can be read, as "keyring:environment", each "1"
+# or empty.  Both empty: only the copy sealed in the TPM2 is left, and
+# it unseals only while the PCRs match
 recovery_pin_sources()
 {
 	local keyring="" environment=""
@@ -6152,14 +6102,10 @@ recovery_pin_sources()
 	echo "$keyring:$environment"
 }
 
-# The enrolled TPM2 method, for the commands that the warnings below ask
-# the user to run.  `unenroll` cannot tell "tpm2" from "tpm2+pin",
-# because both wipe the same slot.  But `enroll` can: only "tpm2+pin"
-# passes `--tpm2-with-pin=1`.  Advising "tpm2" on a machine that asks
-# for a PIN at boot would enroll it without a PIN, and nobody would
-# notice.  The same goes for the FIDO2 methods.  Only the LUKS2 header knows
-# the method.  When it cannot be read, the answer is "tpm2".  This is
-# the safe answer, and it is also the method that the machine has
+# The enrolled TPM2 method, for the commands that the warnings advise.
+# Advising "tpm2" for "tpm2+pin" would enroll without the PIN, in
+# silence.  Only the LUKS2 header knows the method.  When it cannot be
+# read, the answer is "tpm2"
 enrolled_tpm2_method()
 {
 	local dev method
@@ -6178,22 +6124,11 @@ enrolled_tpm2_method()
 	echo "tpm2"
 }
 
-# A PIN that cannot be read here is the normal state, not a problem.
-# `systemd-pcrlock` always seals one in the policy metadata.  The
-# keyring copy lives $keyctl_timeout seconds and never survives a
-# reboot.  After that, every update unseals the sealed PIN with no help,
-# because the PCRs still match the policy that sealed it.
-#
-# The dead end is when that unseal fails.  A bound PCR that moved out of
-# the values that the policy accepts locks the NVIndex.  Without a PIN
-# that can be read, every later `update-predictions` fails the same way
-# (github issue 250).  So this warns only when both conditions hold.
-# The check is here, and not only in `status`, because this runs on
-# every kernel and boot loader update.  Nobody runs `status` before they
-# hit the problem.  Right after a policy is written, the PCRs match by
-# construction.  So in practice this matters on the "Policy is up to
-# date" return.  That is the one path where nothing authorizes the
-# NVIndex, so a stale PCR would stay unreported until the next change
+# Warn when no recovery PIN can be read and a bound PCR is stale.  Then
+# the NVIndex can never be updated again (github issue 250).  No PIN
+# alone is normal: the sealed PIN unseals while the PCRs match.  This
+# runs on every update, mostly on "Policy is up to date", where nothing
+# else checks
 warn_no_recovery_pin()
 {
 	[ "$(recovery_pin_sources)" = ":" ] || return 0
@@ -6224,21 +6159,11 @@ explain_pcrlock_recovery()
 	warn "Without it: check that a password opens the devices, then 'sdbootutil unenroll --method=$m' and 'sdbootutil enroll --method=$m --ask-recovery-pin'"
 }
 
-# `systemd-pcrlock make-policy` must authorize the NVIndex against the
-# policy that is already stored in it.  With a recovery PIN this is a
-# PolicySigned, and no PCR takes part.  Without one, the PIN is first
-# unsealed from the TPM2.  That unseal checks the *previous* prediction
-# against the *current* PCR values.  So a PCR that moved out of what the
-# last policy accepted blocks the update.  The same failure comes back
-# at every boot.  Retrying, or making the components again, does not
-# change it.  This is github issue 250.  There, enrolling again was the
-# only way out, and nobody could say why
-#
-# The strings come from `tpm2_policy_super_pcr()`.  "None of the
-# alternative values" is for a PCR with several values.  The retry
-# message is for a PCR with one value that keeps not matching.  systemd
-# 258 (3ab04fbc4c) added both.  Older versions only print the
-# `Esys_PolicyOR` failure and "Failed to submit super PCR policy"
+# Without a recovery PIN, make-policy first unseals the sealed PIN.
+# That checks the previous prediction against the current PCRs.  So a
+# moved PCR blocks every update, and retrying does not help (github
+# issue 250).  The strings come from tpm2_policy_super_pcr(), added in
+# systemd 258 (3ab04fbc4c)
 explain_pcrlock_policy_error()
 {
 	local errorfile="$1"
@@ -6246,22 +6171,16 @@ explain_pcrlock_policy_error()
 	# --start-trace-code"
 	local pin_name="$2"
 
-	# A recovery PIN was used, so the PCRs were not part of the
-	# authorization.  This is a different problem.  The PIN must
-	# satisfy the PolicySigned of the NVIndex.  When the TPM2
-	# refuses the write, the PIN is wrong.  Talking about PCRs here
-	# would send the reader the wrong way
+	# With a recovery PIN no PCR takes part: a refused write means a
+	# wrong PIN
 	if [ -n "${!pin_name:+set}" ]; then
 		grep -q "Failed to write to NV index" "$errorfile" || return 0
 
 		warn "The TPM2 rejected the recovery PIN, so the NVIndex keeps the policy it had"
 
-		# The recovery key and the recovery PIN are meant to be
-		# the same secret.  Before, a key enrolled while the PIN
-		# was out of reach was published as the PIN.  A "PIN"
-		# that opens the devices comes from that mistake, and it
-		# cannot become the PIN.  `systemd-pcrlock` authorizes
-		# the NVIndex only with the PIN that sealed it
+		# A value that opens the devices is a recovery key that
+		# an old version published as the PIN.  Only the PIN
+		# that sealed the NVIndex works
 		local dev
 		for dev in "${tracked_devices[@]}"; do
 			valid_password "$dev" "$pin_name" || continue
@@ -6278,13 +6197,9 @@ explain_pcrlock_policy_error()
 	local stale
 	stale="$(policy_stale_pcrs)"
 
-	# The place where the authorization fails decides what is
-	# printed.  `tpm2_policy_super_pcr()` names the PCR that it
-	# could not satisfy.  But the same stale PCR can instead break
-	# the later `Esys_PolicyAuthorizeNV`, and that error says
-	# nothing about PCRs.  Both are the same condition.  So the
-	# second form is only used when a PCR really moved.  Any other
-	# TPM2 error in PolicyAuthorizeNV must not get this explanation
+	# A stale PCR can also break the later PolicyAuthorizeNV, whose
+	# error names no PCR.  That form counts only when a PCR really
+	# moved
 	if ! grep -qE "None of the alternative values|PCR values kept changing|Failed to submit super PCR policy|Failed to unseal PIN" "$errorfile"; then
 		[ -n "$stale" ] || return 0
 		grep -qE "Failed to submit AuthorizeNV policy" "$errorfile" || return 0
@@ -6296,13 +6211,11 @@ explain_pcrlock_policy_error()
 
 shim_changed()
 {
-	# The shim in the ESP is not the one that made the current event
-	# log.  `restore_shifts` keeps the variation of the current boot
-	# only when it differs from the one made for the installed
-	# binary
+	# The ESP shim did not make the current event log.
+	# restore_shifts keeps a variation of this boot only when it
+	# differs from the installed binary
 	local dir=/var/lib/pcrlock.d/630-shim-efi-application.pcrlock.d
-	# With nullglob, the list is empty when there is no shifted
-	# variation
+	# nullglob: empty without a shifted variation
 	local shifted=("$dir"/shift-*.pcrlock)
 
 	[ -e "$dir/generated.pcrlock" ] && [ "${#shifted[@]}" -gt 0 ]
@@ -6340,22 +6253,16 @@ get_final_pcrs()
 {
 	local pcrs="$1"
 
-	# For systemd-pcrlock, an empty "--pcr=" is not "no PCR".  It
-	# means its default list
+	# An empty --pcr= is the default list of systemd-pcrlock, not
+	# none
 	[ -n "$pcrs" ] || {
 		warn "No PCR is left for the policy"
 		return 1
 	}
 
-	# Make a JSON prediction, to get the final PCRs of the policy.
-	# The PCRs with more than 8 values are filtered out, because of
-	# the PolicyOR limit
-	#
-	# The status is read in the same command.  With `set -e`, a
-	# failing command substitution ends the shell before the error
-	# in $tmpfile is printed.  When a component was masked, the
-	# prediction runs again, because the first one had the component
-	# in place
+	# A JSON prediction gives the final PCRs.  The status is read in
+	# the same command, because set -e would end before the error is
+	# shown.  After a mask, the prediction runs again
 	local output
 	if ! output="$(predict_pcrs "$pcrs")" || \
 	   { mask_unmatched_components "$pcrs" && ! output="$(predict_pcrs "$pcrs")"; }; then
@@ -6363,36 +6270,30 @@ get_final_pcrs()
 		return 1
 	fi
 
-	# An empty prediction means that no PCR is left after the event
-	# log alignment.  A policy can still be made from it.  But that
-	# policy binds the NVIndex to no PCR, and the protection that
-	# the user asked for is gone without a word
+	# An empty prediction would bind the NVIndex to no PCR, in
+	# silence
 	[ "$output" != "{}" ] || {
 		warn "No PCR from $pcrs can be predicted, the event log cannot be aligned!\n$(cat "$tmpfile")"
 		return 1
 	}
 
-	# PCRs that participate in the policy
+	# A PCR with more than 8 values breaks the PolicyOR
 	local pcrs_policy
 	pcrs_policy="$(jq -r '[.sha256[] | select(.values | length <= 8) | .pcr] | join(",")' <<<"$output")"
 
-	# PCRs dropped because they have more than 8 values
 	local pcrs_policyor
 	pcrs_policyor="$(jq -r '[.sha256[] | select(.values | length > 8) | .pcr] | join(",")' <<<"$output")"
 
-	# A PCR dropped by the PolicyOR limit is also missing from the
-	# policy, so it is not reported twice.  The list keeps the order
-	# that the user requested
+	# A PolicyOR drop is not reported again as missing.  The order
+	# of the user is kept
 	local i pcrs_policy_missing=
 	for i in ${pcrs//,/ }; do
 		[[ ",$pcrs_policy,$pcrs_policyor," == *",$i,"* ]] || pcrs_policy_missing+="${pcrs_policy_missing:+,}$i"
 	done
 
-	# `systemd-pcrlock` can say that a PCR matches the event log,
-	# and still predict values that do not contain the current one.
-	# This happens for example when a component is replayed in the
-	# wrong order.  The policy is valid, but the device will not
-	# unseal after a reboot that changes nothing.  So it is reported
+	# pcrlock can align a PCR and still predict values without the
+	# current one (a component replayed in the wrong order).  The
+	# device would not unseal after a plain reboot
 	local pcr_current
 	for i in ${pcrs_policy//,/ }; do
 		[ -e "$tpm_sysfs/pcr-sha256/$i" ] || continue
@@ -6403,28 +6304,17 @@ get_final_pcrs()
 			warn "The prediction for PCR $i does not contain the current value"
 	done
 
-	# Dropping a PCR removes protection that the user asked for, so
-	# it is a warning and not an `info`.  `info` prints nothing
-	# without `--verbose`, and the enroll and installer paths are
-	# not verbose
+	# A warning, not info: the user asked for this protection, and
+	# enroll is not verbose
 	[ -z "$pcrs_policy_missing" ] || warn "PCRs $pcrs_policy_missing dropped from the policy (component mapping)"
 	[ -z "$pcrs_policyor" ] || warn "PCRs $pcrs_policyor dropped from the policy (PolicyOR)"
 	[ "$pcrs" = "$pcrs_policy" ] || info "Final PCRs list ($pcrs -> $pcrs_policy)"
 
-	# With `--strict` the requested list is taken literally.  If a
-	# PCR cannot be predicted, nothing is applied, and the warnings
-	# above give the reasons.  `systemd-pcrlock --strict=` does the
-	# same for the PCRs that it drops itself.  Here it is extended
-	# to the PolicyOR limit, which is our own check
-	#
-	# Without `--strict`, a smaller policy is applied.  The list
-	# usually comes from the configuration file or from the
-	# defaults.  There it can name a PCR that this machine cannot
-	# predict, and that is fine.  Refusing to update would leave the
-	# system with a stale policy after every kernel update
-	#
-	# `err` exits the command substitution of the caller.  So the
-	# caller sees a failure, and stops before it makes any policy
+	# With --strict, nothing is applied when a requested PCR cannot
+	# be predicted, also for the PolicyOR limit.  Without it a
+	# smaller policy applies: the configured list can name a PCR
+	# that this machine cannot predict.  err exits the command
+	# substitution of the caller
 	[ -z "$arg_strict" ] || [ -z "$pcrs_policy_missing$pcrs_policyor" ] || \
 		err "Not all the requested PCRs can be predicted ($pcrs -> ${pcrs_policy:-none}). No policy is applied, run without --strict to accept the subset"
 
@@ -6448,23 +6338,16 @@ recovery_pin_for_policy()
 	local keyid keyid_int
 	keyid="$(keyctl id %user:sdbootutil 2> /dev/null)" || true
 	keyid_int="$(recovery_pin_keyid)" || true
-	# For "tpm2+pin[+fido2]", PIN and %user:sdbootutil hold the TPM2 PIN
-	# that is typed at every boot.  That PIN must not also be the
-	# recovery PIN.  The recovery PIN authorizes the NVIndex again,
-	# so seeing the boot PIN once would be enough to rewrite the
-	# policy.  With --ask-pin both PINs are already asked
-	# separately.  RECOVERY_PIN and %user:sdbootutil-recovery-pin
-	# always name the recovery PIN, so they are still read.  With no
-	# source left, systemd-pcrlock makes a PIN, and it is printed
-	# later
+	# For "tpm2+pin[+fido2]", PIN and %user:sdbootutil hold the boot
+	# PIN, which must not also rewrite the policy.  Only
+	# RECOVERY_PIN and %user:sdbootutil-recovery-pin count then.
+	# With none, systemd-pcrlock makes a PIN
 	local pin_env="$env_pin"
 	if [[ "$arg_method" == tpm2+pin* ]]; then
 		pin_env=
 		keyid=
 	fi
-	# RECOVERY_PIN has only one meaning, so it wins over PIN, which
-	# has two.  For "tpm2+pin[+fido2]" it is the only environment variable
-	# that is read
+	# RECOVERY_PIN wins over PIN, which has two meanings
 	[ -z "$env_recovery_pin" ] || pin_env="$env_recovery_pin"
 	if [ -n "$arg_ask_pin$arg_ask_recovery_pin" ]; then
 		# When enrolling, ask twice
@@ -6504,10 +6387,9 @@ pcrlock_make_policy()
 	pmp_output="$(run_with_secret PIN "$pmp_pin_name" pcrlock "$@" make-policy 2>"$tmpfile")"
 }
 
-# Show the recovery PIN that `make-policy` made, if the output in the
-# variable named $1 has one.  With escrow certificates the PIN is
-# escrowed instead, and not shown.  Add it to the kernel keyring, so
-# that `sdbootutil enroll --method=recovery-key` can use it
+# Show the recovery PIN that make-policy made, from the output in the
+# variable named $1, or escrow it.  Also add it to the keyring for
+# enroll --method=recovery-key
 show_generated_recovery_pin()
 {
 	local -; set +x
@@ -6519,10 +6401,9 @@ show_generated_recovery_pin()
 	sgrp_pin="${sgrp_pin## }"
 	sgrp_pin="${sgrp_pin%% }"
 
-	# The PIN already seals the NVIndex, so it cannot be made again.  If
-	# it cannot be escrowed, it is shown: without it, a policy that does
-	# not match anymore cannot be replaced (github issue 250).  This is
-	# why `escrow_enabled`, that stops the script, is not used here
+	# The PIN seals the NVIndex and cannot be made again, so a
+	# failed escrow shows it (github issue 250).  Hence no
+	# escrow_enabled, which exits
 	if [ -n "$(escrow_certificates)" ]; then
 		if sgrp_record="$(escrow_record recovery-pin sgrp_pin '{}')"; then
 			escrow_upload "$sgrp_record"
@@ -6542,11 +6423,9 @@ show_generated_recovery_pin()
 	keyctl_add_with_timeout "sdbootutil-recovery-pin" sgrp_pin
 }
 
-# The components that `systemd-pcrlock` removes when it is asked over
-# varlink (io.systemd.PCRLock.Lock), by category of the method.  Each
-# value is the first file that it removes.  systemd fixes the
-# categories, not fwupd.  tests/unit checks them against the installed
-# systemd-pcrlock
+# The first component that systemd-pcrlock removes, per category of
+# io.systemd.PCRLock.Lock.  systemd fixes the categories.  tests/unit
+# checks them
 declare -gA pcrlock_unlockable=(
 	[firmwareCode]=250-firmware-code-early
 	[firmwareConfig]=250-firmware-config-early
@@ -6559,40 +6438,27 @@ pcrlock_unlocked()
 	grep -qsFx "$1" /run/sdbootutil/pcrlock-unlocked
 }
 
-# fwupd prepares a firmware update in two steps.  It asks
-# `systemd-pcrlock` to remove the components that the update will
-# change.  Then it asks for a new policy without them.  This function
-# runs after every connection to the systemd-pcrlock service (the
-# systemd-pcrlock@.service drop-in).  It makes that policy one of ours:
-#
-#  - The service keeps the PCRs of the current policy.  But the
-#    initrd imports the policy from the ESP, and the new policy is
-#    only in /var/lib/systemd.
-#
-#  - The components are made from the event log of this boot.  So
-#    `update-predictions` would bring back the old measurements
-#    before the update is applied.  They stay out until the next
-#    boot (the list is in /run).  Then the boot service locks them
-#    again from the new event log
+# fwupd asks systemd-pcrlock to remove the components that a firmware
+# update changes, then for a policy without them.  This runs after every
+# connection to the service (the systemd-pcrlock@.service drop-in).  It
+# publishes that policy in the ESP, where the initrd reads it.  The
+# removed components stay out until the next boot (the list is in /run)
 sync_pcrlock_policy()
 {
 	# Only for a policy that sdbootutil published
 	[ -e "${esp_root}${esp_dst}/pcrlock.json" ] || return 0
 	[ -e /var/lib/systemd/pcrlock.json ] || return 0
 
-	# A component can also be missing because sdbootutil could not
-	# make it in this boot.  It is fine to skip it until the next
-	# boot.  It would fail again, because the event log is the same
+	# A component that could not be made in this boot also counts.
+	# It would fail again until the next boot
 	local component unlocked=() previous=()
 	for component in "${pcrlock_unlockable[@]}"; do
 		[ -e "/var/lib/pcrlock.d/$component.pcrlock.d/generated.pcrlock" ] || unlocked+=("$component")
 	done
 
-	# When the update fails, fwupd puts the components back and
-	# makes a new policy.  That policy uses the PCRs of the current
-	# one, so the PCRs dropped before are still missing.  The next
-	# boot would unlock without them.  So our own policy, with all
-	# the PCRs, replaces it
+	# After a failed update, fwupd makes a policy with the PCRs of
+	# the current one, still without the dropped PCRs.  So a full
+	# policy of ours replaces it
 	[ ! -e /run/sdbootutil/pcrlock-unlocked ] || mapfile -t previous < /run/sdbootutil/pcrlock-unlocked
 	for component in "${previous[@]}"; do
 		[[ " ${unlocked[*]} " == *" $component "* ]] || update_predictions=1
@@ -6613,17 +6479,15 @@ sync_pcrlock_policy()
 	info "Published the pcrlock policy made by systemd-pcrlock${unlocked[*]:+, without ${unlocked[*]} until the next boot}"
 }
 
-# Whether the next boot is a UKI boot.  It is when the UKIs are selected
-# and there are UKI entries to predict (see
-# `select_entries_for_prediction`)
+# Whether the next boot is a UKI boot: the UKIs are selected and there
+# are UKI entries (see select_entries_for_prediction)
 next_boot_uki()
 {
 	uki_selected && jq -e 'any(.[]; .uki)' "$entryfile" > /dev/null
 }
 
-# Whether the next boot is of another kind than this one.  There are two
-# kinds.  A UKI boot is started by systemd-stub ("measured-os").  The
-# other kind boots a kernel and an initrd
+# Whether the next boot is of another kind than this one: a UKI boot
+# (measured-os), or a kernel and an initrd
 boot_kind_changes()
 {
 	local next="" this=""
@@ -6636,20 +6500,17 @@ boot_kind_changes()
 	[ "$next" != "$this" ]
 }
 
-# systemd measures "os-separator" into PCRs 0-7, 9 and 12-14 when
-# systemd-stub starts the kernel ("measured-os").  So this only happens
-# on UKI boots, before the devices are unlocked.  When the next boot is
-# of another kind than this one, the component gets a second, empty
-# variation, next to the one of the system.  Then the policy accepts
-# this boot and the next one.  pcrlock joins the file of the system and
-# this directory in one component
+# On UKI boots (measured-os), systemd measures "os-separator" into PCRs
+# 0-7, 9 and 12-14 before the devices unlock.  When the next boot is of
+# the other kind, the component gets an extra empty variation, so the
+# policy accepts both boots
 os_separator_variations()
 {
 	local dir=/var/lib/pcrlock.d/750-os-separator.pcrlock.d
 	local mask=/var/lib/pcrlock.d/750-os-separator.pcrlock
 	# Left from an earlier run in this boot.
-	# `mask_unmatched_components` masks it again when the event log
-	# does not have it
+	# mask_unmatched_components masks it again if the event log
+	# lacks it
 	rm -rf "$dir"
 	[ ! -e "$mask" ] || [ -s "$mask" ] || rm -f "$mask"
 	boot_kind_changes || return 0
@@ -6665,20 +6526,13 @@ generate_tpm2_predictions_pcrlock()
 
 	info "Generating TPM2 predictions"
 
-	# Select the affected entries
 	select_entries_for_prediction
 
-	# The kernel measures into PCR 9 the initrd that systemd-stub
-	# passes to it.  This is the .initrd of the UKI and the cpio
-	# archives that the stub makes.  One archive has the "boot
-	# secret".  The secret is unknown before the first boot of a
-	# UKI, and the archives use internal formats of the stub.  So
-	# PCR 9 is not predicted for a UKI.  The signed PCR 11 policy
-	# covers the initrd and the command line of the UKI instead.
-	# The rule is the same as in `select_entries_for_prediction`:
-	# PCR 9 is left out while the UKIs are selected and there are
-	# UKI entries to predict.  When the UKIs are no longer selected,
-	# PCR 9 is back in the policy
+	# For a UKI, PCR 9 has the cpio archives that systemd-stub
+	# makes, one with the boot secret, unknown before the first
+	# boot.  So PCR 9 is not predicted for UKIs, and the signed PCR
+	# 11 policy covers their initrd and command line.  The rule is
+	# the one of select_entries_for_prediction
 	if [[ ",$pcrs," == *",9,"* ]] && next_boot_uki; then
 		info "The UKIs are selected, PCR 9 is left out of the policy"
 		pcrs="$(remove_pcr "$pcrs" 9)"
@@ -6725,9 +6579,8 @@ generate_tpm2_predictions_pcrlock()
 		pcrlock_secureboot_sbatlevel
 	fi
 
-	# `lock-gpt` uses / by default.  But the firmware measures the
-	# GPT of the disk that the boot application was loaded from.
-	# That is the disk of our ESP
+	# The firmware measures the GPT of the disk of the boot
+	# application (our ESP), not of /
 	shift_component 600-gpt
 	pcrlock lock-gpt "$esp_root"
 
@@ -6735,7 +6588,7 @@ generate_tpm2_predictions_pcrlock()
 	#   - Removable media with shim: BOOTX64.EFI, grub.efi
 	#   - Removable media w/out shim: BOOTX64.EFI
 	#   - Installed system with shim: shim.efi, grub.efi
-	#   - Installed system w/out shim and grub2-bls: grub.efi
+	#   - Installed system w/out shim and grub2-bls: grubbls.efi
 	#   - Installed system w/out shim and systemd-boot: systemd-bootx64.efi
 	local shim_path bootloader_path
 	if is_shim_installed; then
@@ -6761,8 +6614,6 @@ generate_tpm2_predictions_pcrlock()
 	fi
 
 	if [ -n "$shim_path" ]; then
-		# 630-shim-efi-application is not part of the pcrlock
-		# standards
 		shift_component 630-shim-efi-application
 		track_esp_file "${shim_path}"
 		pcrlock \
@@ -6771,8 +6622,6 @@ generate_tpm2_predictions_pcrlock()
 			"${shim_path}"
 	fi
 
-	# 640-boot-loader-efi-application is not part of the pcrlock
-	# standards.  It measures the grub or systemd-boot EFI binary
 	shift_component 640-boot-loader-efi-application
 	track_esp_file "${bootloader_path}"
 	pcrlock \
@@ -6793,14 +6642,9 @@ generate_tpm2_predictions_pcrlock()
 
 	restore_shifts
 
-	# `dracut-pcr-signature` imports the copy in the ESP.  This copy
-	# can be missing after a new ESP installation.  Both copies are
-	# the same, so a missing one is restored from the other.  This
-	# alone does not need a new policy.
-	#
-	# The local copy matters too, because it stores the PIN that
-	# `systemd-pcrlock` needs to update the NVIndex.  Without it, a
-	# new policy cannot replace the current one
+	# dracut-pcr-signature imports the ESP copy, and the local copy
+	# holds the PIN that make-policy needs.  Both are the same, so a
+	# missing one is restored from the other, with no new policy
 	if [ -e /var/lib/systemd/pcrlock.json ] && [ ! -e "${esp_root}${esp_dst}/pcrlock.json" ]; then
 		dbg "Restoring the pcrlock policy in the ESP"
 		cp /var/lib/systemd/pcrlock.json "${esp_root}${esp_dst}" || \
@@ -6811,30 +6655,17 @@ generate_tpm2_predictions_pcrlock()
 			warn "Cannot restore the pcrlock policy from the ESP"
 	fi
 
-	# Decide if the current policy can be kept.  Do it before any
-	# expensive step (`predict` and `make-policy`), and before
-	# asking for any PIN.
-	#
-	# The hashes that can be part of the policy are compared with
-	# the hashes used to build the current policy.  They are not
-	# compared with the hashes from before the components were made
-	# again.  This is because
-	# `sdbootutil-update-predictions.service` also makes the
-	# components at boot.  So a firmware change is already in
-	# `/var/lib/pcrlock.d` before the user can run this command.
-	# Comparing with the state of this run would hide such a change
-	# forever, and only wiping `/var/lib/pcrlock.d` would fix it.
-	#
-	# Repeated hashes add no new values, so the list has no
-	# duplicates
+	# Decide if the policy can be kept before predict, make-policy
+	# or any PIN prompt.  Compare with the hashes of the current
+	# policy, not of this run: the boot service remakes the
+	# components first, so a firmware change would stay hidden
+	# forever
 	local post_hashes
 	post_hashes="$(get_predicted_hashes)"
 
-	# A PCR that cannot be predicted is dropped from the policy.
-	# The reason is often temporary: it is about the current event
-	# log, and the next boot fixes it.  The components do not need
-	# to change for that.  So with the hashes alone, the smaller
-	# policy would be kept forever
+	# A dropped PCR is often fixed by the next boot with no
+	# component change.  So the hashes alone would keep the smaller
+	# policy forever
 	local missing_pcrs extra_pcrs
 	missing_pcrs="$(policy_missing_pcrs "$pcrs")"
 	extra_pcrs="$(policy_extra_pcrs "$pcrs")"
@@ -6842,14 +6673,11 @@ generate_tpm2_predictions_pcrlock()
 	if [ -n "$arg_force" ]; then
 		dbg "A new policy is forced (--force)"
 	elif [ ! -e /var/lib/systemd/pcrlock.json ]; then
-		# There is no policy to keep, whatever the components
-		# are
 		dbg "Missing /var/lib/systemd/pcrlock.json"
 	elif [ ! -e /var/lib/sdbootutil/pcrlock-hashes ]; then
-		# The policy was made by a version that did not track
-		# the hashes, so there is nothing to compare with.
-		# `make-policy` will see that the prediction is the
-		# same, and will not touch the NVIndex
+		# A version that did not track the hashes made the
+		# policy.  make-policy leaves the NVIndex alone if the
+		# prediction is the same
 		dbg "Missing /var/lib/sdbootutil/pcrlock-hashes"
 	elif ! echo "$post_hashes" | cmp -s - /var/lib/sdbootutil/pcrlock-hashes; then
 		dbg "The components changed since the current policy was created"
@@ -6862,14 +6690,10 @@ generate_tpm2_predictions_pcrlock()
 		return 0
 	fi
 
-	# shim raises `SbatLevel` to the level built into its binary,
-	# and measures it into PCR 7 before the volume is unlocked.
-	# When the shim in the ESP did not make the current event log,
-	# the new value is unknown here.  So PCR 7 is left out of this
-	# policy.  `sdbootutil-update-predictions.service` adds it back
-	# on the next boot, when the event log has the measurement
-	# The same when the default entry has another certificate (see
-	# `uki_signer_changed`)
+	# shim measures its SbatLevel into PCR 7 before the unlock.  A
+	# new ESP shim makes that value unknown, and so does a default
+	# entry with another certificate (uki_signer_changed).  The boot
+	# service adds PCR 7 back at the next boot
 	local pcr7_new=""
 	if [[ ",$pcrs," == *",7,"* ]]; then
 		if shim_changed; then
@@ -6890,52 +6714,39 @@ generate_tpm2_predictions_pcrlock()
 	local final_pcrs
 	final_pcrs="$(get_final_pcrs "$pcrs")" || return 1
 
-	# If the prediction fails, the system asks for a password at
-	# boot.  Then the recovery PIN can be used to enroll again.  To
-	# register a recovery PIN, the installer (sdbootutil-enroll,
-	# YaST) calls this script with the "sdbootutil-recovery-pin"
-	# entry in the %u keyring (or the deprecated "sdbootutil-pin"
-	# and "sdbootutil" entries).  To enroll again, use the same
-	# entry, the RECOVERY_PIN or PIN environment variables, or the
-	# --ask-recovery-pin parameter.
+	# After a failed prediction the boot asks for a password, and
+	# the recovery PIN allows a new enrollment.  The installer
+	# registers it in %user:sdbootutil-recovery-pin (deprecated:
+	# sdbootutil-pin, sdbootutil).  To enroll again, use that entry,
+	# RECOVERY_PIN, PIN or --ask-recovery-pin
 	local pin
 	local extra=()
 	recovery_pin_for_policy pin extra
 
-	# Rewrite the NV index even when systemd-pcrlock sees no change
-	# in the prediction
+	# Rewrite the NVIndex even when the prediction did not change
 	[ -z "$arg_force" ] || extra+=("--force")
 
-	# `systemd-pcrlock` skips the update when the new prediction is
-	# the same as the one in the current policy.  It does this
-	# before it authenticates against the TPM2.  So the recovery PIN
-	# is never used, and a wrong one is accepted without a word.
-	# The policy file is written only when the NVIndex is updated.
-	# So the file tells both cases apart
+	# systemd-pcrlock skips an unchanged prediction before it
+	# authenticates, so a wrong recovery PIN passes in silence.  The
+	# policy file changes only when the NVIndex is written, so it
+	# tells both cases apart
 	local policy_digest=
 	[ ! -e /var/lib/systemd/pcrlock.json ] || \
 		policy_digest="$(sha256sum < /var/lib/systemd/pcrlock.json)"
 
-	# As in `get_final_pcrs`, the status is read in the same
-	# command.  A separate line would not work: `set -e` would end
-	# the script there, without printing the reason that
-	# `systemd-pcrlock` left in $tmpfile
+	# The status is read in the same command, as in get_final_pcrs
 	local output
 	local pcrlock_status=0
 	pcrlock_make_policy pin output --pcr="$final_pcrs" "${extra[@]}" || pcrlock_status=$?
 
-	# `make-policy` also writes the policy as a credential.
-	# systemd-stub passes it to the initrd of every UKI.  It is
-	# measured into PCR 9 and PCR 12, and a policy cannot predict
-	# its own digest.  So neither PCR could be sealed for a UKI.
-	# Instead, the initrd gets the policy from the ESP
-	# (dracut-pcr-signature).  There is no option to skip the
-	# credential, so it is removed here
+	# make-policy also writes the policy as a credential for the
+	# initrd of every UKI.  It is measured into PCR 9 and 12, and a
+	# policy cannot predict its own digest.  No option skips it, so
+	# it is removed.  The initrd reads the policy from the ESP
+	# (dracut-pcr-signature)
 	rm -f "${boot_root}/loader/credentials/pcrlock.${entry_token}.cred"
 
-	# `systemd-pcrlock` explains on stderr what it did.  The
-	# messages are lost when the command succeeds, so they are shown
-	# here in debug mode
+	# The stderr of systemd-pcrlock is lost on success
 	dbg_cat "$tmpfile"
 
 	if [ "$pcrlock_status" -ne 0 ]; then
@@ -6943,12 +6754,9 @@ generate_tpm2_predictions_pcrlock()
 		explain_pcrlock_policy_error "$tmpfile" pin
 		return 1
 	elif show_generated_recovery_pin output; then
-		# A recovery key that is already in the LUKS2 header was
-		# made equal to the recovery PIN of that time.
-		# `enroll_recovery_key` says so when it enrolls it.
-		# This PIN is a new one, so from now on they are two
-		# different secrets.  The value printed above is the
-		# only copy of the new PIN
+		# An enrolled recovery key equals the old recovery PIN.
+		# This new PIN is a different secret, and the value
+		# printed above is its only copy
 		local rdev
 		for rdev in "${tracked_devices[@]}"; do
 			have_slot "$rdev" "recovery" || continue
@@ -6963,28 +6771,22 @@ generate_tpm2_predictions_pcrlock()
 		return 1
 	}
 
-	# Track the hashes used for this policy, so a later run can
-	# detect that the components diverged from it
+	# So a later run can see that the components changed
 	echo "$post_hashes" > /var/lib/sdbootutil/pcrlock-hashes
 
-	# Publish the policy in the ESP, so that dracut-pcr-signature
-	# can import it
+	# dracut-pcr-signature imports the ESP copy
 	cp /var/lib/systemd/pcrlock.json "${esp_root}${esp_dst}" || \
 		warn "Cannot copy the pcrlock policy into the ESP"
 
-	# With --force the NVIndex is always written, but the policy
-	# file can still be the same.  The serializations of the
-	# NVIndex, the SRK and the sealed PIN are reused from the old
-	# policy.  Only the prediction can make the file different
+	# With --force the NVIndex is written even when the file stays
+	# the same.  Only a new prediction changes the file
 	if [ -n "$arg_force" ] || \
 	    [ "$policy_digest" != "$(sha256sum < /var/lib/systemd/pcrlock.json)" ]; then
 		echo "NVIndex policy created"
 	else
 		info "The prediction did not change, so the NVIndex was not updated"
-		# Only the TPM2 can tell if the recovery PIN is correct.
-		# It checks the PIN when the NVIndex is written.
-		# Without this message, a wrong PIN looks accepted,
-		# because the command succeeds
+		# Only the TPM2 validates the recovery PIN, when it
+		# writes the NVIndex
 		[ -z "${pin:+set}" ] || \
 			warn "The recovery PIN was not needed, so it was not validated. Use --force to rewrite the NVIndex with it"
 	fi
@@ -7014,10 +6816,9 @@ get_device_password()
 	local from_keyring=()
 	local candidates=()
 
-	# %user:cryptenroll is read first.  systemd-cryptenroll reads it
-	# by itself, so when it already opens the device there is
-	# nothing to add.  It can hold several passwords, one per
-	# device, separated by NUL
+	# systemd-cryptenroll reads %user:cryptenroll by itself, so it
+	# goes first.  It can hold one password per device, separated by
+	# NUL
 	if keyid="$(keyctl id %user:cryptenroll 2> /dev/null)"; then
 		mapfile -d '' -t from_keyring < <(keyctl pipe "$keyid")
 	fi
@@ -7026,14 +6827,12 @@ get_device_password()
 	# password, so it is tried first
 	[ -z "$env_current_pw" ] || candidates+=("$env_current_pw")
 
-	# PW, KEY, RECOVERY_PIN and the %user:sdbootutil* entries hold
-	# the *new* secret for the password, recovery-key and tpm2+pin
-	# methods.  During the first enrollment they can hold the
-	# recovery PIN, which is then also the recovery key.  So every
-	# candidate is checked before it is used.  Adding a wrong one is
-	# not harmless: keyctl replaces the payload, so a valid password
-	# would be lost.  Because of this check, %user:sdbootutil is not
-	# ambiguous here, and it is not deprecated as a candidate
+	# The other sources hold the new secret of the password,
+	# recovery-key and tpm2+pin methods, or the recovery PIN at the
+	# first enrollment.  So each candidate is tested: keyctl
+	# replaces the payload, and a wrong one would lose a valid
+	# password.  Because of the test, %user:sdbootutil is not
+	# ambiguous here
 	[ -z "$env_pw" ] || candidates+=("$env_pw")
 	[ -z "$env_key" ] || candidates+=("$env_key")
 	[ -z "$env_recovery_pin" ] || candidates+=("$env_recovery_pin")
@@ -7044,9 +6843,8 @@ get_device_password()
 		fi
 	done
 
-	# Each wrong candidate costs one Argon2 per keyslot, and the
-	# sources often hold the same value.  So each value is tried
-	# only once
+	# Each wrong candidate costs one Argon2 per keyslot, so each
+	# value is tried once
 	local in_keyring=
 	local -A tried=()
 	for candidate in "${from_keyring[@]}"; do
@@ -7067,9 +6865,8 @@ get_device_password()
 		done
 	fi
 
-	# Ask for the password only as a last resort, and only with
-	# --ask-current-pw.  Any other --ask-* option also means that
-	# someone is at a terminal and can type it
+	# Ask only as a last resort, when an --ask-* option says that
+	# someone is at a terminal
 	if [ -z "$pw" ] && [ -n "$arg_ask_key$arg_ask_pin$arg_ask_recovery_pin$arg_ask_pw$arg_ask_current_pw$arg_ask_fido2_pin" ]; then
 		ask_password "Password for $dev" pw
 		valid_password "$dev" pw || {
@@ -7098,13 +6895,10 @@ jq_tpm2_token_defs='
 	def signed: has("tpm2_pubkey");
 '
 
-# systemd-cryptsetup tries the LUKS2 tokens by itself.  So a TPM2 slot
-# still opens the device when /etc/crypttab does not ask for it.  But
-# then nothing updates its policy: `generate_tpm2_predictions` and the
-# boot service both look for "tpm2-device" in /etc/crypttab.  The slot
-# works until the next change of a sealed PCR.  Then the boot asks for
-# the password.  Only the pcrlock policy needs the update.  A signed
-# policy does not
+# systemd-cryptsetup tries the LUKS2 tokens by itself, so a TPM2 slot
+# works without "tpm2-device" in /etc/crypttab.  But nothing updates its
+# pcrlock policy, and the boot asks for the password after the next
+# change of a sealed PCR.  A signed policy needs no update
 has_pcrlock_slot()
 {
 	luks_header "${1:?}" | jq -e "$jq_tpm2_token_defs"'any(.tokens[]?; pcrlock)' > /dev/null
@@ -7143,11 +6937,9 @@ generate_tpm2_predictions()
 		return 0
 	}
 
-	# `is_pcr_oracle` is false once the pcr-oracle package is gone.  But
-	# the LUKS2 token can still require a signed PCR policy, and nothing
-	# signs it anymore.  Then the pcrlock predictions are updated, but the
-	# TPM2 unlock keeps falling back to the password.  Only a
-	# re-enrollment fixes that
+	# Without the pcr-oracle package, the LUKS2 token can still need
+	# a signed PCR policy.  Nothing signs it, so the unlock falls
+	# back to the password until a new enrollment
 	local dev
 	if detect_tracked_devices; then
 		for dev in "${tracked_devices[@]}"; do
@@ -7156,28 +6948,21 @@ generate_tpm2_predictions()
 		done
 	fi
 
-	# PCR 15 is bound in the TPM2 slots, not in the policy (see
-	# `pcr15_slot_value`).  Older versions described PCR 15 with these
-	# components.  Remove them, and the files that tracked them
+	# PCR 15 is bound in the TPM2 slots (see pcr15_slot_value).  Old
+	# versions described it with these components
 	rm -fr /var/lib/pcrlock.d/790-volume-key-*.pcrlock.d \
 	       /var/lib/pcrlock.d/795-leave-initrd.pcrlock \
 	       /var/lib/sdbootutil/crypttab.sha1
 
 	generate_tpm2_predictions_pcrlock
 
-	# This warning comes only after the policy is good.
-	# `generate_tpm2_predictions_pcrlock` leaves the script when it fails.
-	# In that case `explain_pcrlock_policy_error` already talks about the
-	# missing PIN.  Here the warning also covers the exit with "Policy is
-	# up to date".  That exit is the common one, and without this warning
-	# nothing would be said
+	# Reached only with a good policy, mostly on "Policy is up to
+	# date", where nothing else warns
 	warn_no_recovery_pin
 
-	# The policy that was just written covers the entry that the boot
-	# loader selects, so the machine still unlocks.  But when the default
-	# snapshot and the default entry diverge, one of the few slots is
-	# spent on a snapshot that nothing is going to boot.  grub2-bls has
-	# only two slots
+	# When the default snapshot and the default entry diverge, a
+	# policy slot goes to a snapshot that nothing boots.  grub2-bls
+	# has only two
 	warn_default_snapshot_diverged
 }
 
@@ -7186,25 +6971,17 @@ have_tracked_devices()
 	[ "${#tracked_devices[@]}" -gt 0 ]
 }
 
-# A LUKS2 device is managed by sdbootutil when /etc/crypttab has a line
-# for it, unless that line carries the "x-sdbootutil.ignore" option.
-#
-# The question is which crypttab line describes this device.
-# `is_same_device` answers it, the same way as in `add_crypttab_option`.
-# Searching the file for the name of the device is wrong in four ways.
-# First, the match is not anchored to the device field, so a mention
-# inside a comment counts.  Second, "." and "-" in a path are regular
-# expression syntax.  Third, "/dev/sda2" is found in "/dev/sda21".
-# Fourth, a line that names the device by "PARTUUID=", "LABEL=" or
-# "PARTLABEL=" is not found at all.  That silently leaves the device
-# unmanaged
+# A LUKS2 device is tracked when an /etc/crypttab line names it, without
+# "x-sdbootutil.ignore".  is_same_device matches the device field, as in
+# add_crypttab_option.  A text search would match comments, partial
+# paths and regex syntax, and miss PARTUUID=, LABEL= and PARTLABEL=
+# names
 is_tracked_device()
 {
 	local dev="${1:?}"
 	local name device key opts
 
-	# With no crypttab, nothing can exclude the device, and nothing can
-	# name it either
+	# No crypttab: nothing excludes the device
 	[ -e /etc/crypttab ] || return 0
 
 	while read -r name device key opts; do
@@ -7222,13 +6999,11 @@ is_tracked_device()
 	return 1
 }
 
-# The anchor: the device that measures its volume key into PCR 15.  It
-# is the first tracked device behind the root file system (a btrfs can
-# span several devices).  It is unlocked first.  Its slots are bound to
-# PCR 15 while PCR 15 is still zero, so they only unseal in the initrd.
-# "Tracked" means the same as in `detect_tracked_devices`, but
-# --devices does not limit it.  This is because the anchor is a
-# property of the boot
+# The anchor measures its volume key into PCR 15.  It is the first
+# tracked device behind the root file system, and it is unlocked first.
+# Its slots are bound to PCR 15 at zero, so they unseal only in the
+# initrd.  --devices does not limit it: the anchor is a property of the
+# boot
 measure_anchor()
 {
 	local uuid path dev fstype
@@ -7247,13 +7022,11 @@ measure_anchor()
 	return 1
 }
 
-# The value of PCR 15 once the anchor "$1" is measured.  With "$2" set
-# to leave-initrd, the value after the end of the initrd too.  The
-# value is taken from the measurement log of this boot.  The digest is
-# the one that systemd-cryptsetup computed from the volume key, so
-# sdbootutil never reads the volume key.  Fails when the anchor was not
-# measured in the initrd of this boot.  Also fails when the log does
-# not explain the current PCR 15
+# PCR 15 once the anchor $1 is measured, and with $2=leave-initrd after
+# the initrd too.  The value comes from the measurement log of this
+# boot, never from the volume key.  Fails when the anchor was not
+# measured in this initrd, or when the log does not explain the current
+# PCR 15
 pcr15_bound_value()
 {
 	local anchor="${1:?}"
@@ -7283,11 +7056,10 @@ pcr15_bound_value()
 	} | pcr15_replay
 }
 
-# The /etc/crypttab inside the initrd of the default entry.  dracut
-# copies there the devices that the initrd unlocks.  These are not only
-# the ones marked x-initrd.attach (the resume device is one example).
-# `read_initrd_crypttab` reads it into "initrd_crypttab_cache" once per
-# run, as reading it means decompressing the initrd
+# The /etc/crypttab in the initrd of the default entry: the devices that
+# it unlocks, not only the x-initrd.attach ones (resume).
+# read_initrd_crypttab caches it once per run, since it decompresses the
+# initrd
 initrd_crypttab_cache=
 initrd_crypttab_read=
 read_initrd_crypttab()
