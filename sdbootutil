@@ -8549,33 +8549,14 @@ unenroll()
 	fi
 }
 
-# Every full disk encryption report starts with the same two questions.
-# How is this machine encrypted?  Will the TPM2 open it on the next
-# boot?  Answering them by hand means reading `cryptsetup luksDump`,
-# /etc/crypttab, /var/lib/systemd/pcrlock.json, /var/lib/pcrlock.d, the
-# LUKS2 tokens and the journal.  It also means knowing how they relate.
-# That is the first exchange of every issue, and half of the issues are
-# closed without the answer ever arriving
-#
-# Everything here only reads, so it is safe to ask a reporter to run
-# it.  No policy is created, no keyring entry is written, the NVIndex
-# is not touched and no file changes.  It also has to say something
-# useful on a machine whose TPM2 is unusable, whose policy is missing,
-# or that is not enrolled at all.  This is why so much of it reads
-# "unknown"
-#
-# No secret is ever printed, only whether it exists.  The recovery PIN,
-# the recovery key and the volume key are named, never shown
-#
-# Each section prints as it is probed.  jq is used only to parse what
-# other tools produce: the LUKS2 header, `bootctl list`, the pcrlock
-# policy and the measurement log.  This way a probe that dies half way
-# costs one section, not the whole report
+# status only reads: no policy, keyring entry, NVIndex or file changes.
+# It must still say something on a machine without a usable TPM2, a
+# policy or an enrollment, so much of it reads "unknown".  No secret
+# is printed, only whether it exists.  Each section prints as it is
+# probed, so a probe that dies costs one section
 
-# The label is padded so that every value in the report starts at the
-# same column.  This makes a wrong value easy to find.  Device rows are
-# indented one level more and padded two characters less, so their
-# values still line up with the rest
+# Pad the label so every value starts at the same column.  Device rows
+# are indented one level more and padded two characters less
 status_row()
 {
 	printf '  %-17s%s\n' "${1}:" "$2"
@@ -8597,19 +8578,15 @@ status_join()
 	echo "$out"
 }
 
-# The state that the trailing warnings need.  It is the only thing
-# that passes from one section to another.  Each variable is set while
-# its section prints
+# The state that the trailing warnings need, set by each section
 status_policy_backend=
 status_policy_stale=
 status_tpm2_device=
 status_pin_reachable=
 status_dangling=
 
-# Whether "$status_dangling" holds this entry.  The names in
-# "$status_dangling" end with ".conf".  The boot loader interface
-# variables leave out the ".conf", so both spellings are tried.  This is
-# the same workaround as in `status_boot`
+# Whether "$status_dangling" holds this entry.  The boot loader
+# variables leave out ".conf", so both spellings are tried
 status_is_dangling()
 {
 	local id="$1"
@@ -8621,9 +8598,8 @@ status_is_dangling()
 
 crypttab_field()
 {
-	# Print a field of the crypttab line that describes this device, if
-	# there is one.  `is_same_device` finds the line.  `is_tracked_device`
-	# and `add_crypttab_option` find it the same way
+	# A field of the crypttab line of this device, found as in
+	# is_tracked_device
 	local dev="${1:?}"
 	local field="${2:?}"
 	local name device key opts
@@ -8647,8 +8623,7 @@ status_device()
 	local dev="${1:?}" anchor="${2:-}"
 	local header name opts
 
-	# A header that cannot be read does not stop the report.  It explains
-	# why the device does not open, so the report shows it
+	# An unreadable header explains a device that does not open
 	header="$(luks_header "$dev" 2> /dev/null)" || header=""
 	name="$(crypttab_field "$dev" name)"
 	opts="$(crypttab_field "$dev" options)"
@@ -8657,17 +8632,10 @@ status_device()
 	is_tracked_device "$dev" 2> /dev/null || tracked=
 	[[ "$opts" != *"x-sdbootutil.ignore"* ]] || ignored=1
 
-	# The keyslots come from the LUKS2 JSON.  They do not come from the
-	# "SLOT TYPE" column of `systemd-cryptenroll`, because that column calls
-	# "other" every type that it does not know.  A slot that no token points
-	# at is a plain password.  The password is the only thing that still
-	# opens the device when the TPM2 refuses.  So this fact must be right
-	#
-	# A "tpm2_pubkey" in the token means that a shard of the sealed key is
-	# locked to a signed PCR policy.  Then unlocking also needs a
-	# tpm2-pcr-signature.json.  "tpm2_pcrlock" means the NVIndex policy
-	# instead.  These are two different backends.  Each one needs a
-	# different place to look next
+	# From the LUKS2 JSON: cryptenroll shows every unknown token as "other".
+	# A slot without a token is a password, the way in when the TPM2
+	# refuses.  "tpm2_pubkey" is a signed PCR policy, "tpm2_pcrlock" the
+	# NVIndex
 	local slots=""
 	[ -z "$header" ] || slots="$(jq -r "$jq_tpm2_token_defs"'
 		(.tokens // {}) as $tokens |
@@ -8696,14 +8664,12 @@ status_device()
 		methods+=("$method")
 	done <<<"$slots"
 
-	# Sorted and without repeats, so that the same machine always gives
-	# the same output
+	# Sorted and unique: the same machine gives the same output
 	local unique=()
 	[ "${#methods[@]}" -eq 0 ] || \
 		mapfile -t unique < <(printf '%s\n' "${methods[@]}" | sort -u)
 
-	# A device that only the TPM2 can open becomes unopenable after one
-	# firmware update.  The report warns about it
+	# Only the TPM2 opens it: one firmware update can lock it out
 	local tpm2_only="" m person_method=tpm2+pin
 	if [ "${#unique[@]}" -gt 0 ]; then
 		tpm2_only=1
@@ -8714,17 +8680,14 @@ status_device()
 		done
 	fi
 
-	# A device that is not in /etc/crypttab is only listed with
-	# --full.  The caller counts it
+	# Untracked devices only with --full
 	[ -n "$arg_full" ] || [ -n "$tracked" ] || [ -n "$ignored" ] || return 1
 
-	# A slot bound to PCR 15 only unseals in the initrd.  Some devices are
-	# not unlocked by the initrd.  Their slots unseal after the initrd, so
-	# they also unseal on the running system (see `pcr15_slot_value`)
+	# Only the devices that the initrd opens are bound to the initrd.  The
+	# others unseal on the running system (see pcr15_slot_value)
 	local binding=none where="" bound="opens it only in the initrd"
 	[ -z "$header" ] || binding="$(tpm2_slot_binding "$dev" "$header")"
-	# The anchor is opened in the initrd.  Only the other devices need
-	# the crypttab of the initrd
+	# Only the devices after the anchor need the crypttab of the initrd
 	if [[ "$binding" == bound* ]] && [[ "$opts" != *"tpm2-measure-pcr=yes"* ]]; then
 		read_initrd_crypttab
 		[ "$(device_stage "$dev" "$anchor")" != late ] || bound="opens it after the initrd, also on the running system"
@@ -8795,10 +8758,8 @@ status_devices()
 
 	detect_tracked_devices > /dev/null 2>&1 || :
 
-	# All the LUKS2 devices are listed, not only the tracked ones.  Some
-	# devices are missing from /etc/crypttab, or carry "x-sdbootutil.ignore".
-	# Such a device can explain a boot that asks for an unexpected password.
-	# So it is listed and marked
+	# Every LUKS2 device, also untracked or ignored ones: they can explain
+	# an unexpected password prompt
 	while read -r dev fstype; do
 		[ "$fstype" = 'crypto_LUKS' ] || continue
 		cryptsetup isLuks --type luks2 "$dev" 2> /dev/null || continue
@@ -8811,7 +8772,6 @@ status_devices()
 		return 0
 	fi
 
-	# The anchor is the same for every device, so it is read once
 	local anchor others=0
 	anchor="$(measure_anchor 2> /dev/null)" || anchor=
 	for dev in "${all[@]}"; do
@@ -8837,10 +8797,9 @@ status_policy()
 		return 0
 	}
 
-	# The two copies must be identical.  `dracut-pcr-signature` imports
-	# the copy in the ESP.  The local copy stores the sealed PIN that
-	# `systemd-pcrlock` needs to replace the NVIndex.  A machine with only
-	# one of them still boots, but the *next* update fails
+	# dracut-pcr-signature imports the ESP copy.  The local copy has the
+	# sealed PIN that replacing the NVIndex needs.  With only one, the
+	# machine boots but the next update fails
 	local esp_state="missing"
 	if [ -e "$esp_policy" ]; then
 		if [ ! -e "$policy" ]; then
@@ -8852,29 +8811,23 @@ status_policy()
 		fi
 	fi
 
-	# `is_pcr_oracle` is also a backend, and it leaves no pcrlock.json.
-	# Then everything read from that file is unknown.  Unknown is not the
-	# same as absent
+	# pcr-oracle leaves no pcrlock.json: then the values are unknown, not
+	# absent
 	local have_policy="" bank="sha256"
 	if [ -e "$policy" ]; then
 		have_policy=1
 		bank="$(jq -r '.pcrBank // "sha256"' < "$policy")"
 	fi
 
-	# The list is rebuilt, not printed as it is.  So a list with an empty
-	# or a repeated field looks like the rest of the report
 	local requested="" i
 	for i in ${FDE_SEAL_PCR_LIST//,/ }; do
 		[ -n "$i" ] || continue
 		[ -n "$requested" ] && requested="$requested,$i" || requested="$i"
 	done
 
-	# The signed PCR 11 of a UKI does not see the Secure Boot state (PCR
-	# 7).  It also does not see a changed command line or addon (PCR 12).
-	# With Secure Boot on, systemd-stub ignores an edited command line and
-	# refuses unsigned addons.  So only PCR 7 matters.  With Secure Boot
-	# off, systemd-stub accepts both, and only PCR 12 sees them.  The user
-	# chooses the PCRs, so this is only a warning
+	# The signed PCR 11 of a UKI does not see PCR 7 or PCR 12.  With Secure
+	# Boot the stub ignores an edited command line and refuses unsigned
+	# addons, so only PCR 7 matters.  Without, only PCR 12 sees them
 	if uki_selected; then
 		if is_secure_boot; then
 			[[ ",$requested," == *",7,"* ]] || \
@@ -8890,12 +8843,9 @@ status_policy()
 		return 0
 	}
 
-	# For every bound PCR, find three things.  First, how many alternative
-	# values the policy accepts.  Second, how far that is from the limit.
-	# Past the limit, the PCR is dropped from the next policy.  Third,
-	# whether the current value in the TPM2 is one of them.  The TPM2 checks
-	# exactly this when the NVIndex must be re-authorized.  Reading it needs
-	# two files and no credential
+	# Per bound PCR: the values the policy accepts, the room left before
+	# the PolicyOR limit, and whether the current value is one of them.
+	# The TPM2 checks this to re-authorize the NVIndex
 	local values current mark match bound=() unmatched=() details=()
 	while read -r i; do
 		bound+=("$i")
@@ -8904,8 +8854,7 @@ status_policy()
 			mark="?"
 			match="cannot be read"
 		else
-			# sysfs writes the values in upper case.  The policy has them in
-			# lower case
+			# sysfs is upper case, the policy lower case
 			current="$(tr '[:upper:]' '[:lower:]' < "$tpm_sysfs/pcr-$bank/$i")"
 			if jq -e --arg c "$current" --argjson p "$i" \
 			      '.pcrValues[] | select(.pcr == $p) | .values | index($c)' \
@@ -8918,8 +8867,7 @@ status_policy()
 				unmatched+=("$i")
 			fi
 		fi
-		# The mark is the first thing the eye sees.  So it marks the PCR
-		# that does not match, not the ones that match
+		# Mark the PCR that does not match
 		details+=("   $mark PCR $i: $values value(s), $((8 - values)) before the PolicyOR limit, current value $match")
 	done < <(jq -r '.pcrValues[].pcr' < "$policy")
 
@@ -8975,10 +8923,8 @@ status_policy()
 	[ -z "$never" ] || status_row "PCR list" "PCR $never cannot be in the pcrlock policy now, remove it from FDE_SEAL_PCR_LIST"
 	[ -n "$missing_list" ] || return 0
 
-	# Only a prediction tells why a PCR was dropped.  `systemd-pcrlock
-	# predict` takes seconds.  So it runs only when there is something to
-	# explain.  The usual report has every requested PCR bound, and stays
-	# instant
+	# Only a prediction tells why a PCR was dropped, and it takes seconds.
+	# So it runs only when something is missing
 	local prediction="" pcrlock_status=0
 	info "Predicting PCRs to find out why $missing_list were dropped, this takes a few seconds"
 	prediction="$(SYSTEMD_LOG_LEVEL=warning pcrlock --pcr="$FDE_SEAL_PCR_LIST" --json=short predict 2> /dev/null)" || pcrlock_status=$?
@@ -8993,8 +8939,6 @@ status_policy()
 			reason="too many alternative values for the PolicyOR"
 		elif jq -e --argjson p "$i" '[.sha256[]? | select(.pcr == $p)] | length > 0' \
 			<<<"$prediction" > /dev/null; then
-			# The PCR can be predicted now, but the policy does not bind it.
-			# So the policy is older than the prediction
 			reason="predictable now, the policy is older than the components"
 		else
 			reason="no component matches the event log"
@@ -9003,21 +8947,17 @@ status_policy()
 	done
 }
 
-# Replay sha256 digests as PCR 15 extensions, starting from 0.  stdin
-# has one digest per line.  Print the final value, or nothing when there
-# is no digest
+# Replay the sha256 digests on stdin as PCR 15 extensions from 0.  Print
+# the final value, or nothing without a digest
 pcr15_replay()
 {
 	local value="0000000000000000000000000000000000000000000000000000000000000000"
 	local digest measured=
 
 	while read -r digest; do
-		# TPM_Extend hashes the two binary digests joined together.
-		# `printf %b` writes the NUL bytes straight to the pipe.  A command
-		# substitution around the binary would drop them.  ${var//;/} cannot
-		# replace this sed.  The sed pattern takes every *pair* of characters,
-		# and "&" is the pair that matched.  Bash only has globs there, with no
-		# repetition and no back-reference
+		# TPM_Extend hashes the two binary digests joined.  printf %b writes the
+		# NUL bytes to the pipe; a command substitution would drop them.  The
+		# sed turns each pair of characters into \xNN
 		# shellcheck disable=SC2001
 		value="$(printf '%b' "$(sed 's/../\\x&/g' <<<"$value$digest")" | \
 				sha256sum | cut -d' ' -f1)"
@@ -9027,13 +8967,11 @@ pcr15_replay()
 	[ -z "$measured" ] || echo "$value"
 }
 
-# Print the sha256 digests that systemd recorded in PCR 15 for this
-# boot, from the log "$1".  Only the events of the type "$2", or all of
-# them when "$2" is empty
+# The sha256 digests of PCR 15 in the log "$1", only of the type "$2"
+# if given
 pcr15_events()
 {
-	# The log is RFC 7464 JSON-seq.  Every record starts with a 0x1e
-	# separator, and jq refuses to read it as JSON.  So tr removes it
+	# RFC 7464 JSON-seq: jq refuses the 0x1e separators
 	tr -d '\036' < "$1" | \
 		jq -r --arg type "$2" \
 		   'select(.pcr == 15 and ($type == "" or .content.eventType == $type))
@@ -9056,15 +8994,11 @@ status_pcr15()
 		fi
 	fi
 
-	# This log is the record of what systemd measured in this boot.  A
-	# missing log is not an error.  It lives in /run, and it only exists once
-	# something was measured.  Nothing is measured at all when the initrd
-	# has no generator, or when the generator made no drop-in for the
-	# anchor.  Then the slots bound after the anchor do not unseal
-	#
-	# When the end of the initrd is not measured, the slots bound to the
-	# initrd also unseal on the running system (see
-	# measure-pcr-boundary.service)
+	# A missing log is not an error: it is in /run and exists only once
+	# something is measured.  Without the generator drop-in for the anchor
+	# nothing is, and the slots bound after the anchor do not unseal.
+	# Without measure-pcr-boundary.service, the slots bound to the initrd
+	# also unseal on the running system
 	local log="${SYSTEMD_MEASURE_LOG_USERSPACE:-/run/log/systemd/tpm2-measure.log}"
 	if [ ! -r "$log" ]; then
 		status_row "PCR 15" "cannot be told, systemd recorded no measurement"
@@ -9080,10 +9014,8 @@ status_pcr15()
 
 status_recovery_pin()
 {
-	# Report only whether the recovery PIN can be reached, never the PIN.
-	# Without it, a policy that no longer matches the PCRs cannot be
-	# rewritten.  That is a dead end, not an inconvenience (github issue
-	# 250)
+	# Only whether the recovery PIN can be reached.  Without it a stale
+	# policy can never be rewritten (github issue 250)
 	local keyring environment
 	IFS=: read -r keyring environment <<<"$(recovery_pin_sources)"
 
@@ -9140,8 +9072,7 @@ status_escrow()
 	local records_json='[]'
 	[ "${#records[@]}" -eq 0 ] || records_json="$(jq -s '.' "${records[@]}")"
 
-	# The recovery key of each device is escrowed when a record names its
-	# LUKS2 UUID and its key slot
+	# A record names the LUKS2 UUID and the key slot of the escrowed key
 	local tracked_devices=() dev uuid slot type record total=0 escrowed=0
 	detect_tracked_devices 2> /dev/null || :
 	for dev in "${tracked_devices[@]}"; do
@@ -9191,10 +9122,8 @@ status_service()
 	exit_status="$(systemctl show -P ExecMainStatus "$unit" 2> /dev/null)" || exit_status=""
 	timestamp="$(systemctl show -P ExecMainExitTimestamp "$unit" 2> /dev/null)" || timestamp=""
 
-	# `Result` is "success" for a unit that never ran.  It is also
-	# "success" for a unit that systemd does not know.  Reporting that as a
-	# success is worse than saying nothing.  It would answer yes to "did the
-	# predictions get updated".  The exit timestamp tells the cases apart
+	# Result is "success" also for a unit that never ran or is unknown.
+	# The exit timestamp tells them apart
 	[ -n "$timestamp" ] || { result=""; exit_status=""; }
 
 	if [ -z "$timestamp" ]; then
@@ -9204,12 +9133,9 @@ status_service()
 	fi
 }
 
-# Every file that can configure this run, in the order they are read.
-# /etc/sysconfig/bootloader comes first.  It has LOADER_TYPE, SECURE_BOOT
-# and UPDATE_NVRAM.  The sdbootutil and fde-tools files come after it, in
-# the order of `load_config_file`.  All of them are sourced, so the last
-# assignment of a name wins.  Not for the variables of
-# /etc/sysconfig/bootloader, that come only from there
+# The files that can configure a run, in the order they are read.  The
+# last assignment wins, except for the variables of
+# /etc/sysconfig/bootloader, which come only from there
 status_config_files=(/etc/sysconfig/bootloader
 		     /usr/etc/default/sdbootutil
 		     /etc/default/sdbootutil
@@ -9217,17 +9143,12 @@ status_config_files=(/etc/sysconfig/bootloader
 		     /etc/default/fde-tools
 		     /etc/sysconfig/fde-tools)
 
-# Print the last file that assigns this name.  That file decided the
-# value.  Print nothing when no file has the name
-#
-# This uses grep, and does not source the files again.  Sourcing them
-# again would run their code a second time, and "status" only reads
+# The last file that assigns the name, or nothing.  grep, not source:
+# status must not run their code
 status_config_origin()
 {
 	local name="${1:?}" f origin="" files=("${status_config_files[@]}")
 
-	# These come only from /etc/sysconfig/bootloader (see
-	# `load_config_file`)
 	case "$name" in
 		LOADER_TYPE|SECURE_BOOT|UPDATE_NVRAM|UKI) files=(/etc/sysconfig/bootloader) ;;
 	esac
@@ -9239,10 +9160,8 @@ status_config_origin()
 	echo "$origin"
 }
 
-# Print the configuration of this run, and where each value came
-# from.  A wrong PCR list can make an entry that does not boot.  So can
-# a ROOTFS that does not match the cmdline.  Neither is visible anywhere
-# else
+# The configuration and where each value came from.  A wrong PCR list
+# or ROOTFS can break a boot, and nothing else shows them
 status_config()
 {
 	local read_files=() f
@@ -9259,13 +9178,8 @@ status_config()
 	status_row "Entry token" "${entry_token:-unknown}"
 	status_row "ESP directory" "${esp_root}${esp_dst}"
 
-	# Every line has three fields.  The first is the name of the setting.
-	# The second is the CLI argument that overrides it, or "-" when there is
-	# none and the setting is only read from a file.  The third says what
-	# the setting does.  The name alone is not always enough.  For example,
-	# SECURE_BOOT does not describe the firmware.  It only asks to install
-	# the shim.  Nothing in sdbootutil sets it from what the firmware
-	# enforces
+	# name, the CLI argument that overrides it ("-": none), and what it
+	# does.  SECURE_BOOT, for example, only asks to install shim
 	local name arg note value origin cli where
 	while read -r name arg note; do
 		[ -n "$name" ] || continue
@@ -9278,8 +9192,7 @@ status_config()
 		elif [ "$name" = "ROOTFS" ] && is_rootfs_crypt; then
 			where="forced, the root device is encrypted"
 		elif [ -n "$origin" ] && [ -z "$value" ]; then
-			# A file that assigns an empty value is not the same as a name that
-			# no file has, even if both end up unset
+			# An empty assignment is not the same as no assignment
 			where="empty in $origin"
 		elif [ -n "$origin" ]; then
 			where="from $origin"
@@ -9288,9 +9201,6 @@ status_config()
 		fi
 
 		printf '  %-25s%s\n' "${name}:" "${value:-(unset)}"
-		# What the setting does and where the value came from go on their
-		# own line.  The name is not always enough, and both do not fit on one
-		# line of a terminal
 		echo "      $note; $where"
 	done <<-EOF
 		FDE_SEAL_PCR_LIST arg_pcr the PCRs to seal against
@@ -9306,9 +9216,8 @@ status_config()
 	EOF
 }
 
-# Compare a binary in the ESP of the version DEPLOYED with the version
-# SYSTEM that the system ships.  Print the result in words.  The
-# decision is the same as in `bootloader_needs_update`
+# Compare the ESP version DEPLOYED with the version SYSTEM, in words.
+# The rule of bootloader_needs_update
 status_version_text()
 {
 	local deployed="$1" system="$2"
@@ -9318,8 +9227,7 @@ status_version_text()
 		return
 	fi
 
-	# The comparison goes to stdout ("261.2 == 261.2").  Only the exit
-	# status is needed here
+	# Only the exit status: the comparison goes to stdout
 	local status=0
 	systemd-analyze compare-versions "$deployed" "$system" > /dev/null 2>&1 || status="$?"
 	case "$status" in
@@ -9329,12 +9237,10 @@ status_version_text()
 	esac
 }
 
-# A UKI entry boots its snapshot with its addon (the "extra" line).
-# systemd-boot does not load an addon when its signature is not
-# trusted.  The boot goes on without it: then the command line has no
-# "rootflags=", and the default subvolume of btrfs runs.  Print the
-# snapshot of the entry "$2" when its addon is missing from the command
-# line "$3".  "$1" is the list of entries of `bootctl list`
+# systemd-boot skips an addon whose signature it does not trust, and
+# then the default btrfs subvolume boots.  Print the snapshot of the
+# entry "$2" when its addon is not in the command line "$3".  "$1" is
+# the bootctl list
 uki_addon_missing()
 {
 	local entries="$1" booted="$2" cmdline="$3" snapshot
@@ -9356,18 +9262,13 @@ status_boot()
 {
 	echo "Boot loader"
 
-	# Compare the version in the ESP with the version that the system
-	# ships.  Do the same for the shim.  `install_bootloader` deploys both,
-	# and `bootloader_needs_update` counts both.  Each one can be missing.
-	# Maybe no boot loader is installed yet, or the snapshot has no boot
-	# loader package
+	# The ESP versions of the boot loader and shim against the system ones.
+	# Each can be missing: no boot loader yet, or no package in the snapshot
 	local name deployed="" system="" path="" type
 	name="$(bootloader_name 2> /dev/null || echo unknown)"
 	deployed="$(bootloader_version 2> /dev/null)" || deployed=""
 	path="$(find_bootloader 2> /dev/null)" || path=""
-	# Only with a path.  With an empty argument, `bootloader_version`
-	# reads the copy in the ESP.  Then it would compare the deployed version
-	# with itself
+	# Without a path bootloader_version reads the ESP copy, the same one
 	[ -z "$path" ] || system="$(bootloader_version "$path" 2> /dev/null)" || system=""
 	if [ -z "$deployed" ]; then
 		type="$name, not found in the ESP"
@@ -9392,8 +9293,6 @@ status_boot()
 		missing="$(uki_missing_kernels | paste -sd ' ')"
 		[ -z "$missing" ] || status_warning "No UKI for the kernels $missing, so they boot as a kernel and an initrd: install their kernel-<flavor>-uki-<variant> packages"
 	fi
-	# The addon of each entry has the rest of the command line.  It is
-	# signed with the local key (see `uki_addon_cmdline`)
 	if uki_selected; then
 		local problem
 		problem="$(dps_root_problem)"
@@ -9415,11 +9314,10 @@ status_boot()
 			[ -z "$others" ] || status_warning "The shared addon of the UKIs changes the boot of the UKIs of other systems too: $others"
 		fi
 		status_row "Command line" "$(uki_cmdline_text)"
-		# The keys.  With --full, print their paths.  Always report a missing
-		# key
+		# With --full, the paths.  A missing key is always reported
 		if [ -e "$credstore/secureboot-private-key.pem" ]; then
 			[ -z "$arg_full" ] || status_row "UKI key" "$secureboot_certificate"
-			# The same check as `uki_keys`.  It costs one decryption
+			# The check of uki_keys.  It costs one decryption
 			private_key secureboot-private-key.pem > /dev/null 2>&1 || \
 				status_warning "The key that signs the UKIs and their addons does not open, so new entries have the kernel and the initrd: run 'sdbootutil update-mok' to make a new one"
 			local exposed
@@ -9447,18 +9345,14 @@ status_boot()
 		[ -z "$rotation" ] || status_row "Key change" "$rotation"
 	fi
 
-	# This takes its own copy of the entry list, and does not call
-	# `update_entries`.  `update_entries` writes "$entryfile", and the rest
-	# of the report reads that file for other purposes
+	# Its own entry list: update_entries writes $entryfile, which the rest
+	# of the report reads
 	local entries
 	entries="$(bootctl list --json=short 2> /dev/null)" || entries="[]"
 	[ -n "$entries" ] || entries="[]"
 
-	# `bootctl` sets "isSelected" when the entry ID matches
-	# "LoaderEntrySelected".  grub2-bls spells the variable differently, so
-	# nothing matches there, and "isSelected" is always null.  So the ID is
-	# also compared here, through `entry_key`.  This is the same workaround
-	# as in `list_entries`
+	# grub2-bls writes LoaderEntrySelected so that isSelected never
+	# matches, so compare with entry_key too, as in list_entries
 	local selected="" key="" booted=""
 	selected="$(bli_efi_var_get "LoaderEntrySelected" 2> /dev/null)" || selected=""
 	key="$(entry_key "$selected")"
@@ -9466,20 +9360,11 @@ status_boot()
 		     'first(.[] | select(.isSelected == true
 					 or (.id | sub("\\.conf$"; "")) == $k)
 			   | .id) // empty' <<<"$entries")"
-	# When no entry matches, report the raw variable.  The machine may
-	# have booted something that the ESP no longer has.  Then the name is
-	# the answer, and "unknown" is not
+	# No match: the raw name, as the ESP may have lost the entry
 	[ -n "$booted" ] || booted="$selected"
 
-	# Older versions of grub2-bls do not write the variable at all, so
-	# the code above finds nothing on those systems.  Then look for the entry that
-	# describes the running system.  It must have the kernel release.  When
-	# there are snapshots, it must also have the subvolume of the running
-	# snapshot.  Only a single match is taken, because two entries that
-	# describe the same thing cannot be told apart here
-	#
-	# This finds the entry that was booted, unless it was rewritten since.
-	# So it is useful, but it is labelled as a guess
+	# Old grub2-bls writes no variable.  Then guess: the one entry with the
+	# running kernel release and, with snapshots, the running subvolume
 	local guess=""
 	if [ -z "$booted" ]; then
 		local subvol=""
@@ -9493,17 +9378,13 @@ status_boot()
 		[ -z "$booted" ] || guess=" (from the running kernel, the boot loader reported nothing)"
 	fi
 
-	# Find the entries that name a file that the ESP does not have.  They
-	# are checked against the two entries that this section names.  Saying
-	# "Next boot: X" about an entry that stops at the firmware is not only
-	# incomplete.  It is wrong
+	# Entries that name a missing file stop at the firmware, so the two
+	# entries named here are checked
 	status_dangling="$(dangling_entries <<<"$entries")"
 
 	if [ -n "$booted" ]; then
 		local note=""
-		# This is only worth saying about a guess.  The entry that really
-		# booted had its files at that time.  The entry may have been
-		# rewritten since
+		# Only for a guess: the booted entry had its files then
 		! status_is_dangling "$booted" || note=" -- and no longer boots"
 		status_row "Booted entry" "$booted$guess$note"
 		local missing=""
@@ -9514,9 +9395,7 @@ status_boot()
 		status_row "Booted entry" "unknown, the boot loader reported none"
 	fi
 
-	# The boot loader uses a one shot entry on the next boot, and then
-	# removes it.  So while it is set, the one shot entry boots next, not
-	# the default
+	# A one shot entry boots next, not the default
 	local oneshot="" default=""
 	oneshot="$(bli_efi_var_get "LoaderEntryOneShot" 2> /dev/null)" || oneshot=""
 	default="$(get_default_entry 2> /dev/null)" || default=""
@@ -9524,10 +9403,8 @@ status_boot()
 	local next="${oneshot:-$default}"
 	local broken=""
 	! status_is_dangling "$next" || broken=" -- DOES NOT BOOT, it names a file that is not in the ESP"
-	# The default of snapper and btrfs is not what the boot loader reads.
-	# The two only have to agree.  When they do not, each tool reports its
-	# own default, and none of them looks wrong alone.  So the mismatch is
-	# reported here, where the default entry is named, and nowhere else
+	# The snapper default and the default entry must agree.  Each tool
+	# looks right alone, so the mismatch is reported here
 	local diverged=""
 	if [ -n "$have_snapshots" ] && [ -n "$default" ]; then
 		local esp_snapshot="" btrfs_snapshot=""
@@ -9546,9 +9423,7 @@ status_boot()
 	fi
 
 	[ -z "$arg_full" ] || {
-		# Count only the real entries.  The list also has the entries that
-		# the boot loader adds by itself, like "Reboot Into Firmware
-		# Interface".  Counting those does not help anybody
+		# Not the entries that the boot loader adds itself (firmware setup)
 		local count=0 dangling=0
 		count="$(jq -r '[.[] | select(.type? == "type1")] | length' <<<"$entries")"
 		[ -z "$status_dangling" ] || dangling="$(grep -c . <<<"$status_dangling")"
@@ -9569,16 +9444,13 @@ status_system()
 {
 	echo "System"
 	status_row "ESP" "$esp_root"
-	# The state of the firmware.  This is not the SECURE_BOOT of the
-	# configuration.  SECURE_BOOT only asks to install the shim.  It never
-	# looks at what the firmware enforces
+	# The firmware state, not SECURE_BOOT (which only asks for shim)
 	if is_secure_boot; then
 		status_row "Secure Boot" "enabled in the firmware"
 	else
 		status_row "Secure Boot" "disabled in the firmware"
 	fi
-	# Details for --full.  The boot loader section says if the shim
-	# is up to date
+	# --full only.  The boot loader section says if shim is up to date
 	if [ -n "$arg_full" ]; then
 		if is_shim_installed; then
 			status_row "Shim" "installed"
@@ -9591,8 +9463,7 @@ status_system()
 			status_row "Transactional" "no"
 		fi
 	fi
-	# The lockout explains why a device that is enrolled and predicted
-	# correctly can still stay closed
+	# The lockout explains an enrolled device that stays closed
 	if ! have_tpm2; then
 		status_row "TPM2" "no"
 	elif in_lockout 2> /dev/null; then
@@ -9620,11 +9491,8 @@ fde_status()
 	status_service sdbootutil-update-predictions.service
 	status_escrow
 
-	# An entry that names a file that the ESP does not have is hidden
-	# everywhere else.  `bootctl list` prints it, and the boot loader offers
-	# it.  The failure is only a firmware message, on the boot that picked
-	# it.  So the report names these entries.  The reader has no other way
-	# to find them
+	# bootctl lists these entries and the boot loader offers them, but they
+	# fail at the firmware.  Nothing else names them
 	if [ -n "$status_dangling" ]; then
 		local id path snapshot kernel_version missing
 		while IFS='|' read -r id path snapshot kernel_version missing; do
@@ -9632,18 +9500,13 @@ fde_status()
 		done <<<"$status_dangling"
 	fi
 
-	# A policy with no device behind it is not an error.  But the reader
-	# never expects it from "Policy: pcrlock".  A partial unenroll leaves
-	# it.  Then the whole TPM2 section describes something that opens
-	# nothing
+	# A policy without a device is left by a partial unenroll.  Then the
+	# TPM2 section describes something that opens nothing
 	[ -z "$status_policy_backend" ] || [ -n "$status_tpm2_device" ] || \
 		status_warning "There is a TPM2 policy, but no device has a TPM2 keyslot.  Nothing is opened by the TPM2, and the TPM2 part above describes a leftover"
 
-	# A stale PCR has two opposite cases, and the difference is the whole
-	# answer.  It is routine when the next `update-predictions` rewrites the
-	# policy.  It is a dead end when it cannot.  Without a recovery PIN,
-	# re-authorizing the NVIndex needs the current PCRs to match the *old*
-	# policy (github issue 250)
+	# A stale PCR is routine when update-predictions can rewrite the policy,
+	# and a dead end without a recovery PIN (github issue 250)
 	if [ -n "$status_policy_stale" ]; then
 		local i line
 		if [ -n "$status_pin_reachable" ]; then
@@ -9668,8 +9531,7 @@ fde_status()
 		done
 	fi
 
-	# This line is only for a person who reads the terminal.  A report
-	# that is collected is redirected, and there the line is noise
+	# Only for a person at the terminal
 	[ -z "$interactive" ] || [ -n "$arg_full" ] || {
 		echo
 		echo "Run 'sdbootutil status --full' for the full report"
@@ -9680,9 +9542,8 @@ eval_bootctl()
 {
 	# shellcheck disable=SC2016
 	eval "$(bootctl 2> /dev/null | sed -ne 's/Firmware Arch: *\(\w\+\)/firmware_arch="\1"/p;s/ *token: *\(\w\+\)/entry_token="\1"/p')"
-	# bootctl fails when it finds no ESP.  The main code decides if
-	# that is an error, and shows the message of bootctl only then.
-	# The second call repeats the error of the first one
+	# Without an ESP bootctl fails.  The main code decides if that is an
+	# error, and then shows the message
 	esp_root="$(bootctl --print-esp-path 2> "$tmpdir/bootctl.err")" || esp_root=
 	boot_root="$(bootctl --print-boot-path 2> /dev/null)" || boot_root=
 }
@@ -9811,14 +9672,9 @@ define_options() {
 	opts_long="${opts_long%,}"
 }
 
-# Two runs at the same time race over the ESP, the boot entries and
-# /var/lib/pcrlock.d.  This happens at boot, when health-checker calls
-# set-default-snapshot while sdbootutil-update-predictions.service is
-# running.  The lock is released when the process exits.  Without the
-# permission to take the lock, the command would fail later anyway
-#
-# The directory is only for root, like in the snapper plugin.  Any user
-# that can open the lock can also hold it, and block every run
+# Two runs race over the ESP, the entries and /var/lib/pcrlock.d, for
+# example health-checker and the prediction service at boot.  The lock
+# goes with the process.  Only root: whoever opens it can block all
 take_lock()
 {
 	{ mkdir -p /run/sdbootutil && chmod 700 /run/sdbootutil; } 2> /dev/null || return 0
@@ -9898,13 +9754,8 @@ if [ -z "$SYSTEMD_LOG_LEVEL" ] && [ "${verbose:-0}" -gt 1 ]; then
 	export SYSTEMD_LOG_LEVEL
 fi
 
-# The variables of the help (PW, KEY, PIN) are read from the
-# environment, so they must be set before the command name.  `getopt`
-# moves them to the end of the argument list.  There they look like an
-# optional [SNAPSHOT], and they are silently ignored.  For example,
-# this command drops the password instead of using it
-#
-#   sdbootutil enroll PW=secret --method=password
+# PW, KEY and PIN must come before the command.  getopt moves them to
+# the end, where they look like a SNAPSHOT and are ignored
 for variable_arg in "$@"; do
 	[[ "$variable_arg" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
 	err "\"$variable_arg\" is not a command nor an option. Set the variable before the command name: ${variable_arg%%=*}=... ${0##*/} ..."
@@ -9932,30 +9783,21 @@ root_subvol_err=
 is_btrfs_snapshots=
 if [ "$(stat -f -c %T /)" = "btrfs" ] && [ -d /.snapshots ]; then
 	is_btrfs_snapshots=1
-	# `btrfs` lives in /usr/sbin, and not every PATH has it.  Without
-	# this check, the only symptom is an empty `root_subvol`.  It is
-	# reported below as a generic "Can't determine root subvolume", which
-	# hides the real cause
+	# btrfs is in /usr/sbin.  Without it root_subvol is empty, and the
+	# error below would hide the cause
 	command -v btrfs > /dev/null || \
 		err "btrfs command not found. Install btrfsprogs or add /usr/sbin to the PATH"
-	# Keep the error of the command.  It is reported together with the
-	# failed detection below
+	# The error is reported with the failed detection below
 	root_subvol=$(btrfs subvol show / 2> "$tmpdir/btrfs.err" | head -1)
 	root_subvol_err="$(cat "$tmpdir/btrfs.err")" || :
 	rm -f "$tmpdir/btrfs.err"
 	subvol_prefix="${root_subvol%/.snapshots/*}"
-	# "/.snapshots" alone is not enough.  The system boots from a
-	# snapshot only when the root subvolume is
-	# "<prefix>/.snapshots/<N>/snapshot".  This is also the only shape that
-	# `subvol_prefix` and `running_snapshot` can parse.  A plain "@" root
-	# with snapper installed (no rollback layout) is a regular system.
-	# Treating it as a snapshot system builds paths like
-	# "@/.snapshots/@/snapshot", which do not exist
+	# Only "<prefix>/.snapshots/<N>/snapshot" boots a snapshot.  A plain
+	# "@" root with snapper is a regular system
 	[[ "$root_subvol" =~ ^.+/\.snapshots/[0-9]+/snapshot$ ]] && have_snapshots=1
 elif [ -e /.snapshots/1/info.xml ]; then
-	# This is an image build (mkosi).  The root is not btrfs, but part of
-	# the snapshots directory is there.  `subvol_prefix` is set to the
-	# value that openSUSE uses
+	# An image build (mkosi): not btrfs, but the snapshot dir exists.  The
+	# prefix of openSUSE is used
 	in_buildroot=1
 	subvol_prefix="@"
 fi
@@ -9977,18 +9819,15 @@ elif [ -n "$in_buildroot" ]; then
 fi
 
 if [ -z "$esp_root" ]; then
-	# is-installed is a question.  Without an ESP, the answer is "no".
-	# The kernel scriptlets and weak-modules2 ask it on every kernel
-	# update, so an error here is only noise
+	# is-installed is a question: without an ESP the answer is "no".  The
+	# kernel scriptlets ask it on every update
 	if [ "$1" = "is-installed" ]; then
 		info "No ESP detected"
 		exit 1
 	fi
-	# transactional-update mounts /boot/efi in the transaction.  It does
-	# not mount /boot nor /efi.  If the ESP is one of them, it is not
-	# visible here.  These commands do nothing in a transaction anyway.
-	# The kernel scriptlets call add-kernel via perl-bootloader, and a
-	# failure here breaks the kernel package (bsc#1291605)
+	# transactional-update mounts /boot/efi, not /boot or /efi.  These
+	# commands do nothing in a transaction, and a failure breaks the kernel
+	# package, whose scriptlets call add-kernel (bsc#1291605)
 	if [ -n "$TRANSACTIONAL_UPDATE" ] && [ -z "$arg_force" ]; then
 		case "$1" in
 			install|update|force-update|add-kernel|add-all-kernels|mkinitrd|remove-kernel|remove-all-kernels|cleanup|set-default-snapshot|update-entry|update-all-entries|set-default|update-predictions)
@@ -10033,7 +9872,7 @@ else
 	err "$msg"
 fi
 
-# Removable media layout is described in
+# The removable media layout:
 # https://github.com/rhboot/shim/blob/main/README.fallback
 if [ -n "$arg_portable" ]; then
 	if [ -d "${esp_root}${esp_dst}" ]; then
@@ -10042,8 +9881,7 @@ if [ -n "$arg_portable" ]; then
 	esp_dst="/EFI/BOOT"
 fi
 
-# For every operation other than install, esp_dst must already
-# exist.  When it does not, this is a removable installation
+# Without esp_dst, this is a removable installation
 if [ "$1" != "install" ] && [ ! -d "${esp_root}${esp_dst}" ]; then
 	info "Removable installation detected"
 	esp_dst="/EFI/BOOT"
@@ -10066,12 +9904,8 @@ if [ "$UPDATE_NVRAM" = "no" ]; then
 	arg_no_variables=1
 fi
 
-# If there is a config file, load it.  If not, but the boot loader is
-# installed, create a default one from the CLI arguments.  Otherwise,
-# use default values.
-#
-# When the config file misses some values, the load code uses default
-# values.
+# Load the config.  Without it, write one when the boot loader is
+# installed.  Missing values get the defaults
 if is_config_file; then
 	load_config_file
 elif is_installed; then
@@ -10080,8 +9914,7 @@ else
 	set_default_config_values
 fi
 
-# Save the initial components before some actions replace them (a
-# new initrd, a new entry, etc)
+# Save the initial components before a new initrd or entry replaces them
 if [ "$SDB_ADD_INITIAL_COMPONENT" = "1" ]; then
 	backup_initial_components
 fi
