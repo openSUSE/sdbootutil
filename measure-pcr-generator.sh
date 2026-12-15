@@ -1,19 +1,15 @@
 #!/bin/bash
 set -euo pipefail
 
-# For a generator, the first parameter `normal-dir` is not optional
 [ -n "$1" ] || { echo "Missing normal-dir parameter"; exit 1; }
 
 [ -f "/etc/crypttab" ] || exit 0
 
-# Only the entries in /etc/crypttab in the initrd should participate
-# from the extension for now.  The reason is that extensions after the
-# switch root cannot participate in abort the boot process from initrd
-# itself
+# PCR 15 is measured only in the initrd
 [ -f "/etc/initrd-release" ] || exit 0
 
-# Read /etc/crypttab lines that contains tpm2-device and
-# tpm2-measure-pcr.  It will order the services as listed in this file
+# The devices with tpm2-measure-pcr= extend PCR 15 one after the other.
+# Without a UKI, systemd measures only when forced.  The first is the anchor
 after=""
 anchor=""
 while read -r name _ _ opts || [ -n "$name" ]; do
@@ -40,19 +36,13 @@ while read -r name _ _ opts || [ -n "$name" ]; do
 	[ -n "$anchor" ] || anchor="$name"
 done < /etc/crypttab
 
-# The end of the initrd is measured only when there is an anchor.
-# Without it no slot is bound to PCR 15, and PCR 15 stays free for the
-# pcrlock policy
+# Without an anchor no slot uses PCR 15, so it stays free
 if [ -n "$anchor" ]; then
 	mkdir -p "$1/initrd.target.wants"
 	ln -sf /usr/lib/systemd/system/measure-pcr-boundary.service "$1/initrd.target.wants/"
 fi
 
-# The other TPM2 devices unlock after the first measured one, the
-# anchor.  Their TPM2 slots can be bound to the value of PCR 15 once the
-# anchor is measured, so a device that starts before it would not
-# unseal, and a swapped anchor (another volume key) would not unseal
-# them either
+# The other TPM2 slots expect PCR 15 after the anchor, so they wait for it
 if [ -n "$anchor" ]; then
 	while read -r name _ _ opts || [ -n "$name" ]; do
 		[ -n "$name" ] || continue
@@ -70,9 +60,8 @@ if [ -n "$anchor" ]; then
 	done < /etc/crypttab
 fi
 
-# Do a similar loop for devices that can be unlocked by FIDO2 keys.
-# They start after the anchor, as the TPM2 devices above.  A TPM2+FIDO2
-# device is in both loops
+# FIDO2 devices ask one at a time, as they can share a key.  They also
+# wait for the anchor
 after="$anchor"
 while read -r name _ _ opts || [ -n "$name" ]; do
 	[ -n "$name" ] || continue

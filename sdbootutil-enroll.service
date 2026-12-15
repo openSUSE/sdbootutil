@@ -3,7 +3,6 @@ Description=Enroll encrypted root disk
 DefaultDependencies=false
 
 After=jeos-firstboot.service
-#ConditionPathExists=/var/lib/YaST2/enroll_system
 
 [Service]
 Type=oneshot
