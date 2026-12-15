@@ -30,6 +30,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 3. **FDE/TPM Components:**
    - `measure-pcr-generator.sh` - Enables and orders the PCR 15 volume key measurements
    - `measure-pcr-boundary.service` - Measures the end of the initrd into PCR 15
+   - `sdbootutil-pcrlock-generator.sh` - Makes a TPM2 device opened after
+     the initrd wait for /var, where the pcrlock policy is
    - `pcrlock-socket-override.conf`, `pcrlock-service-override.conf` - Drop-ins
      for `systemd-pcrlock.socket` / `systemd-pcrlock@.service`, so fwupd can
      unlock the firmware measurements before an update (`sync_pcrlock_policy`)

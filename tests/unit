@@ -3099,6 +3099,29 @@ t_generator_boundary_needs_anchor()
 	[ ! -e "$out/initrd.target.wants/measure-pcr-boundary.service" ] || fail "the end of the initrd is measured without an anchor"
 }
 
+# sdbootutil-pcrlock-generator makes a late TPM2 device wait for /var, unless /var is late too
+t_generator_late_tpm2()
+{
+	local d
+	d="$(mktemp -d -p "$workdir")"
+	local gen="$d/gen" out="$d/out"
+	mkdir -p "$d/etc" "$d/dev/mapper" "$d/dev/disk/by-uuid" "$out"
+	sed "s|/etc/|$d/etc/|g; s|/dev/|$d/dev/|g" "$top/sdbootutil-pcrlock-generator.sh" > "$gen"
+	touch "$d/dev/mapper/root" "$d/dev/disk/by-uuid/r"
+	printf '%s\n' "root UUID=1 none tpm2-device=auto" "data UUID=2 none nofail,tpm2-device=auto" \
+		"home UUID=3 none fido2-device=auto" > "$d/etc/crypttab"
+	printf '%s\n' "UUID=r / btrfs defaults 0 0" "UUID=r /var btrfs subvol=@/var 0 0" > "$d/etc/fstab"
+	bash "$gen" "$out" || fail "the generator failed"
+	local c="$out/systemd-cryptsetup@"
+	is "data" "RequiresMountsFor=/var/lib/systemd/pcrlock.json" "$(grep '^Req' "${c}data.service.d/pcrlock-policy.conf")"
+	[ ! -e "${c}root.service.d" ] || fail "the open device waits for /var"
+	[ ! -e "${c}home.service.d" ] || fail "the FIDO2 device waits for /var"
+	rm -rf "$out" && mkdir "$out"
+	printf '%s\n' "UUID=r / btrfs defaults 0 0" "UUID=v /var ext4 defaults 0 0" > "$d/etc/fstab"
+	bash "$gen" "$out" || fail "the generator failed"
+	[ -z "$(ls -A "$out")" ] || fail "a late /var is waited for"
+}
+
 # A pcrlock component with one sha256 digest
 pcrlock_variation()
 {
@@ -5900,6 +5923,7 @@ done <<-'EOF'
 	t_enrolled_tpm2_method      enrolled_tpm2_method names the TPM2 methods, also with FIDO2
 	t_generator_fido2_order     measure-pcr-generator orders the FIDO2 devices after the anchor
 	t_generator_boundary_needs_anchor the end of the initrd is measured only when a device measures
+	t_generator_late_tpm2       sdbootutil-pcrlock-generator makes a late TPM2 device wait for /var
 	t_shift                     shift_component and restore_shifts keep the current boot only when it differs
 	t_shift_limit               restore_shifts makes room for the current boot in a full component
 	t_entries_bind              entries_bind_pcr15 checks the measurement layout and the devices of every initrd
