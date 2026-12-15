@@ -7093,9 +7093,8 @@ addons_crypttab()
 	rm -f "$tmpdir/addon-initrd"
 }
 
-# The jq filter that lists the files of an entry with an initrd, in one
-# line.  First the initrd, or the UKI (lsinitrd reads the initrd inside
-# it), then the addons
+# The jq filter for the files of an entry with an initrd, in one line:
+# the initrd or the UKI (lsinitrd reads the one inside), then the addons
 # shellcheck disable=SC2016  # jq
 jq_initrd_files='[.initrd[0] // .uki // empty] + [.addons[]? | .globalAddon // .localAddon] | join("\t")'
 
@@ -7106,8 +7105,7 @@ initrd_crypttab()
 	id="$(get_default_entry)"
 	IFS=$'\t' read -r -a files < <(jq -r --arg id "$id" '.[] | select(.id == $id or .id == $id + ".conf") | '"$jq_initrd_files" < "$entryfile" | head -n 1)
 	[ -n "${files[0]:-}" ] && [ -e "$boot_root${files[0]}" ] || return 1
-	# The initrd of an addon is loaded after the one of the entry, so the
-	# crypttab of the addon is the one in effect
+	# The initrd of an addon loads last, so its crypttab is in effect
 	local crypttab
 	crypttab="$(addons_crypttab "${files[@]:1}")"
 	if [ -n "$crypttab" ]; then
@@ -7117,10 +7115,9 @@ initrd_crypttab()
 	fi
 }
 
-# Where the device "$1" is opened, with the anchor "$2".  "anchor" is
-# the anchor itself.  "initrd" is a device that the initrd opens after
-# the anchor.  "late" is a device that is opened after the end of the
-# initrd.  The caller runs `read_initrd_crypttab` first
+# Where the device "$1" opens, with the anchor "$2": "anchor", "initrd"
+# (after the anchor) or "late" (after the initrd).  Needs
+# read_initrd_crypttab first
 device_stage()
 {
 	if [ "${1:?}" = "${2:-}" ]; then
@@ -7132,17 +7129,11 @@ device_stage()
 	fi
 }
 
-# The value of PCR 15 that the TPM2 slot of "$1" is bound to, with the
-# anchor "$2".  The caller runs `read_initrd_crypttab` first, in its own
-# shell.  This is because this function usually runs in a subshell
-#
-# PCR 15 is zero until the anchor measures its volume key.
-# leave-initrd changes it again before switching root.  So the slot of
-# the anchor never unseals once the initrd is gone.  The other devices
-# unlock after the anchor, so their slots are bound to PCR 15 after the
-# anchor is measured.  For the devices that the initrd opens, this is
-# the value in the initrd.  For the other devices, it is the value
-# after the end of the initrd
+# The PCR 15 value that the slot of "$1" is bound to, with the anchor
+# "$2".  The anchor: 0, so its slot never unseals after the initrd.
+# Devices of the initrd: the value after the anchor.  Others: the value
+# after leave-initrd.  Needs read_initrd_crypttab first, in the shell of
+# the caller (this usually runs in a subshell)
 pcr15_slot_value()
 {
 	local dev="${1:?}" anchor="${2:?}"
@@ -7154,26 +7145,21 @@ pcr15_slot_value()
 	esac
 }
 
-# Whether the TPM2 slot of "$1" has no PCR 15, with the anchor "$2".
-# This is the case with the UKIs, for a device that the initrd does not
-# unlock.  On UKI boots, the machine ID and the file systems are
-# measured into PCR 15 after the initrd.  Nothing orders these
-# measurements with these devices.  The pcrlock policy still pins the
-# boot, the whole UKI included.  The caller runs `read_initrd_crypttab`
-# first
+# Whether the slot of "$1" has no PCR 15, with the anchor "$2": with the
+# UKIs, a device that the initrd does not open.  On UKI boots the machine
+# ID and the file systems go into PCR 15 after the initrd, in no fixed
+# order with these devices.  The pcrlock policy still pins the boot.
+# Needs read_initrd_crypttab first
 pcr15_unbound_device()
 {
 	uki_selected && [ "$(device_stage "${1:?}" "${2:-}")" = late ]
 }
 
-# The arguments of systemd-cryptenroll for the signed PCR policy of the
-# TPM2 slot of "$2", with the anchor "$3".  They go into the array
-# named "$1".  With the UKIs, the devices unlocked in the initrd get the
-# signed PCR 11 policy.  This is because the signatures are for the
-# enter-initrd phase.  Otherwise there is no signed policy, but an empty
-# --tpm2-public-key is still passed.  Without it, systemd-cryptenroll
-# would load a tpm2-pcr-public-key.pem from the configuration
-# directories.  Fails when the key is missing
+# The systemd-cryptenroll arguments of the signed policy of the slot of
+# "$2" (anchor "$3"), into the array named "$1".  With the UKIs, the
+# devices of the initrd get the signed PCR 11 policy (signed for
+# enter-initrd).  Else an empty --tpm2-public-key, so that no
+# tpm2-pcr-public-key.pem is loaded.  Fails without the key
 uki_public_key_args()
 {
 	local -n upka_args="$1"
@@ -7185,12 +7171,10 @@ uki_public_key_args()
 	upka_args=(--tpm2-public-key="$key" --tpm2-public-key-pcrs=11 --tpm2-public-key-policyref=initrd)
 }
 
-# How the pcrlock TPM2 slots of "$1" are bound.  "$2" is the LUKS2
-# header, if the caller has it.  "bound" means that a slot is bound to
-# PCR 15.  "bound+plain" means that an unbound slot is still there too.
-# "plain" means that a slot is not bound and needs nobody.  "pin" means
-# that all the slots need a PIN or a FIDO2 token.  "none" means that
-# there is no pcrlock slot
+# How the pcrlock slots of "$1" are bound ("$2": the LUKS2 header, if
+# known): "bound" (to PCR 15), "bound+plain" (an unbound one too),
+# "plain" (unbound, needs nobody), "pin" (all need a PIN or a FIDO2
+# token) or "none"
 tpm2_slot_binding()
 {
 	local header="${2:-}"
@@ -7216,14 +7200,11 @@ crypttab_names()
 	done | sort
 }
 
-# Whether every boot entry of this system boots an initrd that unlocks
-# the devices the way the bound slots expect.  "$1" is the crypttab
-# name of the anchor.  The anchor must measure alone.  The other
-# devices must unlock after it.  The end of the initrd must be
-# measured.  The initrd must have the same devices as the initrd of the
-# default entry.  This is because that initrd decided which slots are
-# bound in the initrd and which after it.  Until all this is true, a
-# rollback needs the unbound slots
+# Whether every boot entry boots an initrd that unlocks as the bound
+# slots expect, with the anchor "$1": only the anchor measures, the
+# others wait for it, the end of the initrd is measured, and the devices
+# are those of the default initrd.  Until then a rollback needs the
+# unbound slots
 entries_bind_pcr15()
 {
 	local anchor="${1:?}" initrd dir name _ opts expected names files=() crypttab
@@ -7235,9 +7216,8 @@ entries_bind_pcr15()
 	while IFS=$'\t' read -r -a files; do
 		initrd="${files[0]:-}"
 		[ -n "$initrd" ] && [ -e "$boot_root$initrd" ] || return 1
-		# Decompress each initrd only once, as the entries of the snapshots
-		# share it.  Listing it with `lsinitrd` takes seconds, as every file
-		# in it is printed
+		# Unpack each initrd once: the snapshots share it, and lsinitrd takes
+		# seconds
 		if [ -z "${unpacked["$initrd"]:-}" ]; then
 			dir="$(mktemp -d -p "$tmpdir")"
 			(cd "$dir" && lsinitrd --unpack "$boot_root$initrd" \
@@ -7252,16 +7232,14 @@ entries_bind_pcr15()
 			unpacked["$initrd"]="$dir"
 		fi
 		dir="${unpacked["$initrd"]}"
-		# The crypttab of the addons, as they go after the initrd.  Without
-		# one, the crypttab of the initrd
+		# The crypttab of the addons wins over the one of the initrd
 		crypttab="$(addons_crypttab "${files[@]:1}")"
 		[ -n "$crypttab" ] || [ ! -e "$dir/etc/crypttab" ] || crypttab="$(< "$dir/etc/crypttab")"
 		names=""
 		[ -z "$crypttab" ] || names="$(crypttab_names <<<"$crypttab")"
 		[ "$names" = "$expected" ] || return 1
-		# The anchor measures, and no other device does.  With DPS the anchor
-		# has no crypttab line: the partition discovery opens it and measures
-		# it
+		# Only the anchor measures.  With DPS the anchor has no crypttab line:
+		# the partition discovery opens and measures it
 		[ -n "$crypttab" ] || continue
 		while read -r name _ _ opts; do
 			[[ "$name" != \#* ]] || continue
@@ -7282,13 +7260,10 @@ unbound_tpm2_keyslots()
 		.tokens[] | select(pcrlock and (bound | not) and (person | not)) | .keyslots[]'
 }
 
-# The TPM2 slots enrolled before the anchor existed carry only the
-# pcrlock policy, so they also unseal once the system is up.  Next to
-# each of them, add a slot bound to PCR 15, as `enroll_tpm2` does.  The
-# old slot still unseals here, so it unlocks the device and no password
-# is needed.  The old slot stays as the fallback.  A slot with a PIN is
-# left alone, as the new slot would need the PIN too.  So is a
-# TPM2+FIDO2 slot
+# Slots made before the anchor have only the pcrlock policy, so they
+# unseal on the running system too.  Add a bound slot next to each, as
+# enroll_tpm2 does.  The old one unlocks the device for it, and stays as
+# the fallback.  Slots with a PIN or a FIDO2 token are left alone
 rebind_tpm2_slots()
 {
 	[ -e /var/lib/systemd/pcrlock.json ] || return 0
@@ -7301,16 +7276,14 @@ rebind_tpm2_slots()
 	[[ "$(crypttab_field "$anchor" options)" == *"tpm2-measure-pcr=yes"* ]] || return 0
 
 	for dev in "${tracked_devices[@]}"; do
-		# Older enrollments measure every device.  The values below expect
-		# that only the anchor measures, so remove the option from the other
-		# devices.  The next initrd uses this change
+		# Older enrollments measure every device.  The values below expect only
+		# the anchor to measure, so the others lose the option (next initrd)
 		[ "$dev" = "$anchor" ] || \
 			[[ "$(crypttab_field "$dev" options)" != *"tpm2-measure-pcr=yes"* ]] || \
 			remove_crypttab_option "$dev" 'tpm2-measure-pcr=yes'
 		bindings["$dev"]="$(tpm2_slot_binding "$dev")" || continue
 		[ "${bindings["$dev"]}" = "plain" ] || continue
-		# Read the crypttab of the initrd only when a slot needs it.  This is
-		# because this function runs after every update of the predictions
+		# Only when a slot needs it: this runs after every prediction update
 		[ "$dev" = "$anchor" ] || read_initrd_crypttab
 		! pcr15_unbound_device "$dev" "$anchor" || continue
 		value="$(pcr15_slot_value "$dev" "$anchor")" || continue
@@ -7350,10 +7323,9 @@ rebind_tpm2_slots()
 	done
 }
 
-# While MOK waits for the certificate, `enroll` makes two TPM2 slots per
-# device: one for the kernel and the initrd, and one for the UKIs.
-# After a UKI boot, the first one is not needed, so it is removed.  A
-# device without a slot for the UKIs keeps its slots
+# While MOK waits, enroll makes two slots per device: one for the kernel
+# and the initrd, one for the UKIs.  After a UKI boot the first one goes.
+# A device without a UKI slot keeps both
 drop_type1_tpm2_slots()
 {
 	uki_selected && systemd-analyze condition 'ConditionSecurity=measured-os' &> /dev/null || return 0
@@ -7390,9 +7362,8 @@ detect_tracked_devices()
 		is_tracked_device "$dev" || continue
 		dbg "Tracking encrypted device $dev"
 		tracked_devices+=("$dev")
-	# --list prints every device once.  The default tree repeats a device
-	# under each of its parents.  With it, a RAID would be tracked (and
-	# enrolled) once per member disk
+	# --list prints each device once.  The tree repeats it per parent, so a
+	# RAID would be tracked once per member disk
 	done < <(lsblk --noheadings --list -o PATH,FSTYPE)
 	have_tracked_devices
 }
@@ -7407,10 +7378,9 @@ have_fido2()
 	[ -n "$(systemd-cryptenroll --fido2-device=list 2> /dev/null)" ]
 }
 
-# Whether a FIDO2 key has a PIN.  systemd-cryptenroll has no JSON for
-# the keys, only a table.  The PIN is the fourth column from the right,
-# as the name of the product can have spaces.  SYSTEMD_UTF8=0 prints
-# "+" or "-" there, in any locale
+# Whether a FIDO2 key has a PIN.  There is only a table, no JSON.  The
+# PIN is the fourth column from the right (product names have spaces).
+# SYSTEMD_UTF8=0 prints "+" or "-" there, in any locale
 fido2_has_pin()
 {
 	local cols
@@ -7435,8 +7405,8 @@ get_fido2_pin()
 	[ -n "$gfp_pin" ] || gfp_pin="$(keyctl pipe %user:sdbootutil-fido2-pin 2> /dev/null)" || gfp_pin=
 }
 
-# systemd-cryptenroll asks for the PIN of the FIDO2 key.  Without a
-# terminal, it waits forever.  Fail when this would happen
+# Without a terminal, systemd-cryptenroll waits forever for the FIDO2
+# PIN.  Fail instead
 require_fido2_pin()
 {
 	local -; set +x
@@ -7446,9 +7416,8 @@ require_fido2_pin()
 		err "The FIDO2 key has a PIN, and there is no terminal to ask for it.  Give it in FIDO2_PIN or %user:sdbootutil-fido2-pin"
 }
 
-# Run "$@" with the PIN of the FIDO2 key in %user:fido2-pin.  There
-# systemd-cryptenroll reads it.  The entry is removed after the run.
-# An entry that is already there is left alone
+# Run "$@" with the FIDO2 PIN in %user:fido2-pin, where
+# systemd-cryptenroll reads it.  Removed after, unless it was there
 run_with_fido2_pin()
 {
 	local -; set +x
@@ -7466,9 +7435,8 @@ run_with_fido2_pin()
 	return "$rc"
 }
 
-# Whether the systemd in the root "$1" knows the TPM2 slots that also
-# need a FIDO2 token (systemd 263).  Older versions take them for plain
-# TPM2 slots, and fail to open them without saying why
+# Whether the systemd in the root "$1" knows TPM2+FIDO2 slots (263).
+# Older ones take them for plain TPM2 slots, and fail in silence
 knows_tpm2_fido2()
 {
 	grep -qsa tpm2_fido2 "${1:-}"/usr/lib*/systemd/libsystemd-shared-*.so
@@ -7519,28 +7487,22 @@ luks_header()
 	cryptsetup luksDump --dump-json-metadata "${1:?}"
 }
 
-# systemd-cryptenroll exits successfully even when it did not enroll
-# anything.  A slot of the expected kind is not proof by itself, as it
-# can come from a previous enrollment.  So the LUKS2 header is compared
-# with the one collected before the enrollment.  TPM2 has one
-# exception, see below
+# systemd-cryptenroll exits 0 even when it enrolled nothing, and an old
+# slot of the same kind proves nothing.  So the LUKS2 header is compared
+# with the one from before.  TPM2 is an exception (below)
 check_enrolled()
 {
 	local dev="${1:?}"
 	local kind="${2:?}"
 	local header="${3:?}"
 
-	# Both cases are a failed enrollment, but they are different failures,
-	# so they are reported apart.  The first one leaves the device exactly
-	# as it was.  The second one does not.  The caller rolls back only
-	# "/etc/crypttab" and the initrd, never the LUKS2 header.  So whatever
-	# was written to the header stays
+	# Reported apart: an unchanged header means that nothing was written.
+	# A changed one stays, as the caller rolls back only /etc/crypttab and
+	# the initrd
 	if [ "$header" = "$(luks_header "$dev")" ]; then
-		# The exception is TPM2.  systemd-cryptenroll does nothing when a slot
-		# with the same policy hash is already there (unless a PIN is set).
-		# With pcrlock that hash depends only on the NV index, so enrolling
-		# again never changes the header.  The slot that is there is the one
-		# that was asked for
+		# systemd-cryptenroll skips a slot with the same policy hash (unless a
+		# PIN is set).  With pcrlock that hash is the NV index, so a TPM2
+		# re-enrollment never changes the header (bsc#1248587)
 		if [ "$kind" = "tpm2" ] && have_slot "$dev" "tpm2"; then
 			dbg "The TPM2 policy of $dev is already enrolled"
 			return 0
@@ -7564,19 +7526,10 @@ has_signed_pcr_policy()
 }
 
 # Whether the slot of kind "$2" of "$1" can authorize a new slot with
-# nobody in front of the machine.  A TPM2 slot with a PIN cannot.
-# systemd-cryptenroll has to unseal it, and it reads the current PIN
-# only from a terminal.  Its FIDO2 and password paths pass
-# ASK_PASSWORD_ACCEPT_CACHED, but its TPM2 path does not.  So
-# %user:tpm2-pin is never consulted.  The only other source is
-# $CREDENTIALS_DIRECTORY/cryptenroll.tpm2-pin, and nothing sets it
-# here.  A FIDO2 token cannot either when it asks for its PIN, for user
-# verification, or just for a touch.  A TPM2+FIDO2 slot always asks
-# for a touch
-#
-# `have_slot` cannot tell these cases apart, as it only greps the list
-# that systemd-cryptenroll prints.  The LUKS2 token does tell them
-# apart
+# nobody at the machine.  Not a TPM2 slot with a PIN: systemd-cryptenroll
+# reads that PIN only from a terminal, never from %user:tpm2-pin.  Not a
+# FIDO2 token that asks for a PIN, a verification or a touch.  TPM2+FIDO2
+# always asks for a touch.  The LUKS2 token tells this, have_slot cannot
 slot_is_unattended()
 {
 	local dev="${1:?}"
@@ -7609,18 +7562,16 @@ slot_is_unattended()
 	fi
 }
 
-# Whether a slot of this kind can authorize a new slot right now.  With
-# a terminal, somebody can answer the PIN prompt of systemd-cryptenroll
-# or of the token itself, so any slot will do.  Without a terminal,
-# only a slot that unseals on its own will do
+# Whether a slot of this kind can authorize a new slot now.  With a
+# terminal any slot can: somebody answers the prompts.  Without, only a
+# slot that unseals alone
 can_unlock()
 {
 	local dev="${1:?}"
 	local kind="${2:?}"
 
-	# Some slots are bound to PCR 15 before the end of the initrd: the slot
-	# of the anchor, and the slots of the devices of the initrd (see
-	# `pcr15_slot_value`).  These slots never open on the running system
+	# The slots bound before the end of the initrd (the anchor and the
+	# devices of the initrd) never open on the running system
 	if [ "$kind" = "tpm2" ] && [ "$(tpm2_slot_binding "$dev")" = "bound" ]; then
 		local anchor
 		anchor="$(measure_anchor)" || anchor=
@@ -7642,25 +7593,15 @@ in_lockout()
 {
 	command -v tpm2_getcap > /dev/null || { warn "tpm2_getcap not found"; return 1; }
 
-	# `tpm2-tools` probes a fixed list of TCTIs, and `tabrmd` comes before
-	# the device.  Some systems have `libtss2-tcti-tabrmd0` installed but
-	# no `tpm2-abrmd` running.  There the library loads, fails to reach the
-	# service on the bus, and prints a GDBus warning plus "Could not
-	# initialize TCTI file".  Then it falls back to /dev/tpmrm0.  Nothing
-	# is broken by that.  But it is the first thing on stderr, and an
-	# installer that collects stderr reports it as the reason for whatever
-	# fails next.  Naming the device skips the probe.
-	#
-	# Every `systemd-cryptenroll` and `systemd-pcrlock` call here already
-	# talks to this same device.  `tpm2_context_new` hardcodes it, for the
-	# same reason
+	# Name the device: tpm2-tools probes tabrmd first, and without
+	# tpm2-abrmd running it prints GDBus warnings.  Installers report that
+	# stderr as the cause of the next failure.  systemd uses this device too
 	TPM2TOOLS_TCTI="device:/dev/tpmrm0" tpm2_getcap properties-variable | grep -q 'inLockout: *1'
 }
 
-# The path of the device "$1" of /etc/crypttab.  It resolves the four
-# specifications that systemd-cryptsetup-generator resolves.
-# crypttab(5) documents only "UUID=".  Like the generator, UUID and
-# PARTUUID go through /dev/disk/by-*
+# The path of the crypttab device "$1".  It resolves the four forms of
+# systemd-cryptsetup-generator (crypttab(5) documents only UUID=), UUID
+# and PARTUUID through /dev/disk/by-*
 device_path()
 {
 	local dev="$1"
@@ -7672,10 +7613,9 @@ device_path()
 	echo "$dev"
 }
 
-# The device number of "$1" (see `device_path`), into the variable
-# named "$2".  Empty when "$1" is not a block device.  The result is
-# remembered for the run, as /etc/crypttab is matched against every
-# tracked device
+# The device number of "$1" (see device_path), into the variable named
+# "$2".  Empty when it is not a block device.  Cached: crypttab is
+# matched against every tracked device
 declare -gA device_numbers
 device_number()
 {
@@ -7687,10 +7627,8 @@ device_number()
 	[ -n "$name" ] || { dn_number=""; return 0; }
 	if [ -z "${device_numbers["$name"]+set}" ]; then
 		dev="$(device_path "$name")"
-		# A name that does not resolve into a block device is not the same
-		# device as anything else.  Without this, any two such names would
-		# match: with an empty device number, or with 0:0 for an image file
-		# (crypttab also accepts those)
+		# A name that is no block device matches nothing.  Else two such names
+		# would match (empty, or 0:0 for an image file)
 		device_numbers["$name"]=""
 		[ ! -b "$dev" ] || device_numbers["$name"]="$(stat -L -c "%t:%T" "$dev")"
 	fi
@@ -7706,16 +7644,10 @@ is_same_device()
 	[ -n "$id1" ] && [ "$id1" = "$id2" ]
 }
 
-# /etc/crypttab belongs to whoever wrote it.  So only the line of the
-# device being enrolled is ever rewritten.  The comments, the blank
-# lines and the spacing of every other entry are copied back untouched.
-# Both callers build the new file the same way and end here
-#
-# The file is installed only when a line really changed.  Replacing
-# the file with an identical copy still moves the mtime.  On a
-# transactional system, it also adds the file to the snapshot.  So a
-# run with nothing to do would leave the same trace as a run that
-# enrolled a device
+# /etc/crypttab belongs to its writer: only the line of the enrolled
+# device changes, the rest is copied untouched.  The file is installed
+# only when a line changed: a copy moves the mtime, and on transactional
+# systems it adds the file to the snapshot
 replace_crypttab()
 {
 	local new="${1:?}"
@@ -7730,10 +7662,9 @@ replace_crypttab()
 	chmod 644 /etc/crypttab
 }
 
-# Copy a line of /etc/crypttab that this run does not modify.  There is
-# one exception: the header that sdbootutil used to write.  That header
-# says that the comments will be removed, which is no longer true.  It
-# is dropped, but dropping it alone is not a reason to rewrite the file
+# Copy a line that this run does not change.  The header that sdbootutil
+# used to write (it says that comments are removed) is dropped, but that
+# alone does not rewrite the file
 copy_crypttab_line()
 {
 	local line="$1"
@@ -7780,8 +7711,7 @@ add_crypttab_option()
 		fi
 
 		[ -z "$opts" ] && opts="$option" || opts="$opts,$option"
-		# The key is written even when the entry did not have one.  With an
-		# empty third field, the options would be read as the key
+		# Always a key: with an empty field the options would be read as the key
 		echo "$name $device ${key:-none} $opts" >> "$crypttab"
 		changed=1
 		# crypttab changed, so the initrd needs to be rebuilt
@@ -7790,9 +7720,8 @@ add_crypttab_option()
 
 	replace_crypttab "$crypttab" "$changed"
 
-	# The enrollment alone does not make the device unlock at boot.  When
-	# the option is not in /etc/crypttab (nor in the initrd that embeds
-	# it), the boot can only ask for the password
+	# Without the option (in /etc/crypttab or the initrd), the boot only
+	# asks for the password
 	[ -n "$found" ] || \
 		warn "$dev is not tracked by /etc/crypttab, so \"$option\" was not added"
 
@@ -7842,24 +7771,18 @@ remove_crypttab_option()
 	dbg_cat "/etc/crypttab"
 }
 
-# systemd-cryptenroll needs to authorize the new slot with a credential
-# that the device already accepts.  This is a password (read from
-# %user:cryptenroll) or a token that can unlock the device.  With
-# neither, it falls back to its own prompt.  When there is no terminal
-# to answer it, the enrollment blocks forever
+# systemd-cryptenroll authorizes a new slot with a password
+# (%user:cryptenroll) or a token.  Else it prompts, and without a
+# terminal it blocks forever
 require_unlock()
 {
 	local dev="${1:?}"
 
 	unlock_method=
 
-	# A password that the device accepts comes first.  This is because a
-	# TPM2 or a FIDO2 slot can be there and still not unlock.  The policy
-	# can be stale after a firmware update (which is a reason to enroll
-	# again), and the token can be unplugged.  The password itself is not
-	# used here.  What matters is the side effect of `get_device_password`:
-	# it leaves a valid password in %user:cryptenroll, where
-	# systemd-cryptenroll looks for it
+	# A password first: a TPM2 policy can be stale (a firmware update) and a
+	# token unplugged.  get_device_password leaves a valid one in
+	# %user:cryptenroll for systemd-cryptenroll
 	get_device_password "$dev"
 	[ -z "${device_pw:+set}" ] || return 0
 
@@ -7885,9 +7808,8 @@ require_unlock()
 	return 0
 }
 
-# Make sure that systemd-cryptenroll can authorize a new slot of "$1".
-# It uses the password in %user:cryptenroll, or a token.  The token
-# option is added to the "extra_args" of the caller
+# Make sure that systemd-cryptenroll can authorize a new slot of "$1": a
+# password in %user:cryptenroll, or a token option in "extra_args"
 enroll_unlock_args()
 {
 	require_unlock "$1" || return 1
@@ -7965,9 +7887,7 @@ enroll_tpm2()
 	done
 	check_enrolled "$dev" "$kind" "$header" || return 1
 
-	# Some PCR predictions do not match the current system state, so they
-	# are left out of the policy.  Enable an update on the next boot, which
-	# should include them
+	# The PCRs left out now come back with the update at the next boot
 	systemctl --quiet enable sdbootutil-update-predictions.service || true
 }
 
@@ -8005,16 +7925,14 @@ enroll_password()
 	check_enrolled "$dev" "password" "$header" || return 1
 }
 
-# The escrow certificates.  When there is at least one, every secret
-# that can be escrowed is encrypted to each of them.  A package puts
-# them in the first directory, the administrator in the second one
+# The escrow certificates.  With one, every secret that can be escrowed
+# is encrypted to each.  Packages use the first dir, admins the second
 escrow_vendor_dir=/usr/lib/sdbootutil/escrow.d
 escrow_admin_dir=/etc/sdbootutil/escrow.d
 
-# Print the escrow certificates, one path per line, sorted by name.  The
-# two directories are merged by file name, as the configuration of
-# systemd.  A file in $escrow_admin_dir replaces the file with the same
-# name in $escrow_vendor_dir.  A link to /dev/null removes it
+# Print the escrow certificates, one path per line, sorted.  Merged by
+# name as systemd does: /etc replaces /usr/lib, a link to /dev/null
+# removes one
 escrow_certificates()
 {
 	local f name
@@ -8029,9 +7947,9 @@ escrow_certificates()
 	done | LC_ALL=C sort | cut -f2
 }
 
-# Print why the escrow certificate "$1" cannot be used, or nothing.  The
-# escrow key also wraps the copy of the TPM2 recovery key, so a TPM2
-# must be able to load it.  That means RSA 2048 or ECC P-256
+# Print why the escrow certificate "$1" cannot be used, or nothing.  A
+# TPM2 must load the key (it wraps the copy of the TPM2 recovery key):
+# RSA 2048 or ECC P-256
 escrow_certificate_problem()
 {
 	local text
@@ -8049,13 +7967,10 @@ escrow_certificate_problem()
 escrow_dir=/var/lib/sdbootutil/escrow
 escrow_hook=/usr/lib/sdbootutil/escrow-hook
 
-# Write an escrow record of the type "$1" for the secret in the variable
-# named "$2", and print its path.  "$3" is a JSON object with the fields
-# of the type (for example the LUKS2 UUID).  They go in the record in
-# clear, and with the secret in the encrypted payload.  The secret is
-# encrypted to every escrow certificate (CMS).  It reaches openssl
-# through pipes, never a file or a command line.  Fails without a
-# certificate, or with one that cannot be used
+# Write an escrow record of type "$1" for the secret in the variable
+# named "$2", and print its path.  The fields "$3" (JSON) go in clear and
+# in the payload.  The secret is encrypted (CMS) to every certificate,
+# through pipes only.  Fails without a usable certificate
 escrow_record()
 {
 	# pipefail: a failed jq must not give an empty secret to openssl
@@ -8076,8 +7991,8 @@ escrow_record()
 	echo -n "$er_secret" | jq -Rs --argjson meta "$meta" --arg type "$type" '{version: 1} + $meta + {($type): .}' | \
 		openssl cms -encrypt -binary -aes256 -outform DER "${recipients[@]}" -out "$tmpdir/escrow.p7m" || return 1
 
-	# The callers run this in `record="$(...)" || ...`, where `set -e` does
-	# not apply.  So each step returns its failure itself
+	# Callers use `record="$(...)" ||`, where set -e is off, so each step
+	# returns its failure
 	id="$(tr -d - < /proc/sys/kernel/random/uuid)"
 	record="$escrow_dir/$id.json"
 	mkdir -p "$escrow_dir" && chmod 700 "$escrow_dir" || return 1
@@ -8094,11 +8009,9 @@ escrow_record()
 	echo "$record"
 }
 
-# Give the escrow record "$1" to the hook.  The hook prints a receipt on
-# success.  Then the payload is removed: the record keeps only the
-# fields in clear and the receipt.  On a failure the record keeps the
-# payload and the error, and `escrow_upload_pending` tries again.
-# Without a hook the record stays as it is.  It never fails
+# Give the record "$1" to the hook.  On success the payload goes and the
+# receipt stays.  On a failure the payload and the error stay, and
+# escrow_upload_pending retries.  Never fails
 escrow_upload()
 {
 	local record="$1" receipt error rc=0 now
@@ -8120,10 +8033,8 @@ escrow_upload()
 	rm -f "$tmpdir/escrow-hook.err"
 }
 
-# Whether the secrets are escrowed: there is at least one escrow
-# certificate.  Stops when a certificate cannot be used.  The callers
-# ask before they make a secret, so no secret is made that cannot be
-# escrowed
+# Whether the secrets are escrowed: a certificate exists.  Stops on an
+# unusable one.  Callers ask before they make a secret
 escrow_enabled()
 {
 	local cert problem found=
@@ -8188,9 +8099,9 @@ enroll_recovery_key()
 	elif [ -n "$keyid_key" ]; then
 		key="$(keyctl pipe "$keyid_key")"
 	elif [ -n "$env_recovery_pin" ]; then
-		# There is no recovery key, but there is a recovery PIN.  Make both the
-		# same (see below).  RECOVERY_PIN wins over the keyring entry, as it
-		# does in `generate_tpm2_predictions_pcrlock`
+		# No recovery key, but a recovery PIN: make them the same (see below).
+		# RECOVERY_PIN wins over the keyring, as in
+		# generate_tpm2_predictions_pcrlock
 		key="$env_recovery_pin"
 	elif [ -n "$keyid_int" ]; then
 		key="$(keyctl pipe "$keyid_int")"
@@ -8203,24 +8114,16 @@ enroll_recovery_key()
 	header="$(luks_header "$dev")"
 
 	local generated_key='' old_slots='' keyslot=''
-	# This function is called for every device.  Let systemd generate a
-	# secure recovery key only the first time, and only when no recovery
-	# key or PIN is selected (%user:sdbootutil-key,
-	# %user:sdbootutil-recovery-pin)
+	# Called per device.  systemd makes the key only the first time, and only
+	# when no key or PIN was given
 	if [ -z "$key" ]; then
-		# systemd-cryptenroll prints the recovery key on stdout, and the rest
-		# of the information on stderr
+		# The key on stdout, the rest on stderr
 		key="$(systemd-cryptenroll --wipe-slot=recovery --recovery-key "${extra_args[@]}" "$dev" 2> /dev/null)" || return 1
 		generated_key=1
 	else
-		# A recovery key was already chosen, so use it for all the devices.
-		# systemd-cryptenroll always generates a random recovery key, but we
-		# want $key.  So cryptsetup replaces the random key with $key.  This
-		# way systemd-cryptenroll can still use %u:cryptenroll, and cryptsetup
-		# uses the temporary recovery key.  Neither asks for a password
-		#
-		# The old recovery keys are removed only once the new one opens the
-		# device, so a failure keeps them
+		# A key was chosen, for every device.  systemd-cryptenroll makes a random
+		# one, then cryptsetup changes it to $key: neither asks for a password.
+		# The old recovery keys go only once the new one opens the device
 		local tmp_key slot type
 		while read -r slot type; do
 			[ "$type" = "recovery" ] || continue
@@ -8231,8 +8134,7 @@ enroll_recovery_key()
 			[ "$type" = "recovery" ] && [[ ",$old_slots," != *",$slot,"* ]] && keyslot="$slot"
 		done < <(systemd-cryptenroll "$dev")
 		[ -n "$keyslot" ] || return 1
-		# cryptsetup reads the new passphrase from a key file.  Here that is a
-		# pipe, never a file on disk
+		# The new passphrase comes through a pipe, never a file
 		cryptsetup luksChangeKey --key-slot "$keyslot" --force-password "$dev" <(echo -n "$key") <<<"$tmp_key" || {
 			systemd-cryptenroll --wipe-slot="$keyslot" "${extra_args[@]}" "$dev" &> /dev/null
 			return 1
@@ -8283,14 +8185,11 @@ enroll_recovery_key()
 	# recovery PIN.  The PIN is escrowed on its own
 	[ -z "$escrow" ] || return 0
 
-	# ... and give it to --method=tpm2[+pin] via a private keyring.  This
-	# way the key enrolled here is also the recovery PIN that seals the
-	# pcrlock NVIndex, and the user has a single secret to keep.  This is
-	# only possible while the NVIndex has no PIN yet, or while its PIN is
-	# reachable.  The PIN cannot be read back from the TPM2.
-	# `systemd-pcrlock` takes a single --recovery-pin, which has to
-	# authorize the old NVIndex and seal the new one.  So this key cannot
-	# replace the PIN either.  All the devices share one NVIndex
+	# ... and give it to --method=tpm2[+pin] as the recovery PIN of the
+	# NVIndex, so the user keeps one secret.  Only while the NVIndex has no
+	# PIN or its PIN is reachable: the TPM2 cannot give it back, and one
+	# --recovery-pin must authorize the old NVIndex and seal the new one.
+	# All the devices share one NVIndex
 	local reachable_pin='' sealed='' rdev
 	[ ! -e /var/lib/systemd/pcrlock.json ] || sealed=1
 	for rdev in "$dev" "${tracked_devices[@]}"; do
@@ -8307,12 +8206,9 @@ enroll_recovery_key()
 		[ "$key" = "$reachable_pin" ] || \
 			warn "The recovery key and the recovery PIN are now different"
 	elif [ -n "$sealed" ]; then
-		# A PIN sealed the NVIndex of this enrollment, and it is not reachable
-		# here, so this key is not that PIN.  Publishing the key would name as
-		# the recovery PIN a value that no policy update can use.  Then
-		# `status` and `warn_no_recovery_pin` would report a PIN that is not
-		# there.  That warning is the one that must reach a machine heading
-		# into the dead end of github issue 250
+		# The NVIndex has a PIN that is not reachable here, so this key is not
+		# it.  Publishing it as the PIN would make status and warn_no_recovery_pin
+		# hide the dead end of github issue 250
 		warn "There is already a recovery PIN for the TPM2, and it is not reachable here"
 		warn "The recovery key and the recovery PIN are now different"
 	else
@@ -8356,12 +8252,9 @@ enroll_device()
 	esac
 }
 
-# Get the PIN (tpm2+pin[+fido2]) or the password (password).  The sources are
-# the %u keyring entry "sdbootutil-tpm2-pin" / "sdbootutil-pw", the PIN
-# or PW environment variable, or a prompt to the user.  Like --ask-key
-# in `enroll_recovery_key`, an explicit --ask-pin or --ask-pw wins over
-# the other sources.  The secret goes to the variable named $1,
-# untraced
+# The PIN (tpm2+pin[+fido2]) or the password, into the variable named $1,
+# untraced.  From --ask-pin / --ask-pw, else PIN / PW, else
+# %user:sdbootutil-tpm2-pin / sdbootutil-pw, else a prompt
 # shellcheck disable=SC2034  # the namerefs are written for the caller
 enroll_secret()
 {
@@ -8391,9 +8284,8 @@ enroll_secret()
 	fi
 }
 
-# The device that measures its volume key, for `enroll_tpm2`.  `enroll`
-# sets it.  It is empty with --no-measure-pcr, or without an encrypted
-# root
+# The device that measures its volume key, set by enroll.  Empty with
+# --no-measure-pcr or without an encrypted root
 enroll_anchor=
 # The UKI mode that waits for MOK, for `enroll_tpm2`.  `enroll` sets it
 enroll_pending_uki=
@@ -8410,7 +8302,6 @@ enroll()
 	cp -p /etc/crypttab "$tmpdir/crypttab"
 	restore_crypttab=1
 
-	# Prepare /etc/crypttab and update initrd if required
 	local tpm2=""
 	case "$arg_method" in
 		"tpm2"|"tpm2+pin"|"tpm2+fido2"|"tpm2+pin+fido2")
@@ -8429,9 +8320,8 @@ enroll()
 			[ -n "$arg_no_measure_pcr" ] || enroll_anchor="$(measure_anchor)" || enroll_anchor=
 			for dev in "${tracked_devices[@]}"; do
 				add_crypttab_option "$dev" 'tpm2-device=auto'
-				# The TPM2 is tried first.  With this option the FIDO2
-				# tokens are asked one after the other (see
-				# measure-pcr-generator)
+				# The TPM2 first.  FIDO2 tokens then ask one at a time
+				# (measure-pcr-generator)
 				[[ "$arg_method" != *fido2 ]] || add_crypttab_option "$dev" 'fido2-device=auto'
 				[ -n "$enroll_anchor" ] || continue
 				if [ "$dev" = "$enroll_anchor" ]; then
@@ -8456,22 +8346,17 @@ enroll()
 			;;
 	esac
 
-	# The new TPM2 slots are made for the UKI mode of the configuration,
-	# when the UKIs can boot.  So from here on that mode is in effect, and
-	# the entries are written again when the mode changes.  The key of the
-	# signed PCR 11 policy of UKI="local" needs "tpm2-device" in
-	# /etc/crypttab, added above
+	# The new slots are for the configured UKI mode, when the UKIs can boot,
+	# so that mode is now in effect.  The PCR 11 key of UKI="local" needs
+	# the tpm2-device option added above
 	local mode_changed=""
 	if [ -n "$tpm2" ]; then
 		local slots="${UKI:-}"
 		UKI="$uki_config"
-		# The slots are for the entries written below.  These are UKIs
-		# only when the UKIs can boot now (see `install_kernel`).  In a
-		# chroot there is no key yet.  With Secure Boot, MOK needs the
-		# certificate first.  Until then, the entries are for the kernel
-		# and the initrd.  Each device gets a slot for them, and a slot
-		# for the UKIs, so no password is needed once MOK has the
-		# certificate (see `uki_key_sync`)
+		# UKI entries only when the UKIs can boot now (no key in a chroot, MOK
+		# first with Secure Boot).  Until then, kernel and initrd entries, and
+		# each device gets a slot for both, so no password is needed once MOK
+		# has the certificate (uki_key_sync)
 		uki_keys || UKI=""
 		if uki_selected && is_secure_boot && [ "$(mok_state)" != "enrolled" ]; then
 			mok_enroll
@@ -8484,11 +8369,9 @@ enroll()
 		fi
 	fi
 
-	# If /etc/crypttab changed (this is expected), a new initrd is needed.
-	# With the UKIs, the entries are always checked.  This is because the
-	# first TPM2 enrollment makes the key of the signed PCR 11 policy, and
-	# the UKIs must carry it.  For TPM2+FIDO2, every initrd is checked
-	# below
+	# A new crypttab needs a new initrd.  With the UKIs the entries are
+	# always checked: the first TPM2 enrollment makes the PCR 11 key they
+	# carry.  TPM2+FIDO2 checks every initrd below
 	if [ "$arg_no_reuse_initrd" = "1" ] || [ -n "$mode_changed" ] || { [ -n "$tpm2" ] && uki_selected; } || \
 	   [[ "$arg_method" == tpm2*fido2 ]]; then
 		install_all_kernels "$root_snapshot"
@@ -8503,24 +8386,18 @@ enroll()
 	fi
 
 	if [ -n "$tpm2" ]; then
-		# Which devices the initrd unlocks, see `enroll_tpm2`.  Read it from
-		# the entries written above, as a distribution UKI can unlock other
-		# devices
+		# The devices that the initrd unlocks (see enroll_tpm2), from the entries
+		# just written: a distribution UKI can unlock others
 		initrd_crypttab_read=
 		if [ -n "$enroll_anchor" ] || uki_selected; then
 			read_initrd_crypttab
 		fi
 
-		# During the initial enrollment, systemd-pcrlock is expected to get
-		# the recovery PIN from the %u keyring entry "sdbootutil[-pin]"
-		#
-		# This is done even when /etc/crypttab did not change.  This is
-		# because the enrollment points to an NV index that can be missing
-		# (for example after a `tpm2_clear`), or to a policy that does not
-		# match the current system
+		# Also when crypttab did not change: the NV index can be gone (after a
+		# tpm2_clear), or the policy can be stale.  The recovery PIN comes from
+		# %user:sdbootutil-recovery-pin
 		generate_tpm2_predictions
-		# Do not call `generate_tpm2_predictions` again at the end of the
-		# script
+		# The predictions are not updated again at the end of the run
 		update_predictions=
 	fi
 
@@ -8531,11 +8408,9 @@ enroll()
 	local failed=
 	for dev in "${tracked_devices[@]}"; do
 		enroll_device "$dev" pin_or_pw || { failed="$dev"; break; }
-		# A slot is in place, so the options in /etc/crypttab are backed and
-		# must stay, even if a later device fails.  Without "tpm2-device", the
-		# policy of this slot would never be updated.  These options do no
-		# harm to a device left without a slot: it asks for the password as
-		# before.  The same goes for the UKI mode
+		# A slot exists, so its crypttab options stay even if a later device
+		# fails.  Without tpm2-device its policy is never updated.  A device with
+		# no slot just asks for the password.  The same for the UKI mode
 		restore_crypttab=
 		restore_uki=
 	done
@@ -8586,11 +8461,9 @@ unenroll_device()
 		"fido2"|"password") kind="$arg_method" ;;
 		"recovery-key")
 			kind=recovery
-			# When sdbootutil enrolled both, the recovery key and the recovery PIN
-			# of the pcrlock NVIndex are the same secret.  Only the recovery key
-			# lives in this slot.  The PIN stays in the TPM2, and it authorizes
-			# the policy again on the next update.  So the value cannot be
-			# discarded with the slot.  An escrowed recovery key is never the PIN
+			# The recovery key and the NVIndex PIN can be the same secret.  Only the
+			# key is in this slot.  The PIN stays in the TPM2 for the next update, so
+			# the value is kept.  An escrowed key is never the PIN
 			if have_slot "$dev" "tpm2(-fido2)?" && ! recovery_key_escrowed "$dev"; then
 				warn "The recovery PIN of the TPM2 policy is not removed with the recovery key of $dev"
 				warn "Keep the value: it is still needed to update the predictions"
@@ -8627,7 +8500,6 @@ unenroll()
 
 	info "Unenrolling devices ($arg_method): ${tracked_devices[*]}"
 
-	# Prepare /etc/crypttab and update initrd if required
 	case "$arg_method" in
 		"tpm2"|"tpm2+pin"|"tpm2+fido2"|"tpm2+pin+fido2")
 			have_tpm2 || err "No TPM2 found"
@@ -8650,8 +8522,7 @@ unenroll()
 	esac
 	if [ "$arg_no_reuse_initrd" = "1" ]; then
 		install_all_kernels "$root_snapshot"
-		# Do not call `generate_tpm2_predictions` again at the end of the
-		# script
+		# The predictions are not updated again at the end of the run
 		update_predictions=
 	fi
 
@@ -8659,12 +8530,10 @@ unenroll()
 		unenroll_device "$dev"
 	done
 
-	# An unenroll can be partial.  So drop the policy and the assets only
-	# when no device is left with a "tpm2" slot.  All the devices share the
-	# same NVIndex
+	# An unenroll can be partial.  The devices share one NVIndex, so the
+	# policy goes only when no device has a TPM2 slot
 	if [[ "$arg_method" == tpm2* ]]; then
 		local unenroll_all=1
-		# Reset the detected devices
 		tracked_devices=()
 		detect_tracked_devices
 		for dev in "${tracked_devices[@]}"; do
