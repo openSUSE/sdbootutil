@@ -1,14 +1,12 @@
 #!/bin/bash
 set -euo pipefail
 
-# For a generator, the first parameter `normal-dir` is not optional
 [ -n "$1" ] || { echo "Missing normal-dir parameter"; exit 1; }
 
 [ -f "/etc/crypttab" ] || exit 0
 [ ! -f "/etc/initrd-release" ] || exit 0
 
-# The device behind /var/lib/systemd is there when the generator runs.
-# A device unlocked later than the initrd would not be there
+# The fstab device of /var exists, so it was not opened late
 var_ready()
 {
 	local src mnt dev="" best=""
@@ -32,10 +30,8 @@ var_ready()
 	[ -e "$dev" ]
 }
 
-# A TPM2 device that is still closed waits for /var.  The pcrlock
-# policy is in /var/lib/systemd/pcrlock.json.  It does not wait when
-# /var is behind a device that is not there yet: that device could be
-# the TPM2 device itself
+# A closed TPM2 device waits for /var, where the pcrlock policy is.
+# Not when /var is late too: it could be on that device
 var_ready || exit 0
 while read -r name _ _ opts || [ -n "$name" ]; do
 	[ -n "$name" ] || continue
