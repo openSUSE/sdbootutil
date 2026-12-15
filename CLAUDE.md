@@ -248,8 +248,19 @@ Commit messages and code comments are short, in simple language.
 
 - One fact per sentence, in plain words.
 - A commit body has 3-4 short sentences: what was wrong, what changes.
-- A function comment has 3-4 lines.  A test comment has one line.
+- A test comment has one line.
 - Leave out reasoning that the code or the bug report already shows.
+
+### Comments
+
+- Comment only what the code cannot say: why it is done, a hidden
+  constraint, an outside fact (a systemd behaviour, a bug number).
+- Never restate the code.  If a name says it, do not comment it.
+- One short comment above a block of related code, not one per step.
+  A long function gets a few of these group comments.
+- A function comment says what it returns or changes, in 1-2 lines,
+  only when the name is not enough.
+- No comment is better than an obvious one.
 
 ### Adding New Commands
 
