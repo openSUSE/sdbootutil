@@ -678,14 +678,6 @@ assert_uki_config()
 		UKI=""
 		return 0
 	}
-
-	# With UKI="yes" only the addon of the snapshot is built and signed
-	local tool missing=()
-	for tool in openssl systemd-creds objcopy objdump "$systemd_sbsign" \
-		    $([ "$UKI" = "local" ] && echo "$systemd_measure") $(is_shim_installed && echo mokutil); do
-		command -v "$tool" > /dev/null || missing+=("${tool##*/}")
-	done
-	[ "${#missing[@]}" -eq 0 ] || err "UKI=\"$UKI\" needs ${missing[*]}"
 }
 
 # The configured UKI.  After settle_uki_mode, the mode in effect
@@ -870,6 +862,17 @@ make_uki_key()
 uki_keys()
 {
 	uki_selected || return 0
+
+	# With UKI="yes" only the addon of the snapshot is built and signed
+	local tool missing=()
+	for tool in openssl systemd-creds objcopy objdump "$systemd_sbsign" \
+		    $([ "$UKI" = "local" ] && echo "$systemd_measure") $(is_shim_installed && echo mokutil); do
+		command -v "$tool" > /dev/null || missing+=("${tool##*/}")
+	done
+	[ "${#missing[@]}" -eq 0 ] || {
+		warn "UKI=\"$UKI\" needs ${missing[*]}.  Until then, new entries have the kernel and the initrd"
+		return 1
+	}
 
 	# The key does not open after a TPM2 clear or on another machine.  A new
 	# key needs a new MOK enrollment, so a person decides
