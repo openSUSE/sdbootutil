@@ -710,6 +710,19 @@ settle_uki_mode()
 	[ "$UKI" = "$uki_config" ] || dbg "UKI=\"$uki_config\" takes effect when the TPM2 is enrolled again ('sdbootutil enroll --method tpm2'), the TPM2 slots are for UKI=\"$UKI\""
 }
 
+# The tracked devices whose TPM2 slots open only a UKI: every pcrlock slot
+# has the signed PCR 11 policy
+uki_only_devices()
+{
+	grep -qs "^[^#]*tpm2-device" /etc/crypttab || return 0
+	local tracked_devices=() dev
+	detect_tracked_devices || return 0
+	for dev in "${tracked_devices[@]}"; do
+		luks_header "$dev" | jq -e "$jq_tpm2_token_defs"'
+			[.tokens[] | select(pcrlock)] | any(signed) and all(signed)' > /dev/null && echo "$dev"
+	done
+}
+
 # The UKIs are selected in /etc/sysconfig/bootloader
 uki_selected()
 {
@@ -2229,6 +2242,23 @@ remove_kernel()
 	update_predictions=1
 }
 
+# Whether the system in the directory "$1" (empty for the root) is there
+# but has no kernel left.  A deleted snapshot has no /usr
+no_kernel_left()
+{
+	[ -d "$1/usr" ] && ! compgen -G "$1/usr/lib/modules/*/$image" > /dev/null
+}
+
+# With no kernel left in SNAPSHOT, its entries stay: they boot the copies
+# in the ESP.  Removing them leaves nothing to boot
+keep_last_kernel()
+{
+	local snapshot="$1" kernel_version="$2" dir=""
+	[ -z "$have_snapshots" ] || dir="/.snapshots/$snapshot/snapshot"
+	no_kernel_left "$dir" || return 1
+	warn "The system${have_snapshots:+ in snapshot $snapshot} has no kernel left: the boot entries of kernel $kernel_version stay, with their files in the ESP.  Install a kernel"
+}
+
 install_with_rollback()
 {
 	local src="${1:?}"
@@ -3277,10 +3307,7 @@ install_distro_ukis()
 	local snapshot="$1" subvol="$2" kernel_version="$3"
 	local ukis=()
 	ukis=("${subvol#"${subvol_prefix}"}/usr/lib/modules/$kernel_version"/vmlinuz-*.efi)
-	[ -e "${ukis[0]}" ] || {
-		warn "Kernel $kernel_version has no UKI, using the kernel and the initrd.  Install a kernel-${kernel_version##*-}-uki-<variant> package"
-		return 1
-	}
+	[ -e "${ukis[0]}" ] || return 1
 
 	local uki variant addon extras several="" ids=()
 	[ "${#ukis[@]}" -eq 1 ] || several=1
@@ -3297,6 +3324,69 @@ install_distro_ukis()
 			"$(stage_hashed "$uki" "$kernel_version-$variant" .efi)" "$variant" "$several" "${extras[@]}"
 	done
 	unlink_other_entries "$kernel_version" "$snapshot" "${ids[@]}"
+}
+
+# Before an entry with the kernel and the initrd: the TPM2 slots of the
+# UKIs do not open it, and the mode in effect changes only with enroll.
+# So the UKI entries of SNAPSHOT stay.  Else, with KEYS to sign the addon
+# of SNAPSHOT, the UKIs of its parent are linked again.  Fails when the
+# kernel and the initrd are needed
+keep_uki()
+{
+	local snapshot="$1" subvol="$2" kernel_version="$3" keys="$4" devs ids
+	devs="$(uki_only_devices | paste -sd ' ')"
+	[ -n "$devs" ] || return 1
+	mapfile -t ids < <(linked_entry_ids "$kernel_version" "$snapshot")
+	if [ "${#ids[@]}" -gt 0 ] || { [ -n "$keys" ] && link_parent_ukis "$snapshot" "$subvol" "$kernel_version" "$devs"; }; then
+		warn "No new UKI of kernel $kernel_version for snapshot $snapshot, and the TPM2 slots of $devs open only a UKI: the UKI in the ESP stays.  Fix the UKIs, or set UKI=\"no\" and run 'sdbootutil enroll --method tpm2'"
+		return 0
+	fi
+	warn "Kernel $kernel_version boots as a kernel and an initrd, but the TPM2 slots of $devs open only a UKI: its boot asks for the password.  Fix the UKIs, or set UKI=\"no\" and run 'sdbootutil enroll --method tpm2'"
+	return 1
+}
+
+# Link the UKIs of the kernel in the parent of SNAPSHOT, copied from the
+# ESP, with the addon of SNAPSHOT.  Only the UKIs whose PCR key is the one
+# of the slots of DEVS
+link_parent_ukis()
+{
+	local snapshot="$1" subvol="$2" kernel_version="$3" devs="$4" ids dev slot_keys
+	for dev in $devs; do
+		slot_keys+="$(luks_header "$dev" | jq -r '.tokens[] | .tpm2_pubkey // empty')"$'\n'
+	done
+	local parent_subvol parent_snapshot
+	detect_parent "$subvol"
+	[ -n "${parent_snapshot:-}" ] || return 1
+	mapfile -t ids < <(linked_entry_ids "$kernel_version" "$parent_snapshot")
+
+	local base id entry uki variant f several="" extras linked=""
+	base="$(linked_entry_id "$kernel_version" "$parent_snapshot")"
+	base="${base%.conf}"
+	[ "${#ids[@]}" -le 1 ] || several=1
+	for id in "${ids[@]}"; do
+		# A profile ("@N") comes with its UKI
+		[[ "$id" != *@* ]] || continue
+		entry="$(entry_file "$id")" || continue
+		uki="$(entry_field "$entry" uki)"
+		[ -e "${boot_root}$uki" ] || continue
+		objcopy -O binary --only-section=.pcrpkey "${boot_root}$uki" "$tmpdir/pcrpkey" 2> /dev/null || continue
+		grep -qxF "$(base64 -w0 < "$tmpdir/pcrpkey")" <<<"$slot_keys" || continue
+		variant="${id%.conf}"
+		variant="${variant#"$base"}"
+		variant="${variant#.}"
+		# link gets copies, as in install_distro_ukis.  The addon of the
+		# parent snapshot is left out: link_uki adds the one of SNAPSHOT
+		cp "${boot_root}$uki" "$tmpdir/${uki##*/}"
+		extras=()
+		for f in $(entry_field "$entry" extra); do
+			[[ "${f##*/}" != cmdline-*.addon.efi ]] || continue
+			cp "${boot_root}$f" "$tmpdir/${f##*/}"
+			extras+=("$tmpdir/${f##*/}")
+		done
+		link_uki "$snapshot" "$subvol" "$kernel_version" "$tmpdir/${uki##*/}" "$variant" "${variant:+$several}" "${extras[@]}"
+		linked=1
+	done
+	[ -n "$linked" ]
 }
 
 # The name changes with CMDLINE and the signing key: link keeps a file
@@ -3474,7 +3564,9 @@ install_kernel()
 
 	# A UKI entry only when the UKI can boot: with Secure Boot its
 	# certificate must be in MOK.  Until then, kernel and initrd
+	local keys="" no_uki=""
 	if uki_selected && uki_keys; then
+		keys=1
 		if is_secure_boot && [ "$(mok_state)" != "enrolled" ]; then
 			mok_enroll
 		elif [ "$UKI" = "local" ]; then
@@ -3482,8 +3574,12 @@ install_kernel()
 			return 0
 		elif install_distro_ukis "$snapshot" "$subvol" "$kernel_version"; then
 			return 0
+		else
+			no_uki=1
 		fi
 	fi
+	! uki_selected || ! keep_uki "$snapshot" "$subvol" "$kernel_version" "$keys" || return 0
+	[ -z "$no_uki" ] || warn "Kernel $kernel_version has no UKI.  Install a kernel-${kernel_version##*-}-uki-<variant> package"
 
 	# find_kernels has the checksum when it ran for this snapshot
 	chksum=""
@@ -3679,7 +3775,8 @@ cleanup_entries()
 			subvol="${subvol_prefix}/.snapshots/${snapshot}/snapshot"
 		fi
 		src="${subvol#"${subvol_prefix}"}/lib/modules/$kernel_version/$image"
-		[ -e "$src" ] || {
+		# See keep_last_kernel
+		[ -e "$src" ] || no_kernel_left "${subvol#"${subvol_prefix}"}" || {
 			info "Cleaning boot entry $id"
 			rm "$path"
 		}
@@ -6482,11 +6579,13 @@ sync_pcrlock_policy()
 	info "Published the pcrlock policy made by systemd-pcrlock${unlocked[*]:+, without ${unlocked[*]} until the next boot}"
 }
 
-# Whether the next boot is a UKI boot: the UKIs are selected and there
-# are UKI entries (see select_entries_for_prediction)
+# Whether the next boot is a UKI boot: the UKIs are selected and the
+# default entry is a UKI (see select_entries_for_prediction).  It is not
+# when no UKI could be made (see install_kernel).  Without a default,
+# any UKI entry
 next_boot_uki()
 {
-	uki_selected && jq -e 'any(.[]; .uki)' "$entryfile" > /dev/null
+	uki_selected && jq -e 'if any(.[]; .isDefault) then any(.[]; .isDefault and .uki) else any(.[]; .uki) end' "$entryfile" > /dev/null
 }
 
 # Whether the next boot is of another kind than this one: a UKI boot
@@ -7327,11 +7426,12 @@ rebind_tpm2_slots()
 }
 
 # While MOK waits, enroll makes two slots per device: one for the kernel
-# and the initrd, one for the UKIs.  After a UKI boot the first one goes.
-# A device without a UKI slot keeps both
+# and the initrd, one for the UKIs.  After a UKI boot the first one goes,
+# while the default entry is a UKI.  A device without a UKI slot keeps both
 drop_type1_tpm2_slots()
 {
-	uki_selected && systemd-analyze condition 'ConditionSecurity=measured-os' &> /dev/null || return 0
+	update_entries_for_this_system
+	next_boot_uki && systemd-analyze condition 'ConditionSecurity=measured-os' &> /dev/null || return 0
 	detect_tracked_devices || return 0
 
 	local anchor dev uki slots
@@ -9294,8 +9394,20 @@ status_boot()
 	if [ "${UKI:-}" = "yes" ]; then
 		local missing
 		missing="$(uki_missing_kernels | paste -sd ' ')"
-		[ -z "$missing" ] || status_warning "No UKI for the kernels $missing, so they boot as a kernel and an initrd: install their kernel-<flavor>-uki-<variant> packages"
+		[ -z "$missing" ] || status_warning "No UKI for the kernels $missing: install their kernel-<flavor>-uki-<variant> packages"
 	fi
+	if uki_selected; then
+		local devs
+		devs="$(uki_only_devices | paste -sd ' ')"
+		update_entries_for_this_system
+		[ -z "$devs" ] || next_boot_uki || \
+			status_warning "The default entry has the kernel and the initrd, but the TPM2 slots of $devs open only a UKI: its boot asks for the password.  Fix the UKIs, or set UKI=\"no\" and run 'sdbootutil enroll --method tpm2'"
+	fi
+	local default_snapshot dir=""
+	default_snapshot="$(default_entry_snapshot)"
+	[ -z "$default_snapshot" ] || dir="/.snapshots/$default_snapshot/snapshot"
+	! no_kernel_left "$dir" || \
+		status_warning "The system of the default entry has no kernel left, so the entry boots the copy in the ESP: install a kernel"
 	if uki_selected; then
 		local problem
 		problem="$(dps_root_problem)"
@@ -9954,7 +10066,7 @@ case "$1" in
 		install_all_kernels "${2:-$root_snapshot}" ;;
 	remove-kernel)
 		assert_snapshot "$3"
-		remove_kernel "${3:-$root_snapshot}" "$2" ;;
+		keep_last_kernel "${3:-$root_snapshot}" "$2" || remove_kernel "${3:-$root_snapshot}" "$2" ;;
 	remove-all-kernels)
 		assert_snapshot "$2"
 		remove_all_kernels "${2:-$root_snapshot}" ;;
