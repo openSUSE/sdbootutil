@@ -4881,6 +4881,14 @@ t_boot_kind_changes()
 	boot_kind_changes || fail "a UKI, then kernel and initrd: no change"
 	UKI="" t_measured=""
 	boot_kind_changes && fail "kernel and initrd, then kernel and initrd: a change"
+	# The default entry decides, when one is marked
+	UKI=local
+	echo '[{"id": "t-commit_5.5.7.3.5-1-default.conf", "uki": "/t/u.efi"},
+	       {"id": "t-7.3.5-1-default-6.conf", "linux": "/t/linux", "isDefault": true}]' > "$entryfile"
+	next_boot_uki && fail "a UKI entry, but the default has the kernel and the initrd: a UKI boot"
+	echo '[{"id": "t-commit_5.5.7.3.5-1-default.conf", "uki": "/t/u.efi", "isDefault": true},
+	       {"id": "t-7.3.5-1-default-6.conf", "linux": "/t/linux"}]' > "$entryfile"
+	next_boot_uki || fail "the default is a UKI: not a UKI boot"
 	return 0
 }
 
@@ -5149,6 +5157,9 @@ t_drop_type1_slots()
 	systemd-analyze() { [ -n "$measured" ]; }
 	luks_header() { if [ "$1" = /dev/a ]; then echo "$header_a"; else echo "$header_c"; fi; }
 	systemd-cryptenroll() { echo "$*" >> "$workdir/enroll"; }
+	update_entries_for_this_system() { :; }
+	local entryfile="$workdir/drop-entries.json"
+	echo '[{"id": "t-commit_5.5.7.3.5-1-default.conf", "uki": "/t/u.efi", "isDefault": true}]' > "$entryfile"
 	header_a='{"tokens": {"0": {"type": "systemd-tpm2", "tpm2_pcrlock": true, "tpm2-pcrs": [15], "keyslots": ["1"]},
 			      "1": {"type": "systemd-tpm2", "tpm2_pcrlock": true, "tpm2-pcrs": [15], "tpm2_pubkey": "k", "keyslots": ["2"]},
 			      "2": {"type": "systemd-recovery", "keyslots": ["3"]}}}'
@@ -5159,6 +5170,14 @@ t_drop_type1_slots()
 	drop_type1_tpm2_slots 2> /dev/null
 	is "UKI boot" "--wipe-slot=1 /dev/a
 --wipe-slot=1 /dev/c" "$(cat "$workdir/enroll")"
+
+	# No UKI could be made: the default has the kernel and the initrd
+	echo '[{"id": "t-commit_5.5.7.3.5-1-default.conf", "uki": "/t/u.efi"},
+	       {"id": "t-7.3.5-1-default-6.conf", "linux": "/t/linux", "isDefault": true}]' > "$entryfile"
+	: > "$workdir/enroll"
+	drop_type1_tpm2_slots
+	is "kernel and initrd default" "" "$(cat "$workdir/enroll")"
+	echo '[{"id": "t-commit_5.5.7.3.5-1-default.conf", "uki": "/t/u.efi", "isDefault": true}]' > "$entryfile"
 
 	measured=""; : > "$workdir/enroll"
 	drop_type1_tpm2_slots
@@ -5173,6 +5192,57 @@ t_drop_type1_slots()
 	header_c="$header_a"; : > "$workdir/enroll"
 	drop_type1_tpm2_slots
 	is "kept" "" "$(cat "$workdir/enroll")"
+	return 0
+}
+
+# `keep_last_kernel` keeps the entries of a system with no kernel left, not of a deleted snapshot
+# shellcheck disable=SC2034  # read by the sourced library
+t_keep_last_kernel()
+{
+	load
+	[ -d /.snapshots ] || skip "/.snapshots is needed as a mount point"
+	scratch_dir /.snapshots
+	local have_snapshots=1 image=vmlinuz
+	mkdir -p /.snapshots/5/snapshot/usr/lib/modules/6.0-default
+	says "no kernel" "$(keep_last_kernel 5 6.0-default 2>&1)" "has no kernel left"
+	echo linux > /.snapshots/5/snapshot/usr/lib/modules/6.0-default/vmlinuz
+	keep_last_kernel 5 6.0-default 2> /dev/null && fail "a kernel is left, but the entries stay"
+	no_kernel_left /.snapshots/6/snapshot && fail "a deleted snapshot keeps its entries"
+	return 0
+}
+
+# `keep_uki` keeps a UKI when the TPM2 slots open only a UKI, else warns about the password
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_keep_uki()
+{
+	load
+	local t_devs="" t_ids="" t_linked=""
+	uki_only_devices() { [ -z "$t_devs" ] || echo "$t_devs"; }
+	linked_entry_ids() { [ -z "$t_ids" ] || echo "$t_ids"; }
+	link_parent_ukis() { [ -n "$t_linked" ]; }
+	keep_uki 5 @/.snapshots/5/snapshot 6.0-default 1 2> /dev/null && fail "kept without a slot that needs it"
+	t_devs=/dev/a t_ids=e-commit_5.5.6.0-default.conf
+	says "own entries" "$(keep_uki 5 @/.snapshots/5/snapshot 6.0-default "" 2>&1 && echo kept)" "the UKI in the ESP stays"
+	t_ids="" t_linked=1
+	keep_uki 5 @/.snapshots/5/snapshot 6.0-default 1 2> /dev/null || fail "the UKI of the parent was not linked"
+	keep_uki 5 @/.snapshots/5/snapshot 6.0-default "" 2> /dev/null && fail "linked without the keys"
+	says "nothing to keep" "$(keep_uki 5 @/.snapshots/5/snapshot 6.0-default "" 2>&1)" "its boot asks for the password"
+	return 0
+}
+
+# `uki_only_devices` names the devices whose TPM2 slots all need a UKI
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_uki_only_devices()
+{
+	pcr15_setup
+	local header_a header_c
+	detect_tracked_devices() { tracked_devices=(/dev/a /dev/c); }
+	luks_header() { if [ "$1" = /dev/a ]; then echo "$header_a"; else echo "$header_c"; fi; }
+	header_a='{"tokens": {"0": {"type": "systemd-tpm2", "tpm2_pcrlock": true, "tpm2-pcrs": [15], "tpm2_pubkey": "k", "keyslots": ["2"]},
+			      "1": {"type": "systemd-recovery", "keyslots": ["3"]}}}'
+	header_c='{"tokens": {"0": {"type": "systemd-tpm2", "tpm2_pcrlock": true, "tpm2-pcrs": [15], "tpm2_pubkey": "k", "keyslots": ["1"]},
+			      "1": {"type": "systemd-tpm2", "tpm2_pcrlock": true, "tpm2-pcrs": [15], "keyslots": ["4"]}}}'
+	is "only a UKI" "/dev/a" "$(uki_only_devices)"
 	return 0
 }
 
@@ -5676,6 +5746,9 @@ done <<-'EOF'
 	t_rebind_uki                rebind_tpm2_slots makes the slot that enroll would make
 	t_enroll_tpm2_pending       while MOK waits, enroll_tpm2 makes a slot for the kernel and the initrd, and one for the UKIs
 	t_drop_type1_slots          after a UKI boot, drop_type1_tpm2_slots removes the slots for the kernel and the initrd
+	t_keep_last_kernel          keep_last_kernel keeps the entries of a system with no kernel left, not of a deleted snapshot
+	t_keep_uki                  keep_uki keeps a UKI when the TPM2 slots open only a UKI, else warns about the password
+	t_uki_only_devices          uki_only_devices names the devices whose TPM2 slots all need a UKI
 	t_enroll_secret             enroll_secret takes the secret of the method from its sources
 	t_unenroll_device           unenroll_device wipes the slot kind of the method
 	t_gdp_tried_once            get_device_password tries each different candidate once
