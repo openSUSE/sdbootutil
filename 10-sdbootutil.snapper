@@ -8,6 +8,12 @@ set -e
 # sdbootutil would ask for a password
 exec < /dev/null
 
+# snapperd and tukit read the plugin output, and drop it.  Send it to the
+# journal, stderr as warnings.  systemd-cat runs the plugin again
+if [ ! -t 2 ] && [ -z "${SDBOOTUTIL_PLUGIN_JOURNAL:-}" ] && [ -S /run/systemd/journal/stdout ]; then
+	SDBOOTUTIL_PLUGIN_JOURNAL=1 exec systemd-cat -t sdbootutil-snapper --stderr-priority=warning "$0" "$@"
+fi
+
 is_transactional()
 {
 	findmnt --fstab / -O ro >/dev/null
@@ -170,9 +176,11 @@ cmd="$1"
 shift
 [ -n "$cmd" ] || cmd=help
 if [ "${#commands[$cmd]}" -gt 0 ]; then
-	# Never fail the snapper call, but say it (bsc#1233378).  With set -e,
-	# a failed add-all-kernels stops before set-default-snapshot, so the
-	# old entry stays the default
-	${commands[$cmd]} "$@" || \
-		echo >&2 "sdbootutil plugin: '$cmd' failed, the boot entries may be incomplete"
+	# Never fail the snapper call, but say it (bsc#1233378).  A failed
+	# add-all-kernels stops before set-default-snapshot, so the old entry
+	# stays the default.  set -e is off inside "||", so a subshell
+	set +e
+	( set -e; ${commands[$cmd]} "$@" )
+	rc=$?
+	[ "$rc" -eq 0 ] || echo >&2 "sdbootutil plugin: '$cmd' failed, the boot entries may be incomplete"
 fi
