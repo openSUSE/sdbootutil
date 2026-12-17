@@ -616,6 +616,50 @@ Remove the TPM2 from all devices:
 sdbootutil unenroll --method tpm2
 ----
 
+Boot the UKIs of the kernel packages, on Tumbleweed without disk
+encryption.  Set *UKI*="yes" in _/etc/sysconfig/bootloader_ first.
+The UKI package of the kernel (here the variant *virt*) makes the UKI
+entry:
+
+----
+zypper install kernel-default-uki-virt
+reboot
+----
+
+The same with the TPM2 enrolled.  The TPM2 slots are made for one kind
+of boot entry, so the entries keep the kernel and the initrd until
+*enroll* makes the slots for the UKIs.  The entry that is booted stays
+until the entries change again, as the way back.  It asks for the
+password:
+
+----
+zypper install kernel-default-uki-virt
+sdbootutil enroll --method tpm2
+reboot
+----
+
+The same on MicroOS.  Set *UKI*="yes" first.  *enroll* reads the key
+of the UKIs from the running system, so it comes after the first
+reboot.  The second reboot is the first UKI boot:
+
+----
+transactional-update pkg install kernel-default-uki-virt
+reboot
+sdbootutil enroll --method tpm2
+reboot
+----
+
+Go back to the kernel and the initrd.  Set *UKI*="no", and enroll the
+TPM2 again.  This changes the entries of the running snapshot.  When
+another snapshot boots next, for example 42 after an update on
+MicroOS, change its entries too.  Then the UKI packages can be removed:
+
+----
+sdbootutil enroll --method tpm2
+sdbootutil add-all-kernels 42
+reboot
+----
+
 == Troubleshooting
 
 === The system asks for the password
