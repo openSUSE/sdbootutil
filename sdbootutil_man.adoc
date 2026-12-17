@@ -484,9 +484,9 @@ first UKI boot, *update-predictions* removes the slot for the kernel
 and the initrd.
 With *UKI*="yes", install the UKI packages of the kernels first
 (_kernel-<flavor>-uki-<variant>_): *enroll* takes the key of the
-signed PCR 11 policy from them.  On a transactional system, reboot into
-the snapshot that installed them first, then run *enroll*.  The first
-UKI boot is the reboot after it.
+signed PCR 11 policy from them.  On a transactional system, run
+*--default-snapshot enroll* for the snapshot that installed them.  The
+first UKI boot is the reboot after it.
 While the TPM2 slots are for the UKIs, a new entry keeps a UKI, also
 when the UKI package is removed: an entry with the kernel and the
 initrd would ask for the password.  To go back, set *UKI*="no" and run
@@ -638,14 +638,13 @@ sdbootutil enroll --method tpm2
 reboot
 ----
 
-The same on MicroOS.  Set *UKI*="yes" first.  *enroll* reads the key
-of the UKIs from the running system, so it comes after the first
-reboot.  The second reboot is the first UKI boot:
+The same on MicroOS.  Set *UKI*="yes" first.  The UKIs are in the
+snapshot of the update, so *enroll* uses *--default-snapshot*.  The
+reboot is the first UKI boot:
 
 ----
 transactional-update pkg install kernel-default-uki-virt
-reboot
-sdbootutil enroll --method tpm2
+sdbootutil --default-snapshot enroll --method tpm2
 reboot
 ----
 

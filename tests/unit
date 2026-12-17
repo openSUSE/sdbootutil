@@ -2443,7 +2443,7 @@ t_enroll_uki_next_snapshot()
 	[ -d /.snapshots ] || skip "/.snapshots is needed as a mount point"
 	scratch_dir /.snapshots
 	echo "cr_test $dev none x-initrd.attach,tpm2-device=auto" > /etc/crypttab
-	UKI=yes uki_config=yes running_snapshot=8
+	UKI=yes uki_config=yes have_snapshots=1 root_snapshot=8 running_snapshot=8
 	uki_pcr_public_key() { false; }
 	default_snapper_snapshot() { echo 9; }
 	mkdir -p /.snapshots/9/snapshot/usr/lib/modules/6.1/
@@ -2455,6 +2455,35 @@ t_enroll_uki_next_snapshot()
 	run_enroll && fail "enroll succeeded"
 	says "next snapshot" "$(cat "$workdir/out")" "The UKIs are in snapshot 9, which boots next"
 	is "crypttab" "x-initrd.attach,tpm2-device=auto" "$(crypttab_opts)"
+}
+
+t_enroll_other_snapshot()
+{
+	enroll_setup
+	have_snapshots=1 root_snapshot=9 running_snapshot=8
+	run_enroll && fail "enroll succeeded"
+	says "refused" "$(cat "$workdir/out")" "Snapshot 9 gets the changes of enroll in /etc only at its first boot"
+	is "crypttab" "x-initrd.attach" "$(crypttab_opts)"
+	# A UKI carries no initrd built from /etc
+	mkdir -p "$tmpdir"
+	UKI=yes uki_config=yes
+	run_enroll || fail "UKI enroll failed: $(cat "$workdir/out")"
+}
+
+t_uki_pcr_public_key_snapshot()
+{
+	local tmpdir="$workdir/tmp" UKI=yes
+	load
+	# shellcheck disable=SC2034  # read by the sourced library
+	have_snapshots=1 root_snapshot=9 running_snapshot=8
+	[ ! -e /usr/lib/systemd/tpm2-pcr-public-key.pem ] || skip "the host has a PCR public key"
+	[ -d /.snapshots ] || skip "/.snapshots is needed as a mount point"
+	scratch_dir /.snapshots
+	mkdir -p "$tmpdir" /.snapshots/9/snapshot/usr/lib/modules/6.2
+	touch /.snapshots/9/snapshot/usr/lib/modules/6.2/vmlinuz-virt.efi
+	# shellcheck disable=SC2329  # called by the sourced library
+	objcopy() { echo "${@: -2:1}" > "${@: -1}"; }
+	is "key" "/.snapshots/9/snapshot/usr/lib/modules/6.2/vmlinuz-virt.efi" "$(cat "$(uki_pcr_public_key)")"
 }
 
 # A failed enrollment puts /etc/crypttab back and rebuilds the initrds
@@ -5612,6 +5641,8 @@ done <<-'EOF'
 	t_enroll_fails              enroll: a failure puts /etc/crypttab and the initrds back
 	t_enroll_fails_uki          enroll: a failed switch to the UKIs writes the entries of the old mode again
 	t_enroll_uki_next_snapshot  enroll: the UKIs wait in the snapshot that boots next
+	t_enroll_other_snapshot     enroll: another snapshot only with the UKIs
+	t_uki_pcr_public_key_snapshot uki_pcr_public_key: the key of the enrolled snapshot
 	t_ek_systemd_boot           entry_key takes the ID that systemd-boot writes
 	t_ek_no_suffix              entry_key takes the ID without the ".conf" suffix
 	t_ek_counter                entry_key drops the boot counter
