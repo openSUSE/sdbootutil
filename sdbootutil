@@ -8212,6 +8212,10 @@ enroll_recovery_key()
 	elif [ -n "$escrow" ]; then
 		# A new key for this device, see above
 		:
+	elif [ -n "$arg_ask_recovery_pin" ]; then
+		# Asked for the first device.  The next ones take it from RECOVERY_PIN
+		[ -n "$env_recovery_pin" ] || ask_new_password "recovery PIN" env_recovery_pin
+		key="$env_recovery_pin"
 	elif [ -n "$keyid_key" ]; then
 		key="$(keyctl pipe "$keyid_key")"
 	elif [ -n "$env_recovery_pin" ]; then

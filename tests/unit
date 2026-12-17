@@ -478,6 +478,24 @@ t_erk_recovery_pin_env()
 	says_not "output" "$out" "are now different"
 }
 
+# --ask-recovery-pin asks once, and the key is the PIN for every device
+t_erk_ask_recovery_pin()
+{
+	needs_ask_password
+	CURRENT_PW="$BOOTSTRAP" load
+	# shellcheck disable=SC2034  # read by the sourced library
+	arg_ask_recovery_pin=1
+	# shellcheck disable=SC2329,SC2034  # called by the sourced library, writes by name
+	ask_password() { echo x >> "$workdir/asked"; local -n ap_pw="$2"; ap_pw="the-recovery-pin"; }
+
+	enroll_recovery_key "$dev" > "$workdir/out" 2>&1
+	enroll_recovery_key "$dev" >> "$workdir/out" 2>&1
+
+	opens "the-recovery-pin" "enrolled key"
+	is "prompts" 2 "$(wc -l < "$workdir/asked")"
+	says_not "output" "$(cat "$workdir/out")" "are now different"
+}
+
 # A key that differs from the given PIN is enrolled, the PIN is kept, and this is reported
 t_erk_diverging()
 {
@@ -5624,6 +5642,7 @@ done <<-'EOF'
 	t_status_escrow             status_escrow reports the escrow and warns about what is missing
 	t_recovery_key_escrowed     recovery_key_escrowed finds the escrow record of the LUKS2 UUID
 	t_erk_recovery_pin_env      enroll_recovery_key enrolls the presented recovery PIN as the key
+	t_erk_ask_recovery_pin      enroll_recovery_key asks the recovery PIN once and enrolls it as the key
 	t_erk_diverging             enroll_recovery_key reports a key that differs from the PIN
 	t_erk_unreachable_pin       enroll_recovery_key publishes nothing when a PIN it cannot reach exists
 	t_erk_shared_nvindex        enroll_recovery_key publishes nothing when another device or a policy has the PIN
