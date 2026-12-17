@@ -8435,6 +8435,13 @@ enroll()
 				[ "$arg_method" != "tpm2+fido2" ] || require_fido2_pin
 			fi
 			! in_lockout || err "The TPM2 is in lockout. Use 'tpm2_dictionarylockout -c [ -p passwd ]' to continue"
+			# The policy and its recovery PIN are made before any slot.  A
+			# wrong password found after that leaves them behind
+			local arg_ask_current_pw="$arg_ask_current_pw"
+			[ ! -t 0 ] || arg_ask_current_pw=1
+			for dev in "${tracked_devices[@]}"; do
+				require_unlock "$dev" && [ -n "${device_pw:+set}$unlock_method" ] || err "Cannot unlock $dev"
+			done
 			# Only the anchor measures its volume key, see
 			# `measure_anchor`
 			[ -n "$arg_no_measure_pcr" ] || enroll_anchor="$(measure_anchor)" || enroll_anchor=
