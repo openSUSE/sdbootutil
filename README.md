@@ -72,8 +72,8 @@ each kernel (`kernel-<flavor>-uki-<variant>`), set `UKI="yes"` in
     sdbootutil add-all-kernels
 
 With the TPM2 enrolled, enroll it again instead.  The TPM2 slots are
-made for one kind of boot entry.  On a transactional system, reboot
-into the snapshot with the UKI packages first:
+made for one kind of boot entry.  On a transactional system, add
+`--default-snapshot`, for the snapshot with the UKI packages:
 
     sdbootutil enroll --method tpm2
 

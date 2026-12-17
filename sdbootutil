@@ -933,7 +933,12 @@ uki_pcr_public_key()
 		echo /usr/lib/systemd/tpm2-pcr-public-key.pem
 		return 0
 	fi
-	for uki in /usr/lib/modules/"$(uname -r)"/vmlinuz-*.efi; do
+	# The UKIs of the snapshot that is enrolled.  When transactional-update
+	# installs the UKI package, it is not the running one
+	local ukis=(/usr/lib/modules/"$(uname -r)"/vmlinuz-*.efi)
+	[ -z "$have_snapshots" ] || [ "$root_snapshot" = "$running_snapshot" ] || \
+		ukis=(/.snapshots/"$root_snapshot"/snapshot/usr/lib/modules/*/vmlinuz-*.efi)
+	for uki in "${ukis[@]}"; do
 		[ -e "$uki" ] || continue
 		objcopy -O binary --only-section=.pcrpkey "$uki" "$tmpdir/pcrpkey.pem" 2> /dev/null || continue
 		[ -s "$tmpdir/pcrpkey.pem" ] || continue
@@ -7962,12 +7967,13 @@ enroll_tpm2()
 		local pcr_oracle_key public_key_args args=("${extra_args[@]}") late=
 		! pcr15_unbound_device "$dev" "$enroll_anchor" || late=1
 		uki_public_key_args public_key_args "$dev" "$enroll_anchor" || {
-			# After transactional-update the UKIs are only in the next snapshot
+			# When transactional-update installs the UKI package, the UKIs are
+			# only in the next snapshot
 			local next
 			next="$(default_snapper_snapshot)"
-			[ -z "$next" ] || [ "$next" = "$running_snapshot" ] || \
+			[ -z "$next" ] || [ "$next" = "$root_snapshot" ] || \
 				! compgen -G "/.snapshots/$next/snapshot/usr/lib/modules/*/vmlinuz-*.efi" > /dev/null || \
-				err "The UKIs are in snapshot $next, which boots next.  Reboot into it, then run enroll again"
+				err "The UKIs are in snapshot $next, which boots next.  Run 'sdbootutil --default-snapshot enroll', or reboot into it first"
 			err "No public key for the signed PCR 11 policy of the UKIs"
 		}
 		[ "${public_key_args[0]}" != "--tpm2-public-key=" ] || ! pcr_oracle_key="$(pcr_oracle_public_key)" || \
@@ -8478,6 +8484,11 @@ enroll()
 			restore_uki=1
 		fi
 	fi
+
+	# The initrds of another snapshot come from its own /etc.  It gets the
+	# changes of enroll only at its first boot.  A UKI has no host initrd
+	[ -z "$have_snapshots" ] || [ "$root_snapshot" = "$running_snapshot" ] || uki_selected || \
+		err "Snapshot $root_snapshot gets the changes of enroll in /etc only at its first boot, and its entries have the kernel and the initrd.  Reboot into it first, then run enroll"
 
 	# A new crypttab needs a new initrd.  With the UKIs the entries are
 	# always checked: the first TPM2 enrollment makes the PCR 11 key they
