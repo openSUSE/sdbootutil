@@ -9109,6 +9109,10 @@ status_pcr15()
 		status_row "PCR 15" "NOTHING was measured in this boot"
 	elif [ -n "$(pcr15_events "$log" phase)" ]; then
 		status_row "PCR 15" "measured in this boot, also the end of the initrd"
+	elif systemd-analyze condition 'ConditionSecurity=measured-uki' &> /dev/null; then
+		# The slots of the UKIs end with PCR 11, and the late devices
+		# have no PCR 15 (see pcr15_unbound_device)
+		status_row "PCR 15" "the anchor was measured in this boot; PCR 11 marks the end of the initrd"
 	else
 		status_row "PCR 15" "the anchor was measured in this boot; the end of the initrd was NOT"
 		status_warning "The end of the initrd was NOT measured in this boot, the initrd has no measure-pcr-boundary.service"
