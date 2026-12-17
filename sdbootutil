@@ -8486,9 +8486,14 @@ enroll()
 	fi
 
 	# The initrds of another snapshot come from its own /etc.  It gets the
-	# changes of enroll only at its first boot.  A UKI has no host initrd
-	[ -z "$have_snapshots" ] || [ "$root_snapshot" = "$running_snapshot" ] || uki_selected || \
-		err "Snapshot $root_snapshot gets the changes of enroll in /etc only at its first boot, and its entries have the kernel and the initrd.  Reboot into it first, then run enroll"
+	# changes of enroll only at its first boot.  A UKI has no host initrd.
+	# A crypttab that the snapshot changed wins over the one of enroll
+	if [ -n "$have_snapshots" ] && [ "$root_snapshot" != "$running_snapshot" ]; then
+		uki_selected || \
+			err "Snapshot $root_snapshot gets the changes of enroll in /etc only at its first boot, and its entries have the kernel and the initrd.  Reboot into it first, then run enroll"
+		cmp -s "$tmpdir/crypttab" "/.snapshots/$root_snapshot/snapshot/etc/crypttab" || \
+			err "Snapshot $root_snapshot has another /etc/crypttab, which would replace the one of enroll at its first boot.  Reboot into it first, then run enroll"
+	fi
 
 	# A new crypttab needs a new initrd.  With the UKIs the entries are
 	# always checked: the first TPM2 enrollment makes the PCR 11 key they

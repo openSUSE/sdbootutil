@@ -2465,8 +2465,16 @@ t_enroll_other_snapshot()
 	says "refused" "$(cat "$workdir/out")" "Snapshot 9 gets the changes of enroll in /etc only at its first boot"
 	is "crypttab" "x-initrd.attach" "$(crypttab_opts)"
 	# A UKI carries no initrd built from /etc
-	mkdir -p "$tmpdir"
+	[ -d /.snapshots ] || skip "/.snapshots is needed as a mount point"
+	scratch_dir /.snapshots
+	mkdir -p "$tmpdir" /.snapshots/9/snapshot/etc
+	echo "# changed" > /.snapshots/9/snapshot/etc/crypttab
 	UKI=yes uki_config=yes
+	run_enroll && fail "enroll succeeded"
+	says "other crypttab" "$(cat "$workdir/out")" "Snapshot 9 has another /etc/crypttab"
+	is "crypttab" "x-initrd.attach" "$(crypttab_opts)"
+	mkdir -p "$tmpdir"
+	cp /etc/crypttab /.snapshots/9/snapshot/etc/crypttab
 	run_enroll || fail "UKI enroll failed: $(cat "$workdir/out")"
 }
 
