@@ -7961,8 +7961,15 @@ enroll_tpm2()
 		[ "${#wipe[@]}" -gt 0 ] || info "Enrolling one more TPM2 slot, for the UKIs: $dev"
 		local pcr_oracle_key public_key_args args=("${extra_args[@]}") late=
 		! pcr15_unbound_device "$dev" "$enroll_anchor" || late=1
-		uki_public_key_args public_key_args "$dev" "$enroll_anchor" || \
+		uki_public_key_args public_key_args "$dev" "$enroll_anchor" || {
+			# After transactional-update the UKIs are only in the next snapshot
+			local next
+			next="$(default_snapper_snapshot)"
+			[ -z "$next" ] || [ "$next" = "$running_snapshot" ] || \
+				! compgen -G "/.snapshots/$next/snapshot/usr/lib/modules/*/vmlinuz-*.efi" > /dev/null || \
+				err "The UKIs are in snapshot $next, which boots next.  Reboot into it, then run enroll again"
 			err "No public key for the signed PCR 11 policy of the UKIs"
+		}
 		[ "${public_key_args[0]}" != "--tpm2-public-key=" ] || ! pcr_oracle_key="$(pcr_oracle_public_key)" || \
 			warn "Ignoring $pcr_oracle_key for the enrollment. Remove it, and the private key, if pcr-oracle is not used anymore"
 

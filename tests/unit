@@ -2435,6 +2435,28 @@ t_enroll_uki_not_yet()
 	is "after MokManager: one slot" 1 "$(grep -c -x -- --tpm2-device=auto "$workdir/args")"
 	says "signed policy" "$(cat "$workdir/args")" "--tpm2-public-key=$workdir/pcr.pem"
 }
+# After transactional-update, enroll says that the UKIs wait in the next snapshot
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_enroll_uki_next_snapshot()
+{
+	enroll_setup
+	[ -d /.snapshots ] || skip "/.snapshots is needed as a mount point"
+	scratch_dir /.snapshots
+	echo "cr_test $dev none x-initrd.attach,tpm2-device=auto" > /etc/crypttab
+	UKI=yes uki_config=yes running_snapshot=8
+	uki_pcr_public_key() { false; }
+	default_snapper_snapshot() { echo 9; }
+	mkdir -p /.snapshots/9/snapshot/usr/lib/modules/6.1/
+	run_enroll && fail "enroll succeeded"
+	says "no key" "$(cat "$workdir/out")" "No public key for the signed PCR 11 policy"
+	touch /.snapshots/9/snapshot/usr/lib/modules/6.1/vmlinuz-virt.efi
+	# The trap of the last run removed it
+	mkdir -p "$tmpdir"
+	run_enroll && fail "enroll succeeded"
+	says "next snapshot" "$(cat "$workdir/out")" "The UKIs are in snapshot 9, which boots next"
+	is "crypttab" "x-initrd.attach,tpm2-device=auto" "$(crypttab_opts)"
+}
+
 # A failed enrollment puts /etc/crypttab back and rebuilds the initrds
 t_enroll_fails()
 {
@@ -5589,6 +5611,7 @@ done <<-'EOF'
 	t_enroll_uki_not_yet        enroll: the slots are for UKIs only when the UKIs can boot now (key, MOK)
 	t_enroll_fails              enroll: a failure puts /etc/crypttab and the initrds back
 	t_enroll_fails_uki          enroll: a failed switch to the UKIs writes the entries of the old mode again
+	t_enroll_uki_next_snapshot  enroll: the UKIs wait in the snapshot that boots next
 	t_ek_systemd_boot           entry_key takes the ID that systemd-boot writes
 	t_ek_no_suffix              entry_key takes the ID without the ".conf" suffix
 	t_ek_counter                entry_key drops the boot counter
