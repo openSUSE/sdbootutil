@@ -84,7 +84,9 @@ _/etc/locale.conf_, _/etc/dracut.conf_, _/etc/dracut.conf.d/_ and
 _/etc/modprobe.d/_.
 
 *remove-kernel* _VERSION_ [_SNAPSHOT_]::
-Remove the boot entry of one kernel.
+Remove the boot entry of one kernel.  When the snapshot has no kernel
+left, the entry stays, with its files in the ESP, so that the system
+can still boot.  *status* warns about it.
 
 *remove-all-kernels* [_SNAPSHOT_]::
 Remove all the boot entries of the snapshot.
@@ -480,6 +482,15 @@ for the kernel and the initrd, and one for the UKIs.  After MokManager,
 *sync-mok* makes the UKI entries, and no password is needed.  After the
 first UKI boot, *update-predictions* removes the slot for the kernel
 and the initrd.
+With *UKI*="yes", install the UKI packages of the kernels first
+(_kernel-<flavor>-uki-<variant>_): *enroll* takes the key of the
+signed PCR 11 policy from them.  On a transactional system, reboot into
+the snapshot that installed them first, then run *enroll*.  The first
+UKI boot is the reboot after it.
+While the TPM2 slots are for the UKIs, a new entry keeps a UKI, also
+when the UKI package is removed: an entry with the kernel and the
+initrd would ask for the password.  To go back, set *UKI*="no" and run
+*enroll* again.
 The TPM2 slots are made for one kind of boot entry, and *enroll* makes
 them again for the new one.  With Secure Boot and *UKI*="local",
 shim measures another certificate in PCR 7 for each kind, so the TPM2

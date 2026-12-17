@@ -65,13 +65,15 @@ Add the entries of all kernels of the current snapshot:
 
     sdbootutil add-all-kernels
 
-Boot the UKIs of the kernel packages.  Set `UKI="yes"` in
+Boot the UKIs of the kernel packages.  Install the UKI package of
+each kernel (`kernel-<flavor>-uki-<variant>`), set `UKI="yes"` in
 `/etc/sysconfig/bootloader`, and add the entries again:
 
     sdbootutil add-all-kernels
 
 With the TPM2 enrolled, enroll it again instead.  The TPM2 slots are
-made for one kind of boot entry:
+made for one kind of boot entry.  On a transactional system, reboot
+into the snapshot with the UKI packages first:
 
     sdbootutil enroll --method tpm2
 
