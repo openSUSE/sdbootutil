@@ -77,6 +77,9 @@ into the snapshot with the UKI packages first:
 
     sdbootutil enroll --method tpm2
 
+The manual (sdbootutil(8), Examples) has the steps for Tumbleweed and
+MicroOS, and the way back.
+
 After a change in `/etc/crypttab`, build the initrds (and the addons
 of the UKIs) again:
 
