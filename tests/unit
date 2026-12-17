@@ -2522,6 +2522,18 @@ t_enroll_fails()
 	is "steps" "install initrd predict install" "$(paste -sd ' ' "$workdir/log")"
 }
 
+# A wrong password stops enroll before the policy is made
+t_enroll_password_first()
+{
+	enroll_setup
+	# shellcheck disable=SC2034  # read by the sourced library
+	env_current_pw="wrong-password"
+	run_enroll < /dev/null && fail "enroll succeeded"
+	says "refused" "$(cat "$workdir/out")" "Cannot unlock $dev"
+	is "steps" "" "$(paste -sd ' ' "$workdir/log")"
+	is "crypttab" "x-initrd.attach" "$(crypttab_opts)"
+}
+
 # A failed switch to UKIs writes the entries of the old mode again
 t_enroll_fails_uki()
 {
@@ -5666,6 +5678,7 @@ done <<-'EOF'
 	t_enroll_uki_late           enroll: with the UKIs, a device out of the initrd gets a pcrlock slot only
 	t_enroll_uki_not_yet        enroll: the slots are for UKIs only when the UKIs can boot now (key, MOK)
 	t_enroll_fails              enroll: a failure puts /etc/crypttab and the initrds back
+	t_enroll_password_first     enroll: a wrong password stops it before the policy is made
 	t_enroll_fails_uki          enroll: a failed switch to the UKIs writes the entries of the old mode again
 	t_enroll_uki_next_snapshot  enroll: the UKIs wait in the snapshot that boots next
 	t_enroll_other_snapshot     enroll: another snapshot only with the UKIs
