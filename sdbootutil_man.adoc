@@ -657,6 +657,33 @@ sdbootutil --default-snapshot enroll --method tpm2
 reboot
 ----
 
+Build and sign the UKIs in this system, with Secure Boot, on
+Tumbleweed without disk encryption.  Set *UKI*="local" first.
+sdbootutil makes a key, and asks MokManager to enroll its certificate.
+At the next boot, MokManager asks for the root password: select
+"Enroll MOK", "Continue" and "Yes", type it, and select "Reboot".
+That boot still uses the kernel and the initrd, and
+*sdbootutil-sync-mok.service* makes the UKI entries.  The second
+reboot is the first UKI boot:
+
+----
+sdbootutil add-all-kernels
+reboot
+reboot
+----
+
+The same with the TPM2 enrolled.  *enroll* makes two TPM2 slots, one
+for each kind of entry, so the TPM2 opens the disk at both boots.
+After the first UKI boot, the slot for the kernel and the initrd is
+removed.  MokManager waits only 10 seconds.  If it is skipped, that
+boot asks for the password, and MokManager asks again at the next one:
+
+----
+sdbootutil enroll --method tpm2
+reboot
+reboot
+----
+
 Go back to the kernel and the initrd.  Set *UKI*="no", and enroll the
 TPM2 again.  This changes the entries of the running snapshot.  When
 another snapshot boots next, for example 42 after an update on
