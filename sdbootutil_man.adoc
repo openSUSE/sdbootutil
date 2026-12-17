@@ -582,6 +582,15 @@ opens.  For the UKIs, this also writes the shared addon again:
 sdbootutil mkinitrd
 ----
 
+Enroll the TPM2 for the first time, with a recovery PIN that you
+choose, and a recovery key that is the same secret.  Each command asks
+for it two times:
+
+----
+sdbootutil enroll --method tpm2 --ask-recovery-pin
+sdbootutil enroll --method recovery-key --ask-recovery-pin
+----
+
 Open the disks with the TPM2 and a PIN.  sdbootutil asks for the PIN
 that you will type at every boot, and for the recovery PIN:
 
