@@ -3097,6 +3097,7 @@ t_addons_crypttab()
 	return 0
 }
 
+# shellcheck disable=SC2329  # called by the sourced library
 t_p15_status()
 {
 	pcr15_setup
@@ -3112,11 +3113,18 @@ t_p15_status()
 	says "this boot" "$out" "measured in this boot, also the end of the initrd"
 
 	pcr15_log "15:volume-key:$VK"
+	systemd-analyze() { return 1; }
 	out="$(status_pcr15)"
 	says "no boundary" "$out" "the end of the initrd was NOT"
 	status_pcr15 > /dev/null
 	says "warning text" "${status_warnings[*]}" "the initrd has no measure-pcr-boundary.service"
 	status_warnings=()
+
+	# A UKI boot ends the initrd with PCR 11
+	systemd-analyze() { return 0; }
+	status_pcr15 > /dev/null
+	says "uki boot" "$(status_pcr15)" "PCR 11 marks the end of the initrd"
+	is "uki boot, no warning" "" "${status_warnings[*]}"
 
 	pcr15_log "11:phase:$LEAVE"
 	out="$(status_pcr15)"
