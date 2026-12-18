@@ -5169,6 +5169,7 @@ t_pcr_lists()
 	is "absent" "4,7,9" "$(remove_pcr 4,7,9 1)"
 	is "similar" "11,4" "$(remove_pcr 11,1,4 1)"
 	is "alone" "" "$(remove_pcr 9 9)"
+	is "repeated" "4" "$(remove_pcr 9,4,9,9 9)"
 	scratch_dir /var/lib/systemd
 	is "no policy" "" "$(policy_missing_pcrs 4,7,9)"
 	: > /var/lib/systemd/pcrlock.json

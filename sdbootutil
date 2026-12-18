@@ -6171,7 +6171,10 @@ pcrlock_policy_pcrs()
 remove_pcr()
 {
 	local pcrs=",$1,"
-	pcrs="${pcrs//,$2,/,}"
+	# One pass leaves the second of two neighbours: they share the comma
+	while [[ "$pcrs" == *",$2,"* ]]; do
+		pcrs="${pcrs//,$2,/,}"
+	done
 	pcrs="${pcrs#,}"
 	echo "${pcrs%,}"
 }
