@@ -86,7 +86,9 @@ _/etc/modprobe.d/_.
 *remove-kernel* _VERSION_ [_SNAPSHOT_]::
 Remove the boot entry of one kernel.  When the snapshot has no kernel
 left, the entry stays, with its files in the ESP, so that the system
-can still boot.  *status* warns about it.
+can still boot.  *status* warns about it.  The last entry of the
+snapshot of the default entry also stays.  When the default entry goes,
+the next entry of the same snapshot becomes the default.
 
 *remove-all-kernels* [_SNAPSHOT_]::
 Remove all the boot entries of the snapshot.
