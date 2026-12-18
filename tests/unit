@@ -4793,6 +4793,25 @@ t_prediction_default_first()
 	is "order" "t-7.3.9-1-default-3.conf t-7.3.9-1-default-1.conf" "$(jq -r '[.[].id] | join(" ")' "$entryfile")"
 }
 
+# A change of kind keeps the default entry, also when another kind sorts first
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_prediction_kind_change_default()
+{
+	load
+	local entryfile="$workdir/entries.json" have_snapshots=1 UKI=local
+	snapshot_ids_for_prediction() { echo 5; }
+	systemd-analyze() { true; }
+	update_entries_for_snapshot()
+	{
+		jq -n '[{id: "t-commit_5.5.7.3.9-1-default.conf", version: "5.5.7.3.9-1-default", uki: "/t/a.efi"},
+			{id: "t-7.3.5-1-default-5.conf", version: "5_7.3.5-1-default", linux: "/t/linux", isDefault: true}]' > "$entryfile"
+	}
+	select_entries_for_prediction > /dev/null
+	is "kept" "t-7.3.5-1-default-5.conf" "$(jq -r '[.[].id] | join(" ")' "$entryfile")"
+	next_boot_uki && fail "the next boot is taken for a UKI"
+	return 0
+}
+
 # "bootctl link" entries are predicted, with the snapshot taken from the id
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_prediction_entries_linked()
@@ -5966,6 +5985,7 @@ done <<-'EOF'
 	t_show_entry_uki            show-entry shows the entry of the UKI of a kernel
 	t_prediction_entries_linked the entries of bootctl link take part in the prediction; one kind of entry, only the first at a change of kind
 	t_prediction_default_first  the default entry is predicted before the running snapshot
+	t_prediction_kind_change_default  a change of kind keeps the default entry
 	t_pcrlock_uki_addons        the UKI is predicted with its addons, not the other extras
 	t_pcrlock_addons_cmdline    the command lines of the addons go to PCR 12 joined, as one event
 	t_pcrlock_addons_limit      the command lines of the addons stay inside the PolicyOR limit

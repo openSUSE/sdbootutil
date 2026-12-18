@@ -5342,9 +5342,10 @@ select_entries_for_prediction()
 	fi
 
 	# A change of kind doubles PCR 4 (os-separator), so only this boot and
-	# one entry fit in the PolicyOR.  The next boot predicts the rest
+	# one entry fit in the PolicyOR.  That is the default entry: the sort
+	# can put another kind first.  The next boot predicts the rest
 	if boot_kind_changes; then
-		jq '.[:1]' < "$entryfile" > "${entryfile}.first"
+		jq 'if any(.[]; .isDefault) then map(select(.isDefault)) else .[:1] end' < "$entryfile" > "${entryfile}.first"
 		mv "${entryfile}.first" "$entryfile"
 	fi
 	dbg "Added priority and kernel version to entry file (for prediction)"
