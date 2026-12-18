@@ -770,12 +770,12 @@ t_rewrite_old_entry_versions()
 	return 0
 }
 
-# `remove_kernel` moves the default to the same snapshot, and keeps its last entry
+# `remove_kernel` moves the default to the same snapshot, keeps its last entry, or with "all" moves it to the btrfs default
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_remove_kernel_default()
 {
 	load
-	local TRANSACTIONAL_UPDATE='' t_default entryfile="$workdir/entries.json" t_entry_ids=()
+	local TRANSACTIONAL_UPDATE='' t_default entryfile="$workdir/entries.json" t_entry_ids=() t_snapper_default=7
 	settle_entry_token() { :; }
 	entry_conf_file() { echo "t-$1-$2.conf"; }
 	linked_entry_ids() { :; }
@@ -784,14 +784,25 @@ t_remove_kernel_default()
 	get_default_entry() { echo "$t_default"; }
 	get_default_bootctl() { echo "t-new.conf"; }
 	set_default_entry() { echo "default $1"; }
-	update_entries_for_snapshot() { jq -n --args '[$ARGS.positional[] | {id: .}]' "${t_entry_ids[@]}" > "$entryfile"; }
+	update_entries_for_snapshot()
+	{
+		local ids=("${t_entry_ids[@]}")
+		[ "$1" != 7 ] || ids=(t-6.2.1-1-default-7.conf)
+		jq -n --args '[$ARGS.positional[] | {id: .}]' "${ids[@]}" > "$entryfile"
+	}
+	default_snapper_snapshot() { echo "$t_snapper_default"; }
 	t_default="t-6.2.1-1-default-5.conf" t_entry_ids=(t-6.3.0-1-default-5.conf t-6.2.1-1-default-5.conf)
 	is "another kernel" "unlink t-6.3.0-1-default-5.conf" "$(remove_kernel 5 6.3.0-1-default 2> /dev/null)"
 	is "the default" "unlink t-6.2.1-1-default-5.conf default t-6.3.0-1-default-5.conf" \
 		"$(remove_kernel 5 6.2.1-1-default 2> /dev/null | paste -sd ' ')"
 	t_entry_ids=(t-6.2.1-1-default-5.conf)
 	is "the last entry of the default stays" "" "$(remove_kernel 5 6.2.1-1-default 2> "$workdir/err")"
-	says "warning" "$(cat "$workdir/err")" "last boot entry of the default snapshot 5"
+	says "warning" "$(cat "$workdir/err")" "the default entry and the last one of snapshot 5"
+	is "all: the btrfs default" "unlink t-6.2.1-1-default-5.conf default t-6.2.1-1-default-7.conf" \
+		"$(remove_kernel 5 6.2.1-1-default all 2> /dev/null | paste -sd ' ')"
+	t_snapper_default=5
+	is "all: the btrfs default goes, bootctl's" "unlink t-6.2.1-1-default-5.conf default t-new.conf" \
+		"$(remove_kernel 5 6.2.1-1-default all 2> /dev/null | paste -sd ' ')"
 	t_default=""
 	is "no default before" "unlink t-6.2.1-1-default-5.conf default t-new.conf" \
 		"$(remove_kernel 5 6.2.1-1-default 2> /dev/null | paste -sd ' ')"
@@ -5733,7 +5744,7 @@ done <<-'EOF'
 	t_update_entry_conf         update_entry_conf writes the options once, as they are
 	t_update_entry_uki          update_entry rebuilds the addon of a UKI, not of another kind
 	t_rewrite_old_entry_versions the old "N@" versions of this system become "N_", once
-	t_remove_kernel_default     remove_kernel moves the default to the same snapshot, and keeps its last entry
+	t_remove_kernel_default     remove_kernel moves the default to the same snapshot, keeps its last entry, or with "all" moves it to the btrfs default
 	t_unlink_other_entries      the entries not just written go, but the booted one, and the default moves
 	t_enroll_anchor             enroll: the anchor measures, and its slot is bound to PCR 15 at zero
 	t_enroll_after_anchor       enroll: a device of the initrd is bound to PCR 15 after the anchor
