@@ -389,22 +389,27 @@ t_erk_escrow()
 	return 0
 }
 
-# A recovery key that cannot be escrowed is removed again
+# A recovery key that cannot be escrowed is removed again, and the old one stays
 # shellcheck disable=SC2034  # read by the sourced library
 t_erk_escrow_fails()
 {
-	CURRENT_PW="$BOOTSTRAP" load
+	CURRENT_PW="$BOOTSTRAP" KEY="the-old-key" load
 	scratch_dir /var/lib/systemd
 	local escrow_vendor_dir="$workdir/erk2-usr" escrow_admin_dir="$workdir/erk2-etc" escrow_dir="$workdir/erk2-escrow"
 	local escrow_hook="$workdir/erk-no-hook" tmpdir="$workdir/tmp"
+	enroll_recovery_key "$dev" &> /dev/null || fail "the first enrollment failed"
 	mkdir -p "$escrow_vendor_dir" "$tmpdir"
 	openssl req -x509 -newkey rsa:2048 -noenc -keyout "$workdir/erk2.key" -out "$escrow_vendor_dir/e.pem" -subj /CN=t -days 1 2> /dev/null
 	# A file where the directory of the records goes
 	touch "$escrow_dir"
 
-	out="$(enroll_recovery_key "$dev" 2>&1)" && fail "enroll_recovery_key succeeded without an escrow record"
-	says "output" "$out" "Cannot escrow the recovery key"
-	is "recovery slots" "" "$(systemd-cryptenroll "$dev" | awk '$2 == "recovery"')"
+	# A generated key, then a chosen one
+	for env_key in "" "the-new-key"; do
+		out="$(enroll_recovery_key "$dev" 2>&1)" && fail "${env_key:-generated}: succeeded without an escrow record"
+		says "${env_key:-generated}: output" "$out" "Cannot escrow the recovery key"
+		opens "the-old-key" "${env_key:-generated}: the old key"
+		is "${env_key:-generated}: one recovery slot" 1 "$(systemd-cryptenroll "$dev" | grep -c recovery)"
+	done
 	return 0
 }
 
@@ -5726,7 +5731,7 @@ done <<-'EOF'
 	t_erk_key_env               enroll_recovery_key enrolls KEY and publishes it as the recovery PIN
 	t_erk_generated             enroll_recovery_key prints the generated key and publishes it
 	t_erk_escrow                with an escrow certificate the key is per device, escrowed, not shown
-	t_erk_escrow_fails          a recovery key that cannot be escrowed is removed again
+	t_erk_escrow_fails          a recovery key that cannot be escrowed is removed again, and the old one stays
 	t_status_escrow             status_escrow reports the escrow and warns about what is missing
 	t_recovery_key_escrowed     recovery_key_escrowed finds the escrow record of the LUKS2 UUID
 	t_erk_recovery_pin_env      enroll_recovery_key enrolls the presented recovery PIN as the key

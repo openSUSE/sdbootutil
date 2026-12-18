@@ -8277,27 +8277,30 @@ enroll_recovery_key()
 	local header
 	header="$(luks_header "$dev")"
 
-	local generated_key='' old_slots='' keyslot=''
+	local generated_key='' old_slots='' keyslot='' slot type
+	# The old recovery keys go only once the new one opens the device, and
+	# is escrowed
+	while read -r slot type; do
+		[ "$type" = "recovery" ] || continue
+		old_slots+="${old_slots:+,}$slot"
+	done < <(systemd-cryptenroll "$dev")
 	# Called per device.  systemd makes the key only the first time, and only
 	# when no key or PIN was given
 	if [ -z "$key" ]; then
 		# The key on stdout, the rest on stderr
-		key="$(systemd-cryptenroll --wipe-slot=recovery --recovery-key "${extra_args[@]}" "$dev" 2> /dev/null)" || return 1
+		key="$(systemd-cryptenroll --recovery-key "${extra_args[@]}" "$dev" 2> /dev/null)" || return 1
 		generated_key=1
 	else
 		# A key was chosen, for every device.  systemd-cryptenroll makes a random
-		# one, then cryptsetup changes it to $key: neither asks for a password.
-		# The old recovery keys go only once the new one opens the device
-		local tmp_key slot type
-		while read -r slot type; do
-			[ "$type" = "recovery" ] || continue
-			old_slots+="${old_slots:+,}$slot"
-		done < <(systemd-cryptenroll "$dev")
+		# one, then cryptsetup changes it to $key: neither asks for a password
+		local tmp_key
 		tmp_key="$(systemd-cryptenroll --recovery-key "${extra_args[@]}" "$dev" 2> /dev/null)" || return 1
-		while read -r slot type; do
-			[ "$type" = "recovery" ] && [[ ",$old_slots," != *",$slot,"* ]] && keyslot="$slot"
-		done < <(systemd-cryptenroll "$dev")
-		[ -n "$keyslot" ] || return 1
+	fi
+	while read -r slot type; do
+		[ "$type" = "recovery" ] && [[ ",$old_slots," != *",$slot,"* ]] && keyslot="$slot"
+	done < <(systemd-cryptenroll "$dev")
+	[ -n "$keyslot" ] || return 1
+	if [ -z "$generated_key" ]; then
 		# The new passphrase comes through a pipe, never a file
 		cryptsetup luksChangeKey --key-slot "$keyslot" --force-password "$dev" <(echo -n "$key") <<<"$tmp_key" || {
 			systemd-cryptenroll --wipe-slot="$keyslot" "${extra_args[@]}" "$dev" &> /dev/null
@@ -8311,25 +8314,23 @@ enroll_recovery_key()
 		warn "The recovery key does not open $dev"
 		return 1
 	}
-	[ -z "$old_slots" ] || systemd-cryptenroll --wipe-slot="$old_slots" "${extra_args[@]}" "$dev" &> /dev/null || {
-		warn "Cannot remove the old recovery keys of $dev"
-		return 1
-	}
 
 	# With escrow, the key goes to the escrow only.  If it cannot, the new
 	# key slot is removed: a key that nobody can get is worse than none
 	if [ -n "$escrow" ]; then
-		local slot type record
-		[ -n "$keyslot" ] || while read -r slot type; do
-			[ "$type" = "recovery" ] && keyslot="$slot"
-		done < <(systemd-cryptenroll "$dev")
-		record="$(escrow_record recovery-key key "$(jq -n --arg u "$(cryptsetup luksUUID "$dev")" --argjson s "${keyslot:-null}" '{"luks-uuid": $u, keyslot: $s}')")" || {
+		local record
+		record="$(escrow_record recovery-key key "$(jq -n --arg u "$(cryptsetup luksUUID "$dev")" --argjson s "$keyslot" '{"luks-uuid": $u, keyslot: $s}')")" || {
 			systemd-cryptenroll --wipe-slot="$keyslot" "${extra_args[@]}" "$dev" &> /dev/null || :
 			warn "Cannot escrow the recovery key of $dev, so it is removed again"
 			return 1
 		}
 		escrow_upload "$record"
 	fi
+
+	[ -z "$old_slots" ] || systemd-cryptenroll --wipe-slot="$old_slots" "${extra_args[@]}" "$dev" &> /dev/null || {
+		warn "Cannot remove the old recovery keys of $dev"
+		return 1
+	}
 
 	if [ -n "$generated_key" ] && [ -z "$escrow" ]; then
 		echo "Recovery key: $key"
