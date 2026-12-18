@@ -9106,19 +9106,18 @@ status_policy()
 
 	local missing_list
 	missing_list="$(policy_missing_pcrs "$FDE_SEAL_PCR_LIST")"
-	# With the UKIs, PCR 9 is out of the policy on purpose
-	if uki_selected && [[ ",$missing_list," == *",9,"* ]]; then
+	# The rules of generate_tpm2_predictions_pcrlock: with a UKI next
+	# boot PCR 9 is out of the policy on purpose
+	if [[ ",$missing_list," == *",9,"* ]] && next_boot_uki; then
 		status_row "PCR 9" "not in the policy while the UKIs are selected"
 		missing_list="$(remove_pcr "$missing_list" 9)"
 	fi
-	# The same rule as in `pcrlock_policy_pcrs`
-	local never=""
-	for i in 11 15; do
-		[[ ",$missing_list," == *",$i,"* ]] || continue
-		uki_selected || { [ "$i" = 15 ] && pcr15_measured; } || continue
-		never+="${never:+, }$i"
-		missing_list="$(remove_pcr "$missing_list" "$i")"
+	local kept never=""
+	kept="$(pcrlock_policy_pcrs "$missing_list" 2> /dev/null)"
+	for i in ${missing_list//,/ }; do
+		[[ ",$kept," == *",$i,"* ]] || never+="${never:+, }$i"
 	done
+	missing_list="$kept"
 	[ -z "$never" ] || status_row "PCR list" "PCR $never cannot be in the pcrlock policy now, remove it from FDE_SEAL_PCR_LIST"
 	[ -n "$missing_list" ] || return 0
 
