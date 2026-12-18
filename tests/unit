@@ -775,7 +775,7 @@ t_rewrite_old_entry_versions()
 t_remove_kernel_default()
 {
 	load
-	local TRANSACTIONAL_UPDATE='' t_default entryfile="$workdir/entries.json" t_ids=()
+	local TRANSACTIONAL_UPDATE='' t_default entryfile="$workdir/entries.json" t_entry_ids=()
 	settle_entry_token() { :; }
 	entry_conf_file() { echo "t-$1-$2.conf"; }
 	linked_entry_ids() { :; }
@@ -784,12 +784,12 @@ t_remove_kernel_default()
 	get_default_entry() { echo "$t_default"; }
 	get_default_bootctl() { echo "t-new.conf"; }
 	set_default_entry() { echo "default $1"; }
-	update_entries_for_snapshot() { jq -n --args '[$ARGS.positional[] | {id: .}]' "${t_ids[@]}" > "$entryfile"; }
-	t_default="t-6.2.1-1-default-5.conf" t_ids=(t-6.3.0-1-default-5.conf t-6.2.1-1-default-5.conf)
+	update_entries_for_snapshot() { jq -n --args '[$ARGS.positional[] | {id: .}]' "${t_entry_ids[@]}" > "$entryfile"; }
+	t_default="t-6.2.1-1-default-5.conf" t_entry_ids=(t-6.3.0-1-default-5.conf t-6.2.1-1-default-5.conf)
 	is "another kernel" "unlink t-6.3.0-1-default-5.conf" "$(remove_kernel 5 6.3.0-1-default 2> /dev/null)"
 	is "the default" "unlink t-6.2.1-1-default-5.conf default t-6.3.0-1-default-5.conf" \
 		"$(remove_kernel 5 6.2.1-1-default 2> /dev/null | paste -sd ' ')"
-	t_ids=(t-6.2.1-1-default-5.conf)
+	t_entry_ids=(t-6.2.1-1-default-5.conf)
 	is "the last entry of the default stays" "" "$(remove_kernel 5 6.2.1-1-default 2> "$workdir/err")"
 	says "warning" "$(cat "$workdir/err")" "last boot entry of the default snapshot 5"
 	t_default=""
