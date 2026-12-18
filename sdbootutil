@@ -2228,14 +2228,15 @@ remove_kernel()
 	}
 
 	settle_entry_token "${snapshot}"
-	local id ids=() keys=" " old_default removed_default='' default=''
+	local id key ids=() keys=" " old_default removed_default='' default=''
 	old_default="$(get_default_entry 2> /dev/null)" || old_default=
 	# The entry of the kernel and the initrd, and the ones of the UKIs
 	for id in "$(entry_conf_file "$kernel_version" "$snapshot")" $(linked_entry_ids "$kernel_version" "$snapshot"); do
 		entry_file "$id" > /dev/null || continue
 		ids+=("$id")
-		keys+="$(entry_key "$id") "
-		[ "$(entry_key "$id")" != "$(entry_key "$old_default")" ] || removed_default=1
+		key="$(entry_key "$id")"
+		keys+="$key "
+		[ "$key" != "$(entry_key "$old_default")" ] || removed_default=1
 	done
 
 	# The default moves to another entry of the same snapshot: another
@@ -3220,18 +3221,20 @@ unlink_other_entries()
 {
 	local kernel_version="$1" snapshot="$2"
 	shift 2
-	local kept=" " id selected default
+	local kept=" " id key selected default
 	for id; do
 		kept+="$(entry_key "$id") "
 	done
 
 	selected="$(entry_key "$(bli_efi_var_get "LoaderEntrySelected" 2> /dev/null)")"
 	default="$(get_default_entry 2> /dev/null)" || default=
+	default="$(entry_key "$default")"
 	for id in "$(entry_conf_file "$kernel_version" "$snapshot")" $(linked_entry_ids "$kernel_version" "$snapshot"); do
-		[[ "$kept" != *" $(entry_key "$id") "* ]] || continue
+		key="$(entry_key "$id")"
+		[[ "$kept" != *" $key "* ]] || continue
 		entry_file "$id" > /dev/null || continue
-		[ "$(entry_key "$id")" != "$(entry_key "$default")" ] || set_default_entry "$1"
-		[ "$(entry_key "$id")" != "$selected" ] || continue
+		[ "$key" != "$default" ] || set_default_entry "$1"
+		[ "$key" != "$selected" ] || continue
 		bootctl_entries unlink "$id"
 	done
 }
@@ -5297,6 +5300,8 @@ snapshot_ids_for_prediction()
 
 select_entries_for_prediction()
 {
+	# Filled here: the cache would end with the subshell
+	all_rootfs
 	local ids
 	ids="$(snapshot_ids_for_prediction)"
 
@@ -7482,6 +7487,7 @@ rebind_tpm2_slots()
 # while the default entry is a UKI.  A device without a UKI slot keeps both
 drop_type1_tpm2_slots()
 {
+	uki_selected || return 0
 	update_entries_for_this_system
 	next_boot_uki && systemd-analyze condition 'ConditionSecurity=measured-os' &> /dev/null || return 0
 	detect_tracked_devices || return 0
@@ -8155,7 +8161,7 @@ escrow_record()
 		recipients+=(-recip "$cert")
 		# RSA keys use OAEP.  ECC keys use ECDH, and need no option
 		[[ "$(openssl x509 -in "$cert" -noout -text)" != *rsaEncryption* ]] || recipients+=(-keyopt rsa_padding_mode:oaep)
-		fingerprints+=("$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2)")
+		fingerprints+=("$(certificate_fingerprint "$cert")")
 	done
 
 	echo -n "$er_secret" | jq -Rs --argjson meta "$meta" --arg type "$type" '{version: 1} + $meta + {($type): .}' | \
@@ -9095,7 +9101,7 @@ status_policy()
 		status_row "Kernel entries" "once there is an entry of a UKI, the entries of a kernel and an initrd ask for the password"
 	fi
 
-	status_policy_stale="$(policy_stale_pcrs)"
+	status_policy_stale="$(IFS=,; echo "${unmatched[*]}")"
 
 	local missing_list
 	missing_list="$(policy_missing_pcrs "$FDE_SEAL_PCR_LIST")"
@@ -9243,9 +9249,9 @@ status_escrow()
 	for cert in "${certs[@]}"; do
 		problem="$(escrow_certificate_problem "$cert")"
 		[ -z "$problem" ] || status_warning "The escrow certificate $cert cannot be used: $problem"
-		name="$(openssl x509 -in "$cert" -noout -subject -nameopt RFC2253 2> /dev/null | sed -n 's/^subject=.*CN=\([^,]*\).*/\1/p')"
+		name="$(certificate_name "$cert")"
 		[ -n "$name" ] || name="${cert##*/}"
-		fingerprint="$(openssl x509 -in "$cert" -noout -fingerprint -sha256 2> /dev/null | cut -d= -f2)"
+		fingerprint="$(certificate_fingerprint "$cert")"
 		fingerprints+=("$fingerprint")
 		if [[ "$cert" == "$escrow_admin_dir"/* ]]; then
 			names+=("$name (/etc)")
