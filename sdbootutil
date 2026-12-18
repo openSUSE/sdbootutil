@@ -2208,10 +2208,14 @@ settle_entry_token()
 	return 0
 }
 
+# remove-kernel keeps the last entry of the snapshot of the default
+# entry.  With "all" (remove-all-kernels) it goes too, and the default
+# entry moves to the btrfs default snapshot
 remove_kernel()
 {
 	local snapshot="$1"
 	local kernel_version="$2"
+	local all="${3:-}"
 	[ -n "$kernel_version" ] || err "Missing kernel version"
 
 	info "Removing kernel $kernel_version"
@@ -2241,8 +2245,16 @@ remove_kernel()
 			[[ "$keys" == *" $(entry_key "$id") "* ]] || { default="$id"; break; }
 		done < <(jq -r '.[].id' < "$entryfile")
 		if [ -z "$default" ]; then
-			warn "$old_default is the last boot entry of the default snapshot${snapshot:+ $snapshot}, it stays"
-			return 0
+			if [ -z "$all" ]; then
+				warn "$old_default is the default entry and the last one${snapshot:+ of snapshot $snapshot}, it stays"
+				return 0
+			fi
+			local default_snapshot
+			default_snapshot="$(default_snapper_snapshot)"
+			if [ "$default_snapshot" != "$snapshot" ]; then
+				update_entries_for_snapshot "$default_snapshot"
+				default="$(jq -r 'first(.[].id) // empty' < "$entryfile")"
+			fi
 		fi
 	fi
 
@@ -2251,9 +2263,9 @@ remove_kernel()
 		bootctl_entries unlink "$id"
 	done
 
-	# The EFI variable (or grubenv) needs the new default.  Without one
-	# before, bootctl's default is taken
-	if [ -z "$old_default" ]; then
+	# The EFI variable (or grubenv) needs the new default.  Without one,
+	# bootctl's default is taken
+	if [ -z "$default" ] && { [ -z "$old_default" ] || [ -n "$removed_default" ]; }; then
 		default="$(get_default_bootctl)"
 		[ -n "$default" ] || warn "Can't determine the new default entry"
 	fi
@@ -3772,7 +3784,7 @@ remove_all_kernels()
 
 	find_kernels "$snapshot"
 	for kv in "${!found_kernels[@]}"; do
-		remove_kernel "${snapshot}" "$kv"
+		remove_kernel "${snapshot}" "$kv" all
 	done
 }
 
