@@ -1153,7 +1153,8 @@ mok_enroll()
 			;;
 	esac
 
-	[ ! -e "$marker" ] || warn "The UKI certificate was not enrolled in MOK at the last boot, importing it again"
+	# A marker older than the certificate belongs to a key that is gone
+	[ ! "$marker" -nt "$cert" ] || warn "The UKI certificate was not enrolled in MOK at the last boot, importing it again"
 
 	local r=0
 	mok_request --import "$tmpdir/$(basename "${cert%.pem}").der" \
@@ -1437,7 +1438,7 @@ update_mok()
 	if [ -n "$key_lost" ] && { ! is_secure_boot || [ -e "$secureboot_certificate_next" ] || [ -e "$secureboot_certificate_old" ] || [ "$(mok_state)" != "enrolled" ]; }; then
 		rm -f "$secureboot_certificate" "$credstore/secureboot-private-key.pem" \
 			"$secureboot_certificate_next" "$credstore/secureboot-private-key.next.pem" \
-			"$mok_resigned" /var/lib/sdbootutil/mok-import
+			"$mok_resigned"
 		uki_keys || err "There is no key that signs the UKIs"
 		# The entries fell back to a kernel and an initrd when the key did
 		# not open.  They are UKIs now, or after MokManager with Secure Boot
@@ -1452,7 +1453,7 @@ update_mok()
 		err "The certificate of the UKIs is not enrolled in MOK yet: run 'sdbootutil install-mok' first"
 	# The new key is the next key.  The current key signs until MokManager
 	# enrolls it, so new UKIs still boot
-	rm -f "$mok_resigned" /var/lib/sdbootutil/mok-import
+	rm -f "$mok_resigned"
 	make_uki_key secureboot-private-key.next.pem "$secureboot_certificate_next"
 	mok_enroll one-time
 	echo "After that boot, the new key signs the UKIs.  Then run 'sdbootutil remove-mok' to delete the old certificate" >&2

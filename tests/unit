@@ -3416,6 +3416,13 @@ t_mok()
 	grep -q "MOK password" "$workdir/out" && fail "a password was printed with --root-pw"
 	is "imported with the root password" "4" "$imports"
 
+	# A new key after an import that was not enrolled
+	state=missing
+	touch "$secureboot_certificate"
+	mok_enroll > "$workdir/out" 2>&1
+	grep -q "at the last boot" "$workdir/out" && fail "a new key was imported again"
+	is "the new key is imported" "5" "$imports"
+
 	state=enrolled
 	mok_enroll > /dev/null 2>&1
 	[ ! -e /var/lib/sdbootutil/mok-import ] || fail "the marker stays after the enrollment"
