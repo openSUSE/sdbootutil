@@ -1934,6 +1934,36 @@ t_ik_mok_once()
 	is "one MOK request" "1" "$(grep -c mok_enroll "$workdir/mok-log")"
 }
 
+# `install_kernel` keeps a complete entry, and --force writes it again
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_ik_force()
+{
+	load
+	[ -d /.snapshots ] || skip "/.snapshots is needed as a mount point"
+	scratch_dir /.snapshots
+
+	root=/.snapshots/1/snapshot
+	mkdir -p "$root/lib/modules/6.0-default" "$root/etc/kernel"
+	echo "linux" > "$root/lib/modules/6.0-default/vmlinuz"
+	echo "quiet" > "$root/etc/kernel/cmdline"
+
+	have_snapshots=1 subvol_prefix="@" image=vmlinuz boot_root="$workdir/esp-ik" TRANSACTIONAL_UPDATE="" arg_no_reuse_initrd=""
+	foreign_system() { return 0; }
+	settle_entry_token() { :; }
+	update_dps_addon() { :; }
+	uki_selected() { false; }
+	find_conf_file() { echo "$workdir/e.conf"; }
+	entry_is_complete() { :; }
+	# The kept entry ends in unlink_other_entries.  The rewrite starts in
+	# stage_initrd, and the subshell stops it there
+	unlink_other_entries() { echo kept; }
+	stage_initrd() { echo rewrite; exit 0; }
+
+	is "kept" kept "$(arg_force=''; install_kernel 1 6.0-default 2> /dev/null)"
+	is "--force" rewrite "$(arg_force=1; install_kernel 1 6.0-default 2> /dev/null)"
+	return 0
+}
+
 # Every line counts, also a last line without a newline
 t_cbo_newline()
 {
@@ -5826,6 +5856,7 @@ done <<-'EOF'
 	t_kcf_dropins_only          kernel_cmdline_files does not take drop-ins alone as a configured command line
 	t_ik_dropins_only           install_kernel skips the kernel when only drop-ins configure the command line
 	t_ik_mok_once               install_kernel asks MOK once per run, not once per kernel
+	t_ik_force                  install_kernel keeps a complete entry, --force writes it again
 	t_cbo_newline               create_boot_options reads a last line without a newline
 	t_cbo_comments              create_boot_options drops comments, blank lines and spaces
 	t_cbo_snapshot              create_boot_options boots the subvolume of the snapshot
