@@ -5116,6 +5116,8 @@ t_pcr_lists()
 	is "alone" "" "$(remove_pcr 9 9)"
 	scratch_dir /var/lib/systemd
 	is "no policy" "" "$(policy_missing_pcrs 4,7,9)"
+	: > /var/lib/systemd/pcrlock.json
+	is "empty policy" "4,7,9" "$(policy_missing_pcrs 4,7,9)"
 	echo '{"pcrValues": [{"pcr": 4}, {"pcr": 7}]}' > /var/lib/systemd/pcrlock.json
 	is "missing" "9" "$(policy_missing_pcrs 4,7,9)"
 	is "none missing" "" "$(policy_missing_pcrs 4,7)"
