@@ -2223,27 +2223,41 @@ remove_kernel()
 	}
 
 	settle_entry_token "${snapshot}"
-	local id old_default removed_default=
+	local id ids=() keys=" " old_default removed_default='' default=''
 	old_default="$(get_default_entry 2> /dev/null)" || old_default=
 	# The entry of the kernel and the initrd, and the ones of the UKIs
 	for id in "$(entry_conf_file "$kernel_version" "$snapshot")" $(linked_entry_ids "$kernel_version" "$snapshot"); do
 		entry_file "$id" > /dev/null || continue
-		info "Removing boot entry $id"
-		bootctl_entries unlink "$id"
+		ids+=("$id")
+		keys+="$(entry_key "$id") "
 		[ "$(entry_key "$id")" != "$(entry_key "$old_default")" ] || removed_default=1
 	done
 
-	# bootctl marks a new default, but the EFI variable (or grubenv) still
-	# needs it.  Another default entry stays
-	local default
-	if [ -n "$removed_default" ] || [ -z "$old_default" ]; then
-		default="$(get_default_bootctl)"
+	# The default moves to another entry of the same snapshot: another
+	# snapshot is another system
+	if [ -n "$removed_default" ]; then
+		update_entries_for_snapshot "$snapshot"
+		while read -r id; do
+			[[ "$keys" == *" $(entry_key "$id") "* ]] || { default="$id"; break; }
+		done < <(jq -r '.[].id' < "$entryfile")
 		if [ -z "$default" ]; then
-			warn "Can't determine the new default entry"
-		else
-			set_default_entry "$default"
+			warn "$old_default is the last boot entry of the default snapshot${snapshot:+ $snapshot}, it stays"
+			return 0
 		fi
 	fi
+
+	for id in "${ids[@]}"; do
+		info "Removing boot entry $id"
+		bootctl_entries unlink "$id"
+	done
+
+	# The EFI variable (or grubenv) needs the new default.  Without one
+	# before, bootctl's default is taken
+	if [ -z "$old_default" ]; then
+		default="$(get_default_bootctl)"
+		[ -n "$default" ] || warn "Can't determine the new default entry"
+	fi
+	[ -z "$default" ] || set_default_entry "$default"
 
 	update_predictions=1
 }
