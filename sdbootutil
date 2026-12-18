@@ -3508,6 +3508,9 @@ stage_initrd()
 			: > /var/lib/sdbootutil/uki-etc/crypttab
 			touch -d "@$(signing_epoch)" /var/lib/sdbootutil/uki-etc/crypttab
 			dracut_args+=('--no-hostonly-cmdline' '--include' /var/lib/sdbootutil/uki-etc '/etc')
+			# Hostonly adds them only after enroll writes the crypttab.
+			# Without systemd-pcrextend, PCR 11 has no enter-initrd
+			dracut_args+=('--add' 'tpm2-tss systemd-pcrextend pcr-signature measure-pcr')
 		fi
 
 		info "Generating new initrd"
