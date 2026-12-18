@@ -7531,14 +7531,21 @@ have_fido2()
 }
 
 # Whether a FIDO2 key has a PIN.  There is only a table, no JSON.  The
-# PIN is the fourth column from the right (product names have spaces).
-# SYSTEMD_UTF8=0 prints "+" or "-" there, in any locale
+# CLIENTPIN column is counted from the right (product names have spaces).
+# SYSTEMD_UTF8=0 prints "+" or "-" there, in any locale.  systemd v258
+# and v259 have no ALWAYSUV column.  Before v258 there is no CLIENTPIN
+# column, and the key counts as having no PIN
 fido2_has_pin()
 {
-	local cols
+	local cols i n=0
 	while read -r -a cols; do
-		[[ "${cols[0]:-}" == /dev/* ]] || continue
-		[ "${cols[-4]}" != "+" ] || return 0
+		if [ "${cols[0]:-}" = PATH ]; then
+			for i in "${!cols[@]}"; do
+				[ "${cols[i]}" != CLIENTPIN ] || n=$((${#cols[@]} - i))
+			done
+		elif [[ "${cols[0]:-}" == /dev/* ]] && [ "$n" -gt 0 ] && [ "${cols[-n]}" = "+" ]; then
+			return 0
+		fi
 	done < <(SYSTEMD_UTF8=0 systemd-cryptenroll --fido2-device=list 2> /dev/null)
 	return 1
 }
