@@ -5230,9 +5230,11 @@ snapshot_ids_for_prediction()
 
 	[ -s "$snapperfile" ] || update_snapper
 
-	# The running snapshot, the default entry, then the snapper default and
-	# active, without repeats.  The boot loader decides what boots, so the
-	# default entry comes before the snapper default (bsc#1252227)
+	# The default entry, the running snapshot, then the snapper default and
+	# active, without repeats.  The default entry is the next boot, so it
+	# is never the one left out when there are too many.  The boot loader
+	# decides what boots, so it comes before the snapper default
+	# (bsc#1252227)
 	local -A snapshots
 	local -a snapshot_ids
 	local id
@@ -5240,8 +5242,8 @@ snapshot_ids_for_prediction()
 		[ -n "$id" ] && [ -z "${snapshots[$id]}" ] || continue
 		snapshot_ids+=("$id")
 		snapshots[$id]=1
-	done < <(echo "$root_snapshot"
-		 default_entry_snapshot
+	done < <(default_entry_snapshot
+		 echo "$root_snapshot"
 		 jq -r '.root[]|select(.default==true)|.number' "$snapperfile"
 		 jq -r '.root[]|select(.active==true)|.number' "$snapperfile")
 
