@@ -2897,18 +2897,31 @@ t_have_slot()
 t_fido2_has_pin()
 {
 	load
-	local pin
+	local pin t_systemd
 	systemd-cryptenroll()
 	{
 		[ "${SYSTEMD_UTF8:-}" = 0 ] || return 1
-		echo "PATH         MANUFACTURER PRODUCT               COMPATIBLE RK CLIENTPIN UP UV ALWAYSUV"
-		echo "/dev/hidraw1 Yubico       YubiKey OTP+FIDO+CCID +          +  $pin         +  -  -"
+		case "$t_systemd" in
+		260)
+			echo "PATH         MANUFACTURER PRODUCT               COMPATIBLE RK CLIENTPIN UP UV ALWAYSUV"
+			echo "/dev/hidraw1 Yubico       YubiKey OTP+FIDO+CCID +          +  $pin         +  -  -" ;;
+		258)
+			echo "PATH         MANUFACTURER PRODUCT               COMPATIBLE RK CLIENTPIN UP UV"
+			echo "/dev/hidraw1 Yubico       YubiKey OTP+FIDO+CCID +          +  $pin         +  -" ;;
+		257)
+			echo "PATH         MANUFACTURER PRODUCT               COMPATIBLE"
+			echo "/dev/hidraw1 Yubico       YubiKey OTP+FIDO+CCID +" ;;
+		esac
 		echo "Legend: RK        -> Resident key"
 	}
-	pin="-"
-	fido2_has_pin && fail "a key without a PIN was taken for a key with a PIN"
-	pin="+"
-	fido2_has_pin || fail "the PIN of the key was not found"
+	for t_systemd in 260 258; do
+		pin="-"
+		fido2_has_pin && fail "v$t_systemd: a key without a PIN was taken for a key with a PIN"
+		pin="+"
+		fido2_has_pin || fail "v$t_systemd: the PIN of the key was not found"
+	done
+	t_systemd=257
+	fido2_has_pin && fail "v257: a key was taken for a key with a PIN"
 	return 0
 }
 
@@ -5846,7 +5859,7 @@ done <<-'EOF'
 	t_p15_slot_value            pcr15_slot_value binds the anchor to zero, the rest in or after the initrd
 	t_p15_binding               tpm2_slot_binding and unbound_tpm2_keyslots classify the TPM2 slots
 	t_have_slot                 have_slot matches the whole slot type
-	t_fido2_has_pin             fido2_has_pin reads the PIN column of the FIDO2 keys
+	t_fido2_has_pin             fido2_has_pin reads the PIN column of the FIDO2 keys, in the tables of v257 to v260
 	t_fido2_pin                 the FIDO2 PIN reaches systemd-cryptenroll only for the run
 	t_tpm2_fido2_support        knows_tpm2_fido2, tpm2_slot_kinds and entries_without_tpm2_fido2 check the systemd version
 	t_unattended_tpm2_fido2     slot_is_unattended refuses a TPM2+FIDO2 slot
