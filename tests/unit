@@ -1879,6 +1879,37 @@ t_ik_dropins_only()
 	[[ "$out" == *"Inside transactional-update"* ]] || fail "the base file did not install the kernel: $out"
 }
 
+# While MOK waits, `install_kernel` asks it once per run, not once per kernel
+# shellcheck disable=SC2329  # called by the sourced library
+t_ik_mok_once()
+{
+	load
+	[ -d /.snapshots ] || skip "/.snapshots is needed as a mount point"
+	scratch_dir /.snapshots
+
+	root=/.snapshots/1/snapshot
+	mkdir -p "$root/lib/modules/6.0-default" "$root/lib/modules/6.1-default" "$root/etc/kernel"
+	echo "linux" > "$root/lib/modules/6.0-default/vmlinuz"
+	echo "linux" > "$root/lib/modules/6.1-default/vmlinuz"
+	echo "quiet" > "$root/etc/kernel/cmdline"
+
+	# shellcheck disable=SC2034  # read by the sourced library
+	have_snapshots=1 subvol_prefix="@" image=vmlinuz boot_root="$workdir/esp-ik" TRANSACTIONAL_UPDATE=""
+	foreign_system() { return 0; }
+	settle_entry_token() { :; }
+	update_dps_addon() { :; }
+	uki_selected() { :; }
+	uki_keys() { :; }
+	is_secure_boot() { :; }
+	mok_state() { echo pending; }
+	mok_enroll() { echo mok_enroll >> "$workdir/mok-log"; }
+	keep_uki() { :; }
+
+	install_kernel 1 6.0-default > /dev/null 2>&1
+	install_kernel 1 6.1-default > /dev/null 2>&1
+	is "one MOK request" "1" "$(grep -c mok_enroll "$workdir/mok-log")"
+}
+
 # Every line counts, also a last line without a newline
 t_cbo_newline()
 {
@@ -5735,6 +5766,7 @@ done <<-'EOF'
 	t_kcf_prefix                kernel_cmdline_files strips a subvolume prefix of any length
 	t_kcf_dropins_only          kernel_cmdline_files does not take drop-ins alone as a configured command line
 	t_ik_dropins_only           install_kernel skips the kernel when only drop-ins configure the command line
+	t_ik_mok_once               install_kernel asks MOK once per run, not once per kernel
 	t_cbo_newline               create_boot_options reads a last line without a newline
 	t_cbo_comments              create_boot_options drops comments, blank lines and spaces
 	t_cbo_snapshot              create_boot_options boots the subvolume of the snapshot

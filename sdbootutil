@@ -3533,6 +3533,8 @@ stage_initrd()
 	fi
 }
 
+# add-all-kernels asks MOK once, not once per kernel
+mok_enroll_ran=
 install_kernel()
 {
 	local snapshot="$1"
@@ -3577,7 +3579,8 @@ install_kernel()
 	if uki_selected && uki_keys; then
 		keys=1
 		if is_secure_boot && [ "$(mok_state)" != "enrolled" ]; then
-			mok_enroll
+			[ -n "$mok_enroll_ran" ] || mok_enroll
+			mok_enroll_ran=1
 		elif [ "$UKI" = "local" ]; then
 			install_local_uki "$snapshot" "$subvol" "$kernel_version" "$src"
 			return 0
