@@ -4709,14 +4709,19 @@ t_escrow_upload()
 	return 0
 }
 
-# `set_default_entry` refuses an entry that is not there
+# `set_default_entry` takes only the entries in the ESP, also those without a file
 # shellcheck disable=SC2034  # read by the sourced library
 t_set_default_unknown()
 {
 	load
-	local boot_root="$workdir/esp" strict_vars="boot_root"
+	local boot_root="$workdir/esp" entryfile="$workdir/entries.json" strict_vars="boot_root entryfile"
 	mkdir -p "$boot_root/loader/entries"
+	bootctl_entries() { echo '[{"id": "auto-windows", "type": "auto"}, {"id": "t-gone.conf", "type": "loader"}]'; }
+	is_sdboot() { :; }
+	set_default_sdboot() { echo "default $1"; }
 	says "unknown entry" "$(strict set_default_entry t-nothing.conf 2>&1)" "Boot loader entry t-nothing.conf not found"
+	says "last boot only" "$(strict set_default_entry t-gone.conf 2>&1)" "Boot loader entry t-gone.conf not found"
+	is "auto entry" "default auto-windows" "$(strict set_default_entry auto-windows 2> /dev/null)"
 	return 0
 }
 
@@ -5998,7 +6003,7 @@ done <<-'EOF'
 	t_escrow_certificate_problem escrow_certificate_problem accepts RSA 2048 and ECC P-256 only
 	t_escrow_record             escrow_record encrypts to every certificate; the secret is only in the payload
 	t_escrow_upload             escrow_upload keeps the receipt and drops the payload; failures are retried
-	t_set_default_unknown       set_default_entry refuses an entry that is not there
+	t_set_default_unknown       set_default_entry takes only the entries in the ESP
 	t_pcr_lists                 remove_pcr and policy_missing_pcrs, policy_extra_pcrs on comma lists of PCRs
 	t_pcrlock_file_cache        a cached variation is written also when its directory is gone
 	t_list_devices_none         list-devices without encrypted devices lists nothing and succeeds
