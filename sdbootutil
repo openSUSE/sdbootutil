@@ -4870,7 +4870,12 @@ set_default_entry()
 		return 0
 	}
 
-	entry_file "$id" > /dev/null || err "Boot loader entry $id not found"
+	# auto-* and type #2 entries have no .conf file.  "loader" ones are
+	# only in the EFI variable of the last boot
+	entry_file "$id" > /dev/null || {
+		update_entries
+		jq -e --arg id "$id" 'any(.[]; .id == $id and .type != "loader")' "$entryfile" > /dev/null
+	} || err "Boot loader entry $id not found"
 	if is_sdboot; then
 		set_default_sdboot "$id"
 	elif is_grub2_bls; then
