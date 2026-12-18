@@ -2374,6 +2374,7 @@ enroll_setup()
 	uki_pcr_public_key() { echo "$workdir/pcr.pem"; }
 	is_secure_boot() { false; }
 	install_all_kernels() { echo "install${UKI:+:$UKI}" >> "$workdir/log"; }
+	bootctl_cleanup() { echo cleanup >> "$workdir/log"; }
 	initrd_crypttab() { echo initrd >> "$workdir/log"; echo "$initrd_crypttab"; }
 	generate_tpm2_predictions() { echo predict >> "$workdir/log"; echo '{}' > /var/lib/systemd/pcrlock.json; }
 	pcr15_bound_value() { if [ "$2" = leave-initrd ]; then echo "$pcr15_c"; else echo "$pcr15_b"; fi; }
@@ -2574,7 +2575,7 @@ t_enroll_fails()
 	cryptenroll_fails=1
 	run_enroll && fail "enroll succeeded"
 	is "crypttab" "x-initrd.attach" "$(crypttab_opts)"
-	is "steps" "install initrd predict install" "$(paste -sd ' ' "$workdir/log")"
+	is "steps" "install initrd predict install cleanup" "$(paste -sd ' ' "$workdir/log")"
 }
 
 # A wrong password stops enroll before the policy is made
@@ -2600,7 +2601,7 @@ t_enroll_fails_uki()
 	# The slots that are there are for the kernel and the initrd
 	settle_uki_mode() { UKI=""; }
 	run_enroll && fail "enroll succeeded"
-	is "steps" "install:local initrd predict install" "$(paste -sd ' ' "$workdir/log")"
+	is "steps" "install:local initrd predict install cleanup" "$(paste -sd ' ' "$workdir/log")"
 }
 
 ####### --start-trace-code: the secrets stay out of the trace, and the

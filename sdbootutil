@@ -182,11 +182,12 @@ cleanup()
 		settle_uki_mode
 		rebuild=1
 	fi
-	# A subshell: err exits, and the trap would skip the rest
+	# A subshell: err exits, and the trap would skip the rest.  The end of
+	# main, where bootctl_cleanup runs, is not reached after a failure
 	if [ -n "$rebuild" ]; then
 		# The addon of the root is written once per run, maybe for the failed mode
 		dps_addon_done=
-		( install_all_kernels "$root_snapshot" ) || \
+		( install_all_kernels "$root_snapshot" && bootctl_cleanup ) || \
 			warn "The boot entries still carry the failed enrollment"
 	fi
 
