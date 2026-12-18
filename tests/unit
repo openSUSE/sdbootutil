@@ -5176,6 +5176,33 @@ t_pcr_lists()
 	return 0
 }
 
+# status leaves PCRs out of the policy by the rules of the prediction
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_status_policy_rules()
+{
+	load
+	scratch_dir /var/lib/systemd
+	echo '{"pcrBank": "sha256", "pcrValues": [{"pcr": 4, "values": []}]}' > /var/lib/systemd/pcrlock.json
+	local FDE_SEAL_PCR_LIST=4,9,11,15 tpm_sysfs="$workdir/no-tpm" arg_full='' t_next_uki='' t_measured=''
+	uki_selected() { :; }
+	is_secure_boot() { false; }
+	next_boot_uki() { [ -n "$t_next_uki" ]; }
+	pcr15_measured() { [ -n "$t_measured" ]; }
+	pcrlock() { return 1; }
+	local out
+	# The next boot is a kernel and an initrd: the policy can bind PCR 9 and 11
+	out="$(status_policy 2>&1)"
+	says "kernel next" "$out" "requested, but unknown"
+	says_not "kernel next, PCR 9" "$out" "while the UKIs are selected"
+	says_not "kernel next, PCR 11" "$out" "cannot be in"
+	says "kernel next, PCR 15" "$(t_measured=1 status_policy 2>&1)" "PCR 15 cannot be in"
+	t_next_uki=1
+	out="$(status_policy 2>&1)"
+	says "UKI next, PCR 9" "$out" "while the UKIs are selected"
+	says "UKI next, PCR 11" "$out" "PCR 11, 15 cannot be in"
+	return 0
+}
+
 # `snapshot_ids_for_prediction` gives default entry, running and snapper snapshots, up to three
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_snapshot_ids_for_prediction()
@@ -5975,6 +6002,7 @@ done <<-'EOF'
 	t_pcr_lists                 remove_pcr and policy_missing_pcrs, policy_extra_pcrs on comma lists of PCRs
 	t_pcrlock_file_cache        a cached variation is written also when its directory is gone
 	t_list_devices_none         list-devices without encrypted devices lists nothing and succeeds
+	t_status_policy_rules       status leaves PCRs out of the policy by the rules of the prediction
 	t_snapshot_ids_for_prediction the snapshots of the prediction, in order and without repeats
 	t_pcrlock_policy_pcrs       pcrlock_policy_pcrs leaves out PCR 11 with the UKIs, and PCR 15 also when a device measures
 	t_pcr15_measured            pcr15_measured finds a device that measures, not a comment
