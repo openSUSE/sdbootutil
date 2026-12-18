@@ -4706,6 +4706,25 @@ t_linked_entry_ids()
 }
 
 
+# The default entry is predicted first, so a full component never drops the next boot
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_prediction_default_first()
+{
+	load
+	local entryfile="$workdir/entries.json" snapperfile="$workdir/snapper.json" have_snapshots=1 root_snapshot=1
+	is_transactional() { true; }
+	boot_kind_changes() { false; }
+	default_entry_snapshot() { echo 3; }
+	jq -n '{root: [{number: 1, active: true, date: "2026-12-18"}, {number: 3, default: true, date: "2026-12-18"}]}' > "$snapperfile"
+	update_entries_for_snapshot()
+	{
+		jq -n '[{id: "t-7.3.9-1-default-1.conf", version: "1_7.3.9-1-default", linux: "/t/linux"},
+			{id: "t-7.3.9-1-default-3.conf", version: "3_7.3.9-1-default", linux: "/t/linux"}]' > "$entryfile"
+	}
+	select_entries_for_prediction > /dev/null
+	is "order" "t-7.3.9-1-default-3.conf t-7.3.9-1-default-1.conf" "$(jq -r '[.[].id] | join(" ")' "$entryfile")"
+}
+
 # "bootctl link" entries are predicted, with the snapshot taken from the id
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_prediction_entries_linked()
@@ -5068,7 +5087,7 @@ t_pcr_lists()
 	return 0
 }
 
-# `snapshot_ids_for_prediction` gives running, default and snapper snapshots, up to three
+# `snapshot_ids_for_prediction` gives default entry, running and snapper snapshots, up to three
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_snapshot_ids_for_prediction()
 {
@@ -5078,7 +5097,7 @@ t_snapshot_ids_for_prediction()
 	default_entry_snapshot() { echo 7; }
 	jq -n '{root: [{number: 5, active: true, date: "2026-01-01"}, {number: 7, default: true, date: "2026-01-03"},
 		       {number: 9, date: "2026-01-05"}, {number: 8, date: "2026-01-04"}]}' > "$snapperfile"
-	is "order" "5 7 9" "$(snapshot_ids_for_prediction)"
+	is "order" "7 5 9" "$(snapshot_ids_for_prediction)"
 	default_entry_snapshot() { echo 5; }
 	is "the default entry is the running one" "5 7 9" "$(snapshot_ids_for_prediction)"
 	return 0
@@ -5875,6 +5894,7 @@ done <<-'EOF'
 	t_dangling_uki              a UKI entry without its UKI or an addon does not boot
 	t_show_entry_uki            show-entry shows the entry of the UKI of a kernel
 	t_prediction_entries_linked the entries of bootctl link take part in the prediction; one kind of entry, only the first at a change of kind
+	t_prediction_default_first  the default entry is predicted before the running snapshot
 	t_pcrlock_uki_addons        the UKI is predicted with its addons, not the other extras
 	t_pcrlock_addons_cmdline    the command lines of the addons go to PCR 12 joined, as one event
 	t_pcrlock_addons_limit      the command lines of the addons stay inside the PolicyOR limit
