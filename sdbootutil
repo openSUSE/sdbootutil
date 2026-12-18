@@ -6818,8 +6818,17 @@ generate_tpm2_predictions_pcrlock()
 			err "$pcr7_new, so PCR 7 cannot be predicted. No policy is applied, run without --strict to accept the subset"
 	fi
 
-	local final_pcrs
-	final_pcrs="$(get_final_pcrs "$pcrs")" || return 1
+	# All the TPM2 slots use this policy.  A slot without the signed
+	# PCR 11 policy has no other check, so an empty policy would let
+	# any boot open it
+	local final_pcrs m
+	final_pcrs="$(get_final_pcrs "$pcrs")" || {
+		[ -e /var/lib/systemd/pcrlock.json ] || return 1
+		m="$(enrolled_tpm2_method)"
+		warn "The TPM2 policy was not updated.  If the next boot does not match the old one, the disks ask for the password"
+		warn "After that boot: 'sdbootutil --ask-recovery-pin update-predictions', or without the PIN, 'sdbootutil unenroll --method=$m' and 'sdbootutil enroll --method=$m --ask-recovery-pin'"
+		return 1
+	}
 
 	# After a failed prediction the boot asks for a password, and
 	# the recovery PIN allows a new enrollment.  The installer
