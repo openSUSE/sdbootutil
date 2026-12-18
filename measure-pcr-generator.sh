@@ -40,10 +40,8 @@ done < /etc/crypttab
 if [ -n "$anchor" ]; then
 	mkdir -p "$1/initrd.target.wants"
 	ln -sf /usr/lib/systemd/system/measure-pcr-boundary.service "$1/initrd.target.wants/"
-fi
 
-# The other TPM2 slots expect PCR 15 after the anchor, so they wait for it
-if [ -n "$anchor" ]; then
+	# The other TPM2 slots expect PCR 15 after the anchor, so they wait for it
 	while read -r name _ _ opts || [ -n "$name" ]; do
 		[ -n "$name" ] || continue
 		[[ "$name" = \#* ]] && continue
