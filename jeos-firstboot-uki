@@ -124,10 +124,14 @@ uki_tpm2_enrolled() {
 # Enroll the TPM2 again, with the same method.  The password it asks for
 # stays in %user:cryptenroll only until the end
 uki_reenroll() {
-	local method=tpm2 pin="" keyid="" dev r=0
+	local method=tpm2 m pin="" fido2_pin="" keyid="" dev r=0
+	# Like enrolled_tpm2_method in sdbootutil
 	while read -r dev; do
-		cryptsetup luksDump --dump-json-metadata "$dev" 2> /dev/null | \
-			jq -e 'any(.tokens[]; .type == "systemd-tpm2" and (.["tpm2-pin"] // false))' > /dev/null && method=tpm2+pin
+		m="$(cryptsetup luksDump --dump-json-metadata "$dev" 2> /dev/null | \
+			jq -r 'first(.tokens[] | select(.type == "systemd-tpm2") | "tpm2"
+				+ (if .["tpm2-pin"] // false then "+pin" else "" end)
+				+ (if .tpm2_fido2 // false then "+fido2" else "" end) | select(. != "tpm2")) // empty')"
+		[ -z "$m" ] || { method="$m"; break; }
 	done < <(sdbootutil list-devices 2> /dev/null)
 
 	if ! keyctl id %user:cryptenroll &> /dev/null; then
@@ -141,20 +145,29 @@ uki_reenroll() {
 		done
 		keyid="$(echo -n "$result" | keyctl padd user cryptenroll @u 2> /dev/null)" || return 0
 	fi
-	if [ "$method" = tpm2+pin ]; then
+	if [[ "$method" == *+pin* ]]; then
+		local prompt=$"Enter the new TPM2 PIN"
+		[ "$method" = tpm2+pin ] || prompt=$"Enter the new TPM2 PIN.  If the FIDO2 token has a PIN, enter that one"
 		while true; do
-			d --insecure --passwordbox $"Enter the new TPM2 PIN" 0 0
+			d --insecure --passwordbox "$prompt" 0 0
 			pin="$result"
 			[ -n "$pin" ] || { r=1; break; }
 			d --insecure --passwordbox $"Confirm the PIN" 0 0
 			[ "$pin" != "$result" ] || break
 			d --msgbox $"The PINs do not match.  Try again" 0 0
 		done
+	elif [ "$method" = tpm2+fido2 ]; then
+		d --insecure --passwordbox $"Enter the PIN of the FIDO2 token (empty if it has none)" 0 0
+		fido2_pin="$result"
 	fi
 
 	if [ "$r" = 0 ]; then
-		d --infobox $"Enrolling the TPM2 ..." 3 40
-		PIN="$pin" uki_run enroll --method="$method" || :
+		if [[ "$method" == *+fido2 ]]; then
+			d --infobox $"Enrolling the TPM2 ...\n\nConfirm the presence on the security token when it blinks" 6 60
+		else
+			d --infobox $"Enrolling the TPM2 ..." 3 40
+		fi
+		PIN="$pin" FIDO2_PIN="$fido2_pin" uki_run enroll --method="$method" || :
 	fi
 	[ -z "$keyid" ] || keyctl unlink "$keyid" @u &> /dev/null || :
 }
