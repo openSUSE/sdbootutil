@@ -6170,6 +6170,8 @@ policy_missing_pcrs()
 	local pcrs="$1"
 
 	[ -e /var/lib/systemd/pcrlock.json ] || return 0
+	# An empty file (a write that failed) binds nothing
+	[ -s /var/lib/systemd/pcrlock.json ] || { echo "$pcrs"; return 0; }
 	jq -r --arg pcrs "$pcrs" '($pcrs | split(",") | map(select(. != "") | tonumber)) - [.pcrValues[].pcr] | join(",")' \
 		< /var/lib/systemd/pcrlock.json
 }
@@ -6786,12 +6788,12 @@ generate_tpm2_predictions_pcrlock()
 
 	# dracut-pcr-signature imports the ESP copy, and the local copy
 	# holds the PIN that make-policy needs.  Both are the same, so a
-	# missing one is restored from the other, with no new policy
-	if [ -e /var/lib/systemd/pcrlock.json ] && [ ! -e "${esp_root}${esp_dst}/pcrlock.json" ]; then
+	# missing or empty one is restored from the other, with no new policy
+	if [ -s /var/lib/systemd/pcrlock.json ] && [ ! -s "${esp_root}${esp_dst}/pcrlock.json" ]; then
 		dbg "Restoring the pcrlock policy in the ESP"
 		cp /var/lib/systemd/pcrlock.json "${esp_root}${esp_dst}" || \
 			warn "Cannot copy the pcrlock policy into the ESP"
-	elif [ ! -e /var/lib/systemd/pcrlock.json ] && [ -e "${esp_root}${esp_dst}/pcrlock.json" ]; then
+	elif [ ! -s /var/lib/systemd/pcrlock.json ] && [ -s "${esp_root}${esp_dst}/pcrlock.json" ]; then
 		dbg "Restoring the pcrlock policy from the ESP"
 		cp "${esp_root}${esp_dst}/pcrlock.json" /var/lib/systemd/ || \
 			warn "Cannot restore the pcrlock policy from the ESP"
