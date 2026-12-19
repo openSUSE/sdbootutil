@@ -92,6 +92,10 @@ the next entry of the same snapshot becomes the default.
 
 *remove-all-kernels* [_SNAPSHOT_]::
 Remove all the boot entries of the snapshot.
++
+To write the entries of a snapshot again, use *mkinitrd*, or
+*add-all-kernels --force* to keep the initrds that did not change, not
+*remove-all-kernels* and *add-all-kernels*.
 
 *cleanup* [_SNAPSHOT_]::
 Remove the entries whose kernel is gone.  With *--repair*, copy back
