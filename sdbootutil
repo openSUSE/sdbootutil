@@ -5161,6 +5161,8 @@ pcrlock_file()
 	local digest key bank
 
 	if [ -z "$pcrlock_cache_id" ]; then
+		# Another systemd can write other records for the same file
+		pcrlock_cache_id="$(pcrlock --version | head -n 1)+"
 		for bank in "$tpm_sysfs"/pcr-*; do
 			pcrlock_cache_id+="${bank##*/pcr-}+"
 		done
