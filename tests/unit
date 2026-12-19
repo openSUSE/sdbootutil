@@ -2274,6 +2274,22 @@ t_vef_seed()
 	   "$(esp_file_digest "$workdir/esp/token/7.2.3/initrd-1")"
 }
 
+# A file rewritten in place with the same inode, size and mtime is recorded with its new digest
+t_vef_record_rewrite()
+{
+	esp_setup
+	local f="$workdir/esp/token/7.2.3/linux-1"
+	esp_track
+	( verify_esp_files ) &> /dev/null || fail "the first prediction was refused"
+	touch -d @0 "$f"
+	record_esp_file "$f"
+	echo "KERNEL" > "$f"
+	touch -d @0 "$f"
+	record_esp_file "$f"
+	is "new digest" "$(sha256sum < "$f" | cut -d' ' -f1)" "$(esp_file_digest "$f")"
+	( verify_esp_files ) &> /dev/null || fail "the rewrite was refused"
+}
+
 # The first record has the UKI and the addons of an entry
 # shellcheck disable=SC2329  # called by the sourced library
 t_vef_seed_uki()
@@ -5948,6 +5964,7 @@ done <<-'EOF'
 	t_iee_update                install_extra_entries copies only the files that changed
 	t_efk_counter               esp_file_key drops the boot counter of an entry, and nothing else
 	t_vef_seed                  verify_esp_files records the ESP on the first prediction
+	t_vef_record_rewrite        a file rewritten in place is recorded with its new digest
 	t_vef_seed_uki              the first record has the UKIs and the addons too
 	t_vef_unchanged             verify_esp_files accepts recorded files, also after a boot counter rename
 	t_vef_modified              verify_esp_files refuses an entry changed outside sdbootutil
