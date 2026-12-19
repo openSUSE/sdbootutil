@@ -4798,6 +4798,27 @@ t_prediction_default_first()
 	is "order" "t-7.3.9-1-default-3.conf t-7.3.9-1-default-1.conf" "$(jq -r '[.[].id] | join(" ")' "$entryfile")"
 }
 
+# The initial entries put the default entry first too, so a limit keeps it
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_prediction_initial_default_first()
+{
+	load
+	local entryfile="$workdir/entries.json" initialentryfile="$workdir/initial.json" snapperfile="$workdir/snapper.json"
+	local boot_root="$workdir/esp" esp_root="$workdir/esp" tmpdir="$workdir/tmp" have_snapshots=1 root_snapshot=1
+	mkdir -p "$boot_root" "$tmpdir"
+	is_transactional() { true; }
+	boot_kind_changes() { false; }
+	default_entry_snapshot() { echo 3; }
+	jq -n '{root: [{number: 1, active: true, date: "2026-12-18"}, {number: 3, default: true, date: "2026-12-18"}]}' > "$snapperfile"
+	update_entries_for_snapshot()
+	{
+		jq -n '[{id: "t-7.3.9-1-default-1.conf", version: "1_7.3.9-1-default", linux: "/t/linux"},
+			{id: "t-7.3.9-1-default-3.conf", version: "3_7.3.9-1-default", linux: "/t/linux"}]' > "$entryfile"
+	}
+	backup_initial_components > /dev/null
+	is "order" "t-7.3.9-1-default-3.conf t-7.3.9-1-default-1.conf" "$(jq -r '[.[].id] | join(" ")' "$initialentryfile")"
+}
+
 # A change of kind keeps the default entry, also when another kind sorts first
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_prediction_kind_change_default()
@@ -6019,6 +6040,7 @@ done <<-'EOF'
 	t_show_entry_uki            show-entry shows the entry of the UKI of a kernel
 	t_prediction_entries_linked the entries of bootctl link take part in the prediction; one kind of entry, only the first at a change of kind
 	t_prediction_default_first  the default entry is predicted before the running snapshot
+	t_prediction_initial_default_first  the initial entries also put the default entry first
 	t_prediction_kind_change_default  a change of kind keeps the default entry
 	t_pcrlock_uki_addons        the UKI is predicted with its addons, not the other extras
 	t_pcrlock_addons_cmdline    the command lines of the addons go to PCR 12 joined, as one event
