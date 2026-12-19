@@ -4972,7 +4972,7 @@ t_show_entry_uki()
 	return 0
 }
 
-# A cached variation is written even when its component directory is gone
+# A cached variation is written even when its component directory is gone, and another systemd misses the cache
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_pcrlock_file_cache()
 {
@@ -4980,12 +4980,14 @@ t_pcrlock_file_cache()
 	local pcrlock_cache="$workdir/cache" out="$workdir/c.pcrlock.d/linux-1.pcrlock"
 	echo kernel > "$workdir/cached-kernel"
 	mkdir -p "${out%/*}"
-	pcrlock() { local a; for a; do [[ "$a" != --pcrlock=* ]] || echo '{"records": []}' > "${a#--pcrlock=}"; done; }
+	pcrlock() { [ "$1" != --version ] || { echo "systemd 262"; return; }; local a; for a; do [[ "$a" != --pcrlock=* ]] || echo '{"records": []}' > "${a#--pcrlock=}"; done; }
 	pcrlock_file lock-pe "$out" "$workdir/cached-kernel" || fail "the first lock failed"
 	rm -r "${out%/*}"
-	pcrlock() { fail "not read from the cache"; }
+	pcrlock() { [ "$1" != --version ] || { echo "systemd 262"; return; }; fail "not read from the cache"; }
 	pcrlock_file lock-pe "$out" "$workdir/cached-kernel" 2> /dev/null || fail "the cached lock failed"
 	[ -s "$out" ] || fail "no variation"
+	pcrlock() { [ "$1" != --version ] || { echo "systemd 263"; return; }; echo new; }
+	is "another systemd" new "$(pcrlock_cache_id=''; pcrlock_file lock-pe "$out" "$workdir/cached-kernel")"
 	return 0
 }
 
@@ -6027,7 +6029,7 @@ done <<-'EOF'
 	t_escrow_upload             escrow_upload keeps the receipt and drops the payload; failures are retried
 	t_set_default_unknown       set_default_entry takes only the entries in the ESP
 	t_pcr_lists                 remove_pcr and policy_missing_pcrs, policy_extra_pcrs on comma lists of PCRs
-	t_pcrlock_file_cache        a cached variation is written also when its directory is gone
+	t_pcrlock_file_cache        a cached variation is written also when its directory is gone; another systemd misses it
 	t_list_devices_none         list-devices without encrypted devices lists nothing and succeeds
 	t_status_policy_rules       status leaves PCRs out of the policy by the rules of the prediction
 	t_snapshot_ids_for_prediction the snapshots of the prediction, in order and without repeats
