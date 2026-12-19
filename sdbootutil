@@ -2352,7 +2352,9 @@ record_esp_file()
 
 	local key digest line_digest line_path
 	key="$(esp_file_key "$path")"
-	file_digest "$path" digest
+	# Just written: a rewrite in place can keep the inode, the size and
+	# the vfat mtime (2 s steps), so the cached digest can be the old one
+	file_digest "$path" digest fresh
 	dbg "Recording $key ($digest)"
 	{
 		while read -r line_digest line_path; do
@@ -5139,8 +5141,8 @@ file_digest()
 {
 	local -n fd_digest="${2:?}"
 	local fd_key fd_sum
-	fd_key="$1:$(stat -c "%i:%s:%y" "$1")"
-	if [ -z "${file_digests["$fd_key"]+set}" ]; then
+	fd_key="$1:$(stat -L -c "%i:%s:%y" "$1")"
+	if [ -n "$3" ] || [ -z "${file_digests["$fd_key"]+set}" ]; then
 		read -r fd_sum _ < <(sha256sum "$1")
 		file_digests["$fd_key"]="$fd_sum"
 	fi
