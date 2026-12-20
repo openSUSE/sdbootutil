@@ -552,6 +552,45 @@ t_tpm2_recovery_request()
 	return 0
 }
 
+# The restore adds marked tokens to the recovery slot only, replaces its old token, and asks MOK for the missing certificates
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_tpm2_recovery_restore()
+{
+	CURRENT_PW="$BOOTSTRAP" load
+	# tpm2_recovery_restore has its own "dev" and "uuid", so the stubs keep them apart
+	local tmpdir="$workdir/tmp" arg_token="$workdir/token.json" t_uuid out marked t_dev="$dev"
+	mkdir -p "$tmpdir"
+	rm -f "$workdir/mok-request"
+	t_uuid="$(cryptsetup luksUUID "$dev")"
+	echo '{"type":"sdbootutil-tpm2-recovery","keyslots":["0"]}' | cryptsetup token import "$dev"
+	blkid() { [ "$2" = "$t_uuid" ] && echo "$t_dev"; }
+	mokutil() { case "$2" in *-1.der) echo "is already enrolled" ;; *) echo "is not enrolled" ;; esac; }
+	mok_request() { echo "$*" > "$workdir/mok-request"; }
+	t_token_file() {
+		jq -n --arg u "$t_uuid" --arg s "$1" '{version: 1, type: "tpm2-recovery-token",
+			devices: [{"luks-uuid": $u, token: {type: "systemd-tpm2", keyslots: [$s], "tpm2-blob": "AAAA",
+			  "tpm2-pcrs": [7], "tpm2-pcr-bank": "sha256", "tpm2-primary-alg": "ecc", "tpm2-pin": false,
+			  "tpm2-policy-hash": ("00" * 32)}},
+			  {"luks-uuid": "not-here", token: {type: "systemd-tpm2", keyslots: ["0"]}}],
+			mok: ["b2xk", "bmV3"]}' > "$arg_token"
+	}
+
+	t_token_file 1
+	out="$( (tpm2_recovery_restore) 2>&1)" && fail "a token for another slot was added"
+	says "wrong slot" "$out" "is not its TPM2 recovery slot"
+	is "nothing added" "" "$(luks_header "$dev" | jq -r '.tokens[] | select(.type == "systemd-tpm2") | .type')"
+
+	t_token_file 0
+	out="$(tpm2_recovery_restore 2>&1)" || fail "the restore failed: $out"
+	says "missing device" "$out" "not-here is not here"
+	tpm2_recovery_restore > /dev/null 2>&1 || fail "the second restore failed"
+	marked="$(luks_header "$dev" | jq -c '[.tokens[] | select(.["sdbootutil-recovery"]) | .keyslots]')"
+	is "one marked token" '[["0"]]' "$marked"
+	says "missing certificate only" "$(cat "$workdir/mok-request")" "one-time $tmpdir/recovery-mok-2.der"
+	is "the certificate" "new" "$(cat "$tmpdir/recovery-mok-2.der")"
+	return 0
+}
+
 # `status_escrow` reports the certificates and warns about keys not safely escrowed
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_status_escrow()
@@ -4415,7 +4454,7 @@ t_remove_mok()
 	says "a copy, not signed yet" "$out" "not signed with the new key yet"
 	certificate_fingerprint "$secureboot_certificate" > "$mok_resigned"
 	remove_mok > /dev/null 2>&1 || fail "remove_mok failed"
-	says "deletion requested" "$(cat "$workdir/rm-request")" "--delete $tmpdir/remove-mok.der"
+	says "deletion requested" "$(cat "$workdir/rm-request")" "one-time $tmpdir/remove-mok.der"
 	says "the next boot finishes" "$(cat "$workdir/rm-systemctl")" "enable sdbootutil-sync-mok.service"
 	t_pending=1
 	says "already requested" "$(remove_mok 2>&1)" "waits for MokManager"
@@ -6042,6 +6081,7 @@ done <<-'EOF'
 	t_tpm2_recovery_pcr7        the PCR 7 record has the authority events, the OS separator and MOK, only with Secure Boot
 	t_escrow_tpm2_recovery_pcr7 the PCR 7 record is escrowed when it changes, and always on request
 	t_tpm2_recovery_request     the request has the devices, the SRK and the PCR 7 firmware part, and needs Secure Boot
+	t_tpm2_recovery_restore     the restore adds marked tokens to the recovery slot only, and asks MOK for the missing certificates
 	t_status_escrow             status_escrow reports the escrow and warns about what is missing
 	t_recovery_key_escrowed     recovery_key_escrowed finds the escrow record of the LUKS2 UUID
 	t_erk_recovery_pin_env      enroll_recovery_key enrolls the presented recovery PIN as the key

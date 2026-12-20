@@ -84,6 +84,7 @@ arg_disable_predictions=
 arg_full=
 arg_repair=
 arg_output=
+arg_token=
 have_snapshots=
 in_buildroot=
 # The snapshot of "/", not always the one of /usr (see detect_applied_snapshot)
@@ -240,6 +241,7 @@ helpandquit()
 		                        (the ones that cannot be predicted are dropped,
 		                        unless --strict is used)
 		  --output		File for the request of tpm2-recovery-request
+		  --token		File from the escrow service, for tpm2-recovery-restore
 		  --devices		Comma separated list of devices to enroll or unenroll
 		                        (by default all (not ignored) devices are [un]enrolled)
 		  --rootfs		During bootloader installation, select the kind of 'root'
@@ -392,6 +394,11 @@ helpandquit()
 		tpm2-recovery-request
 		           On a new TPM2, ask the escrow to seal the TPM2 recovery
 		           slots for it (from a rescue system)
+
+		tpm2-recovery-restore
+		           On a new TPM2, add the tokens from the escrow (--token)
+		           to the TPM2 recovery slots, and import the MOK
+		           certificates of the installed system (from a rescue system)
 
 		sync-pcrlock-policy
 		           Publish a policy made by the systemd-pcrlock service
@@ -1164,8 +1171,8 @@ mok_enroll()
 	[ ! "$marker" -nt "$cert" ] || warn "The UKI certificate was not enrolled in MOK at the last boot, importing it again"
 
 	local r=0
-	mok_request --import "$tmpdir/$(basename "${cert%.pem}").der" \
-		"The UKIs have a new key.  At the next boot, MokManager asks to enroll it:" "$one_time" || r=$?
+	mok_request --import "The UKIs have a new key.  At the next boot, MokManager asks to enroll it:" "$one_time" \
+		"$tmpdir/$(basename "${cert%.pem}").der" || r=$?
 	if [ "$r" = 2 ]; then
 		warn "The UKI certificate is not enrolled in MOK.  Run 'sdbootutil install-mok' to import it"
 		return 0
@@ -1198,15 +1205,17 @@ mok_password()
 	fi
 }
 
-# Ask MOK to import or delete ($1) the DER certificate $2, then print $3
-# and the MokManager steps.  MokManager asks for the MOK password, else the
-# root password, else a one-time password printed on stdout.  That one
-# only with $4, else it returns 2: a hook or a scriptlet logs its output.
+# Ask MOK to import or delete ($1) the DER certificates $4..., then print
+# $2 and the MokManager steps.  MokManager asks for the MOK password, else
+# the root password, else a one-time password printed on stdout.  That one
+# only with $3, else it returns 2: a hook or a scriptlet logs its output.
+# One call for all: each call replaces the password.
 # The password goes through stdin, never in a command line
 mok_request()
 {
 	local -; set +x
-	local action="$1" der="$2" header="$3" one_time="${4:-}" password="" which="the MOK password" show="" verb="Enroll MOK"
+	local action="$1" header="$2" one_time="$3" password="" which="the MOK password" show="" verb="Enroll MOK"
+	shift 3
 	[ "$action" != "--delete" ] || verb="Delete MOK"
 	mok_password password
 	if [ -z "$password" ]; then
@@ -1223,9 +1232,9 @@ mok_request()
 		esac
 	fi
 	if [ -n "$password" ]; then
-		mokutil "$action" "$der" --hash-file <(printf '%s' "$password" | openssl passwd -6 -stdin) || return 1
+		mokutil "$action" "$@" --hash-file <(printf '%s' "$password" | openssl passwd -6 -stdin) || return 1
 	else
-		mokutil "$action" "$der" --root-pw || return 1
+		mokutil "$action" "$@" --root-pw || return 1
 	fi
 	warn "$header"
 	warn "  1. Press a key, and select \"$verb\", \"Continue\" and \"Yes\""
@@ -1496,7 +1505,7 @@ remove_mok()
 	fi
 	der="$tmpdir/remove-mok.der"
 	openssl x509 -in "$cert" -outform DER -out "$der"
-	mok_request --delete "$der" "At the next boot, MokManager asks to delete the certificate \"$name\":" one-time || \
+	mok_request --delete "At the next boot, MokManager asks to delete the certificate \"$name\":" one-time "$der" || \
 		err "Cannot ask MOK to delete the certificate \"$name\""
 }
 
@@ -8614,6 +8623,57 @@ tpm2_recovery_request()
 	fi
 }
 
+# On the new board, after tpm2-recovery-request: add the escrow tokens
+# to the TPM2 recovery slots, marked for the initrd.  A new board has an
+# empty MOK, so the MOK certificates of the answer are imported
+tpm2_recovery_restore()
+{
+	[ -n "$arg_token" ] || err "No file from the escrow service: use --token FILE"
+	jq -e '.type == "tpm2-recovery-token"' "$arg_token" > /dev/null 2>&1 || err "$arg_token is not a token of the escrow service"
+
+	local uuid token dev slot id ders=() i=0 imported=0
+	# Check every device before any change
+	declare -A dev_of
+	while read -r uuid token; do
+		if ! dev="$(blkid -U "$uuid")"; then
+			warn "The device $uuid is not here, so it is left out"
+			continue
+		fi
+		slot="$(jq -r '.keyslots[0]' <<< "$token")"
+		[[ ",$(token_slots "$dev" "$tpm2_recovery_token")," == *",$slot,"* ]] || \
+			err "The slot $slot of $dev is not its TPM2 recovery slot"
+		dev_of["$uuid"]="$dev"
+	done < <(jq -r '.devices[] | "\(.["luks-uuid"]) \(.token | tojson)"' "$arg_token")
+	[ "${#dev_of[@]}" -gt 0 ] || err "No device of $arg_token is here"
+
+	while read -r uuid token; do
+		dev="${dev_of[$uuid]:-}"
+		[ -n "$dev" ] || continue
+		# A second restore replaces the token of the first one
+		for id in $(luks_header "$dev" | jq -r '.tokens | to_entries[] | select(.value["sdbootutil-recovery"]) | .key'); do
+			cryptsetup token remove --token-id "$id" "$dev" || err "Cannot remove the old recovery token of $dev"
+		done
+		jq '. + {"sdbootutil-recovery": true}' <<< "$token" | cryptsetup token import "$dev" || \
+			err "Cannot add the recovery token to $dev"
+		imported=$((imported + 1))
+	done < <(jq -r '.devices[] | "\(.["luks-uuid"]) \(.token | tojson)"' "$arg_token")
+	echo "Recovery token added to $imported devices"
+
+	while read -r token; do
+		i=$((i + 1))
+		base64 -d <<< "$token" > "$tmpdir/recovery-mok-$i.der" || err "Bad certificate in $arg_token"
+		case "$(mokutil --test-key "$tmpdir/recovery-mok-$i.der" 2> /dev/null)" in
+			*"already enrolled"*|*"enrollment request"*) ;;
+			*) ders+=("$tmpdir/recovery-mok-$i.der") ;;
+		esac
+	done < <(jq -r '.mok[]?' "$arg_token")
+	if [ "${#ders[@]}" -gt 0 ]; then
+		mok_request --import "At the next boot, MokManager asks to enroll ${#ders[@]} certificates of the installed system:" one-time "${ders[@]}" || \
+			err "Cannot import the MOK certificates of the installed system"
+	fi
+	echo "Reboot into the installed system"
+}
+
 # The PIN or the password, if the method takes one, is in the variable
 # named $2
 enroll_device()
@@ -10076,6 +10136,7 @@ define_commands() {
 		[unenroll]=""
 		[update-predictions]=""
 		[tpm2-recovery-request]=""
+		[tpm2-recovery-restore]=""
 		[sync-pcrlock-policy]=""
 		[sync-mok]=""
 		[install-mok]=""
@@ -10129,6 +10190,7 @@ define_options() {
 		[full]=""
 		[repair]=""
 		[output]="_file"
+		[token]="_file"
 	)
 	opts_long=""
 	for opt in "${!options_with_arg[@]}"; do
@@ -10210,6 +10272,7 @@ while true ; do
 		--full) arg_full=1; shift ;;
 		--repair) arg_repair=1; shift ;;
 		--output) arg_output="$2"; shift 2 ;;
+		--token) arg_token="$2"; shift 2 ;;
 		--) shift ; break ;;
 		*) echo "Internal error!" ; exit 1 ;;
 	esac
@@ -10251,6 +10314,7 @@ esac
 # loader of its own
 case "$1" in
 	tpm2-recovery-request) tpm2_recovery_request; exit 0 ;;
+	tpm2-recovery-restore) tpm2_recovery_restore; exit 0 ;;
 esac
 
 root_subvol=""
