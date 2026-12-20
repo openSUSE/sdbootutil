@@ -339,8 +339,9 @@ certificates turn this on:
 _/usr/lib/sdbootutil/escrow.d/*.pem_:: The certificates of a package.
 _/etc/sdbootutil/escrow.d/*.pem_:: The certificates of the administrator.  A file replaces the one with the same name in _/usr_, and a link to _/dev/null_ removes it.
 
-Each certificate is a recipient.  Its key must be RSA 2048 or ECC
-P-256.  With escrow certificates:
+Each certificate is a recipient.  Its key must be RSA 2048 or 3072, or
+ECC P-256 or P-384.  Use ECC P-384 or RSA 3072: *status* warns about
+the others.  With escrow certificates:
 
 * *enroll --method recovery-key* makes one random recovery key for
   each device.  The key is escrowed and not shown.  If it cannot be

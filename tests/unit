@@ -423,7 +423,7 @@ t_status_escrow()
 	local escrow_hook="$workdir/st-no-hook" tmpdir="$workdir/tmp" out record arg_full=
 	local -a status_warnings=()
 	mkdir -p "$escrow_vendor_dir" "$escrow_admin_dir" "$tmpdir"
-	openssl req -x509 -newkey rsa:2048 -noenc -keyout "$workdir/st.key" -out "$escrow_vendor_dir/a.pem" -subj "/CN=Escrow A" -days 1 2> /dev/null
+	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -keyout "$workdir/st.key" -out "$escrow_vendor_dir/a.pem" -subj "/CN=Escrow A" -days 1 2> /dev/null
 	# status_escrow has its own "dev", so the stub keeps the device apart
 	local t_dev="$dev"
 	detect_tracked_devices() { tracked_devices=("$t_dev"); }
@@ -443,6 +443,7 @@ t_status_escrow()
 	out="$(status_escrow; printf 'W: %s\n' "${status_warnings[@]}")"
 	says "replaced" "$out" "Escrow B (/etc)"
 	says "gone" "$out" "escrowed only to certificates that are gone"
+	says "weak key" "$out" "W: The escrow certificate $escrow_admin_dir/b.pem has a weak key"
 
 	# No record for the key, and a failed upload of another record
 	jq '. + {"last-error": "network down", "last-attempt": "2026-11-28T10:00:00Z", payload: "AAAA"} | .["luks-uuid"] = "other"' "$record" > "$escrow_dir/failed.json"
@@ -2730,7 +2731,7 @@ t_tr_generated_pin_escrow_fails()
 	local escrow_vendor_dir="$workdir/pin2-usr" escrow_admin_dir="$workdir/pin2-etc" escrow_dir="$workdir/pin2-escrow"
 	local escrow_hook="$workdir/pin-no-hook" tmpdir="$workdir/tmp"
 	mkdir -p "$escrow_vendor_dir" "$tmpdir"
-	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -keyout "$workdir/pin2.key" -out "$escrow_vendor_dir/e.pem" -subj /CN=t -days 1 2> /dev/null
+	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-521 -noenc -keyout "$workdir/pin2.key" -out "$escrow_vendor_dir/e.pem" -subj /CN=t -days 1 2> /dev/null
 
 	show_generated_recovery_pin output > "$workdir/out" 2>&1
 
@@ -4645,7 +4646,7 @@ t_escrow_certificates()
 	return 0
 }
 
-# `escrow_certificate_problem` accepts only RSA 2048 and ECC P-256
+# `escrow_certificate_problem` and `escrow_key` take RSA 2048 and 3072, and ECC P-256 and P-384
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_escrow_certificate_problem()
 {
@@ -4656,11 +4657,13 @@ t_escrow_certificate_problem()
 	openssl req -x509 -newkey rsa:3072 -noenc -keyout "$d/k2" -out "$d/rsa3072.pem" -subj /CN=t -days 1 2> /dev/null
 	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout "$d/k3" -out "$d/p256.pem" -subj /CN=t -days 1 2> /dev/null
 	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -keyout "$d/k4" -out "$d/p384.pem" -subj /CN=t -days 1 2> /dev/null
+	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-521 -noenc -keyout "$d/k5" -out "$d/p521.pem" -subj /CN=t -days 1 2> /dev/null
 	echo "not a certificate" > "$d/bad.pem"
-	is "RSA 2048" "" "$(escrow_certificate_problem "$d/rsa2048.pem")"
-	is "ECC P-256" "" "$(escrow_certificate_problem "$d/p256.pem")"
-	is "RSA 3072" "its key is not RSA 2048 or ECC P-256" "$(escrow_certificate_problem "$d/rsa3072.pem")"
-	is "ECC P-384" "its key is not RSA 2048 or ECC P-256" "$(escrow_certificate_problem "$d/p384.pem")"
+	is "RSA 2048" "rsa2048 " "$(escrow_key "$d/rsa2048.pem") $(escrow_certificate_problem "$d/rsa2048.pem")"
+	is "RSA 3072" "rsa3072 " "$(escrow_key "$d/rsa3072.pem") $(escrow_certificate_problem "$d/rsa3072.pem")"
+	is "ECC P-256" "ecc256 " "$(escrow_key "$d/p256.pem") $(escrow_certificate_problem "$d/p256.pem")"
+	is "ECC P-384" "ecc384 " "$(escrow_key "$d/p384.pem") $(escrow_certificate_problem "$d/p384.pem")"
+	is "ECC P-521" "its key is not RSA 2048 or 3072, or ECC P-256 or P-384" "$(escrow_certificate_problem "$d/p521.pem")"
 	is "not a certificate" "it is not a PEM certificate" "$(escrow_certificate_problem "$d/bad.pem")"
 	return 0
 }
@@ -6067,7 +6070,7 @@ done <<-'EOF'
 	t_default_entry_pattern     default_entry_snapshot takes the entry of bootctl for a glob or "@saved"
 	t_uki_addon_missing         uki_addon_missing tells when the booted UKI entry did not load its addon
 	t_escrow_certificates       escrow_certificates merges /usr and /etc by name: replace, mask, add
-	t_escrow_certificate_problem escrow_certificate_problem accepts RSA 2048 and ECC P-256 only
+	t_escrow_certificate_problem escrow_certificate_problem and escrow_key take RSA 2048 and 3072, ECC P-256 and P-384
 	t_escrow_record             escrow_record encrypts to every certificate; the secret is only in the payload
 	t_escrow_upload             escrow_upload keeps the receipt and drops the payload; failures are retried
 	t_foreign_tpm2_slots        foreign_tpm2_slots takes only the TPM2 slots sealed under the SRK of another TPM2
