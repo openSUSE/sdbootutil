@@ -159,6 +159,14 @@ and the Secure Boot measurements of the board (PCR 7).  Nothing in it
 is secret.  It goes to the escrow hook, or with *--output* _FILE_ to a
 file, for an offline escrow.
 
+*tpm2-recovery-restore*::
+On the new TPM2, from the same rescue system: add the tokens that the
+escrow service sent (*--token* _FILE_) to the TPM2 recovery slots.  The
+disks stay closed.  The MOK list of a new board is empty, so the MOK
+certificates of the installed system, which come in the same file, are
+imported.  Confirm them in MokManager at the next boot (see *Secure
+Boot commands*).  Running it again replaces the tokens.
+
 *sync-pcrlock-policy*::
 Copy to the ESP a policy that the *systemd-pcrlock* service made for
 fwupd.  The service calls it; you do not need to.
@@ -295,6 +303,7 @@ a bug report.  With *--full*, show every detail.
 *--default-snapshot*:: Use the default snapshot, not the running one.
 *--method* _METHOD_:: The way to open the disks: *tpm2*, *tpm2+pin*, *tpm2+fido2*, *tpm2+pin+fido2*, *fido2*, *password*, *recovery-key* or *tpm2-recovery*.  See *Methods*.
 *--output* _FILE_:: With *tpm2-recovery-request*, write the request to this file.
+*--token* _FILE_:: With *tpm2-recovery-restore*, the file from the escrow service.
 *--devices* _DEVICES_:: Comma separated list of devices to enroll or unenroll.
 *--pcr* _PCRS_:: Comma separated list of PCRs for the pcrlock policy, instead of *FDE_SEAL_PCR_LIST*.  PCRs that cannot be predicted are left out, and PCR 11 and PCR 15 in some cases (see *Change the PCRs of the policy*).
 *--strict*:: Use all the PCRs of *--pcr*, or nothing.
