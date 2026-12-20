@@ -4725,6 +4725,32 @@ t_escrow_upload()
 	return 0
 }
 
+# `foreign_tpm2_slots`: only the TPM2 slots sealed under the SRK of another TPM2
+# shellcheck disable=SC2329  # called by the sourced library
+t_foreign_tpm2_slots()
+{
+	load
+	local this other recovery
+	# A serialized handle: 4 bytes of handle, the size of the name, the name
+	this="$(printf '\x81\x00\x00\x01\x00\x22\x00\x0b%032d' 0 | head -c 40 | base64 -w0)"
+	other="$(printf '\x81\x00\x00\x01\x00\x22\x00\x0b%032d' 1 | head -c 40 | base64 -w0)"
+	recovery="$(printf '\x81\x00\x00\x10\x00\x22\x00\x0b%032d' 1 | head -c 40 | base64 -w0)"
+	tpm2_readpublic() { echo "name: 000b$(printf '%032d' 0 | od -An -tx1 -v | tr -d ' \n')"; }
+	luks_header()
+	{
+		jq -n --arg this "$this" --arg other "$other" --arg recovery "$recovery" '{tokens: {
+			"0": {type: "systemd-tpm2", keyslots: ["1"], tpm2_srk: $this},
+			"1": {type: "systemd-tpm2", keyslots: ["2"], tpm2_srk: $other},
+			"2": {type: "systemd-tpm2", keyslots: ["3"], tpm2_srk: $recovery},
+			"3": {type: "systemd-tpm2", keyslots: ["4"]},
+			"4": {type: "systemd-fido2", keyslots: ["5"], tpm2_srk: $other},
+			"5": {type: "systemd-tpm2", keyslots: ["6", "7"], tpm2_srk: $other}}}'
+	}
+	is "other TPM2" "2,6,7" "$(foreign_tpm2_slots /dev/t)"
+	tpm2_readpublic() { return 1; }
+	is "unknown SRK" "" "$(foreign_tpm2_slots /dev/t)"
+}
+
 # `set_default_entry` takes only the entries in the ESP, also those without a file
 # shellcheck disable=SC2034  # read by the sourced library
 t_set_default_unknown()
@@ -6044,6 +6070,7 @@ done <<-'EOF'
 	t_escrow_certificate_problem escrow_certificate_problem accepts RSA 2048 and ECC P-256 only
 	t_escrow_record             escrow_record encrypts to every certificate; the secret is only in the payload
 	t_escrow_upload             escrow_upload keeps the receipt and drops the payload; failures are retried
+	t_foreign_tpm2_slots        foreign_tpm2_slots takes only the TPM2 slots sealed under the SRK of another TPM2
 	t_set_default_unknown       set_default_entry takes only the entries in the ESP
 	t_pcr_lists                 remove_pcr and policy_missing_pcrs, policy_extra_pcrs on comma lists of PCRs
 	t_pcrlock_file_cache        a cached variation is written also when its directory is gone; another systemd misses it

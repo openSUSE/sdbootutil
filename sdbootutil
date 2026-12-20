@@ -7623,6 +7623,30 @@ knows_tpm2_fido2()
 	grep -qsa tpm2_fido2 "${1:-}"/usr/lib*/systemd/libsystemd-shared-*.so
 }
 
+# Whether a serialized handle (base64, from a token or pcrlock.json) is
+# the SRK of another TPM2: it stores the handle and the name of the key.
+# False if the SRK of this TPM2 cannot be read, or for a key that is
+# not an SRK
+other_tpm_srk()
+{
+	local srk handle
+	srk="$(tpm2_readpublic -c 0x81000001 2> /dev/null | sed -n 's/^name: //p')"
+	[ -n "$srk" ] || return 1
+	handle="$(base64 -d <<< "$1" 2> /dev/null | od -An -tx1 -v -N40 | tr -d ' \n')"
+	[[ "$handle" == 810000010022* ]] && [ "${handle:12:68}" != "$srk" ]
+}
+
+# The keyslots of the TPM2 tokens sealed under the SRK of another TPM2
+foreign_tpm2_slots()
+{
+	local slots b64 found=""
+	while IFS=$'\t' read -r slots b64; do
+		! other_tpm_srk "$b64" || found+="${found:+,}$slots"
+	done < <(luks_header "$1" | jq -r '.tokens[] | select(.type == "systemd-tpm2" and .tpm2_srk)
+		| [(.keyslots | join(",")), .tpm2_srk] | @tsv')
+	echo "$found"
+}
+
 # The kinds of the TPM2 slots, for --wipe-slot.  A TPM2 slot replaces
 # the TPM2+FIDO2 slot, and the reverse
 tpm2_slot_kinds()
@@ -8024,6 +8048,15 @@ enroll_tpm2()
 	fi
 
 	enroll_unlock_args "$dev" || return 1
+
+	# A slot of another TPM2 never opens here.  cryptenroll keeps it,
+	# and makes no new one, when the policy hash is the same
+	local other_tpm
+	other_tpm="$(foreign_tpm2_slots "$dev")"
+	if [ -n "$other_tpm" ]; then
+		info "Removing the TPM2 slots $other_tpm of $dev, made for another TPM2"
+		systemd-cryptenroll --wipe-slot="$other_tpm" "$dev" < /dev/null || return 1
+	fi
 
 	local header
 	header="$(luks_header "$dev")"
@@ -8604,9 +8637,19 @@ enroll()
 			read_initrd_crypttab
 		fi
 
-		# Also when crypttab did not change: the NV index can be gone (after a
-		# tpm2_clear), or the policy can be stale.  The recovery PIN comes from
-		# %user:sdbootutil-recovery-pin
+		# A policy of another TPM2 (or of this one before a tpm2_clear) names
+		# an NV index that is not here.  It would be kept while the
+		# prediction is the same
+		local policy
+		for policy in /var/lib/systemd/pcrlock.json "${esp_root}${esp_dst}/pcrlock.json"; do
+			[ -s "$policy" ] || continue
+			other_tpm_srk "$(jq -r '.srkHandle // empty' "$policy")" || continue
+			info "Removing $policy, made for another TPM2"
+			rm -f "$policy"
+		done
+
+		# Also when crypttab did not change: the policy can be stale.  The
+		# recovery PIN comes from %user:sdbootutil-recovery-pin
 		generate_tpm2_predictions
 		# The predictions are not updated again at the end of the run
 		update_predictions=
