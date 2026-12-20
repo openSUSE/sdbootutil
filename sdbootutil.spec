@@ -204,6 +204,8 @@ install -D -m 644 %{name}-update-predictions.service \
 	%{buildroot}%{_unitdir}/%{name}-update-predictions.service
 install -D -m 644 %{name}-sync-mok.service \
 	%{buildroot}%{_unitdir}/%{name}-sync-mok.service
+install -D -m 644 %{name}-tpm2-recovery.service \
+	%{buildroot}%{_unitdir}/%{name}-tpm2-recovery.service
 install -D -m 755 sdbootutil-pcrlock-generator.sh %{buildroot}%{_systemdgeneratordir}/sdbootutil-pcrlock-generator
 
 # fwupd unlocks the firmware measurements through systemd-pcrlock
@@ -283,16 +285,16 @@ tests/unit || test $? = 77
 %sdbootutil_update_trigger
 
 %preun
-%service_del_preun %{name}-update-predictions.service %{name}-sync-mok.service
+%service_del_preun %{name}-update-predictions.service %{name}-sync-mok.service %{name}-tpm2-recovery.service
 
 %postun
-%service_del_postun %{name}-update-predictions.service %{name}-sync-mok.service
+%service_del_postun %{name}-update-predictions.service %{name}-sync-mok.service %{name}-tpm2-recovery.service
 
 %pre
-%service_add_pre %{name}-update-predictions.service %{name}-sync-mok.service
+%service_add_pre %{name}-update-predictions.service %{name}-sync-mok.service %{name}-tpm2-recovery.service
 
 %post
-%service_add_post %{name}-update-predictions.service %{name}-sync-mok.service
+%service_add_post %{name}-update-predictions.service %{name}-sync-mok.service %{name}-tpm2-recovery.service
 %tmpfiles_create %{name}.conf
 
 %preun enroll
@@ -323,6 +325,7 @@ tests/unit || test $? = 77
 %{_mandir}/man8/%{name}.8%{?ext_man}
 %{_unitdir}/%{name}-update-predictions.service
 %{_unitdir}/%{name}-sync-mok.service
+%{_unitdir}/%{name}-tpm2-recovery.service
 %{_systemdgeneratordir}/sdbootutil-pcrlock-generator
 %dir %{_unitdir}/systemd-pcrlock.socket.d
 %{_unitdir}/systemd-pcrlock.socket.d/sdbootutil-override.conf

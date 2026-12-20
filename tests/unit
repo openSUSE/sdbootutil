@@ -32,7 +32,7 @@ BOOTSTRAP="bootstrap-password"
 # Purged between cases, so a case does not inherit the keys of the one before
 KEYS=(cryptenroll sdbootutil sdbootutil-key sdbootutil-pw sdbootutil-pin
       sdbootutil-recovery-pin sdbootutil-tpm2-pin sdbootutil-mok-pw
-      sdbootutil-fido2-pin fido2-pin)
+      sdbootutil-fido2-pin fido2-pin cryptsetup)
 
 # A boot entry ID as `bootctl` reports it, for the entry_key cases
 ENTRY="opensuse-microos-7.2.3-1-default-10"
@@ -294,6 +294,16 @@ t_gdp_keyring_recovery_pin()
 {
 	load
 	keyctl padd user sdbootutil-recovery-pin @u <<<"$BOOTSTRAP" > /dev/null
+
+	get_device_password "$dev"
+	is "returned" "$BOOTSTRAP" "$device_pw"
+}
+
+# Each password in the cache of systemd-cryptsetup is a candidate
+t_gdp_cryptsetup_cache()
+{
+	load
+	printf 'wrong\0%s' "$BOOTSTRAP" | keyctl padd user cryptsetup @u > /dev/null
 
 	get_device_password "$dev"
 	is "returned" "$BOOTSTRAP" "$device_pw"
@@ -564,7 +574,7 @@ t_tpm2_recovery_restore()
 	t_uuid="$(cryptsetup luksUUID "$dev")"
 	echo '{"type":"sdbootutil-tpm2-recovery","keyslots":["0"]}' | cryptsetup token import "$dev"
 	blkid() { [ "$2" = "$t_uuid" ] && echo "$t_dev"; }
-	mokutil() { case "$2" in *-1.der) echo "is already enrolled" ;; *) echo "is not enrolled" ;; esac; }
+	mokutil() { case "$(cat "$2")" in old) echo "is already enrolled" ;; *) echo "is not enrolled" ;; esac; }
 	mok_request() { echo "$*" > "$workdir/mok-request"; }
 	t_token_file() {
 		jq -n --arg u "$t_uuid" --arg s "$1" '{version: 1, type: "tpm2-recovery-token",
@@ -586,8 +596,33 @@ t_tpm2_recovery_restore()
 	tpm2_recovery_restore > /dev/null 2>&1 || fail "the second restore failed"
 	marked="$(luks_header "$dev" | jq -c '[.tokens[] | select(.["sdbootutil-recovery"]) | .keyslots]')"
 	is "one marked token" '[["0"]]' "$marked"
-	says "missing certificate only" "$(cat "$workdir/mok-request")" "one-time $tmpdir/recovery-mok-2.der"
-	is "the certificate" "new" "$(cat "$tmpdir/recovery-mok-2.der")"
+	says "missing certificate only" "$(cat "$workdir/mok-request")" "one-time $tmpdir/recovery-mok-0.der"
+	is "the certificate" "new" "$(cat "$tmpdir/recovery-mok-0.der")"
+	return 0
+}
+
+# The recovery token is no pcr-oracle slot, and the finish removes the temporary slot
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_finish_tpm2_recovery()
+{
+	CURRENT_PW="$BOOTSTRAP" load
+	local tpm2_recovery_flag="$workdir/ftr-flag" tracked_devices=("$dev") t_unlinked=""
+	keyctl() { case "$1" in id) echo 42 ;; unlink) t_unlinked=1 ;; esac; }
+	jq -n '{type: "systemd-tpm2", keyslots: ["0"], "tpm2-blob": "AAAA", "tpm2-pcrs": [7], "tpm2-pcr-bank": "sha256",
+		"tpm2-primary-alg": "ecc", "tpm2-pin": false, "tpm2-policy-hash": ("00" * 32), tpm2_pubkey: "AAAA",
+		"sdbootutil-recovery": true}' | cryptsetup token import "$dev" > /dev/null
+	has_signed_pcr_policy "$dev" && fail "the recovery token taken for a slot of pcr-oracle"
+	remove_recovery_tokens "$dev" || fail "remove_recovery_tokens failed"
+	is "token removed" "" "$(luks_header "$dev" | jq -r '.tokens[] | select(.type == "systemd-tpm2") | .type')"
+
+	printf temp | cryptsetup luksAddKey -q --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file <(printf '%s' "$BOOTSTRAP") "$dev" -
+	echo '{"type":"sdbootutil-temp","keyslots":["1"]}' | cryptsetup token import "$dev" > /dev/null
+	: > "$tpm2_recovery_flag"
+	finish_tpm2_recovery > /dev/null 2>&1 || fail "finish_tpm2_recovery failed"
+	is "temporary slot wiped" "0" "$(luks_header "$dev" | jq -r '.keyslots | keys | join(",")')"
+	is "its token too" "" "$(token_slots "$dev" sdbootutil-temp)"
+	is "key unlinked" 1 "$t_unlinked"
+	[ ! -e "$tpm2_recovery_flag" ] || fail "the flag is still there"
 	return 0
 }
 
@@ -5666,6 +5701,52 @@ t_enroll_tpm2_pending()
 	return 0
 }
 
+# `enroll_tpm2` puts the token of a recovery back when the enrollment fails
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_enroll_tpm2_failure_keeps_recovery()
+{
+	CURRENT_PW="$BOOTSTRAP" load
+	local UKI="" enroll_pending_uki="" enroll_anchor="" arg_method=tpm2
+	knows_tpm2_fido2() { false; }
+	enroll_unlock_args() { :; }
+	run_with_secret() { false; }
+	jq -n '{type: "systemd-tpm2", keyslots: ["0"], "tpm2-blob": "AAAA", "tpm2-pcrs": [7], "tpm2-pcr-bank": "sha256",
+		"tpm2-primary-alg": "ecc", "tpm2-pin": false, "tpm2-policy-hash": ("00" * 32), "sdbootutil-recovery": true}' | \
+		cryptsetup token import "$dev" > /dev/null
+	enroll_tpm2 "$dev" pin > /dev/null 2>&1 && fail "the enrollment did not fail"
+	is "the token is back" '[["0"]]' "$(luks_header "$dev" | jq -c '[.tokens[] | select(.["sdbootutil-recovery"]) | .keyslots]')"
+	return 0
+}
+
+# Without a terminal, `enroll_tpm2` does not replace a PIN slot of another TPM2 with a plain one
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_enroll_tpm2_keeps_pin()
+{
+	CURRENT_PW="$BOOTSTRAP" load
+	local UKI="" enroll_pending_uki="" enroll_anchor="" arg_method=tpm2 out
+	knows_tpm2_fido2() { false; }
+	enroll_unlock_args() { :; }
+	other_tpm_srk() { :; }
+	run_with_secret() { echo enrolled >> "$workdir/ekp"; }
+	check_enrolled() { :; }
+	: > "$workdir/ekp"
+	jq -n '{type: "systemd-tpm2", keyslots: ["0"], "tpm2-blob": "AAAA", "tpm2-pcrs": [7], "tpm2-pcr-bank": "sha256",
+		"tpm2-primary-alg": "ecc", "tpm2-pin": true, "tpm2-policy-hash": ("00" * 32), tpm2_srk: "AAAA"}' | \
+		cryptsetup token import "$dev" > /dev/null
+	out="$(enroll_tpm2 "$dev" pin 2>&1 < /dev/null)" && fail "a PIN slot replaced by a plain one"
+	says "message" "$out" "Enroll it again with 'sdbootutil enroll --method tpm2+pin'"
+	is "nothing enrolled" "" "$(cat "$workdir/ekp")"
+	is "the old slot stays" "0" "$(token_slots "$dev" systemd-tpm2)"
+	cryptsetup token remove --token-id 0 "$dev"
+	jq -n '{type: "systemd-tpm2", keyslots: ["0"], "tpm2-blob": "AAAA", "tpm2-pcrs": [7], "tpm2-pcr-bank": "sha256",
+		"tpm2-primary-alg": "ecc", "tpm2-pin": false, "tpm2-policy-hash": ("00" * 32), tpm2_srk: "AAAA"}' | \
+		cryptsetup token import "$dev" > /dev/null
+	systemd-cryptenroll() { :; }
+	enroll_tpm2 "$dev" pin > /dev/null 2>&1 < /dev/null || fail "a plain slot of another TPM2 was not replaced"
+	is "enrolled" "enrolled" "$(cat "$workdir/ekp")"
+	return 0
+}
+
 # `drop_type1_tpm2_slots`: after a UKI boot, the slots for the kernel and the initrd go
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_drop_type1_slots()
@@ -5796,12 +5877,14 @@ t_unenroll_device()
 	have_slot() { false; }
 	knows_tpm2_fido2() { :; }
 	systemd-cryptenroll() { [ "$1" != /dev/x ] || { printf '  0 password\n  1 tpm2\n'; return 0; }; echo "$*" >> "$workdir/wipe"; }
+	remove_recovery_tokens() { echo "remove $1" >> "$workdir/wipe"; }
 	: > "$workdir/wipe"
 	for m in tpm2 tpm2+pin tpm2+fido2 tpm2+pin+fido2 fido2 password recovery-key; do
 		arg_method="$m"
 		unenroll_device /dev/x
 	done
-	local t="--wipe-slot=tpm2,tpm2-fido2 /dev/x"
+	# The token of a recovery goes first: --wipe-slot=tpm2 would wipe the recovery slot
+	local t="remove /dev/x|--wipe-slot=tpm2,tpm2-fido2 /dev/x"
 	is "slots" "$t|$t|$t|$t|--wipe-slot=fido2 /dev/x|--wipe-slot=password /dev/x|--wipe-slot=recovery /dev/x" \
 		"$(paste -sd '|' "$workdir/wipe")"
 	arg_method=bogus
@@ -6070,6 +6153,7 @@ done <<-'EOF'
 	t_gdp_recovery_pin          get_device_password takes RECOVERY_PIN
 	t_gdp_keyring_recovery_pin  get_device_password takes %u:sdbootutil-recovery-pin
 	t_gdp_keyring_deprecated    get_device_password takes the deprecated %u:sdbootutil
+	t_gdp_cryptsetup_cache      get_device_password takes each password of %u:cryptsetup
 	t_gdp_all_wrong             get_device_password writes nothing when no candidate is valid
 	t_gdp_wrong_then_valid      get_device_password skips a wrong candidate and keeps looking
 	t_erk_key_env               enroll_recovery_key enrolls KEY and publishes it as the recovery PIN
@@ -6082,6 +6166,7 @@ done <<-'EOF'
 	t_escrow_tpm2_recovery_pcr7 the PCR 7 record is escrowed when it changes, and always on request
 	t_tpm2_recovery_request     the request has the devices, the SRK and the PCR 7 firmware part, and needs Secure Boot
 	t_tpm2_recovery_restore     the restore adds marked tokens to the recovery slot only, and asks MOK for the missing certificates
+	t_finish_tpm2_recovery      the recovery token is no pcr-oracle slot and can be removed; the finish cleans up
 	t_status_escrow             status_escrow reports the escrow and warns about what is missing
 	t_recovery_key_escrowed     recovery_key_escrowed finds the escrow record of the LUKS2 UUID
 	t_erk_recovery_pin_env      enroll_recovery_key enrolls the presented recovery PIN as the key
@@ -6285,6 +6370,8 @@ done <<-'EOF'
 	t_linked_entry_ids          the entries of the UKIs of a kernel, one per variant
 	t_settle_uki_mode           the TPM2 slots decide the UKI mode in effect
 	t_rebind_uki                rebind_tpm2_slots makes the slot that enroll would make
+	t_enroll_tpm2_failure_keeps_recovery  a failed enroll_tpm2 puts the token of a recovery back
+	t_enroll_tpm2_keeps_pin     without a terminal, enroll_tpm2 does not replace a PIN slot of another TPM2 with a plain one
 	t_enroll_tpm2_pending       while MOK waits, enroll_tpm2 makes a slot for the kernel and the initrd, and one for the UKIs
 	t_drop_type1_slots          after a UKI boot, drop_type1_tpm2_slots removes the slots for the kernel and the initrd
 	t_keep_last_kernel          keep_last_kernel keeps the entries of a system with no kernel left, not of a deleted snapshot

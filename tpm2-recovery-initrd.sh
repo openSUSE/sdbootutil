@@ -51,3 +51,6 @@ done
 old="$(keyctl search @u user cryptsetup 2> /dev/null)" || old=""
 id="$({ [ -z "$old" ] || { keyctl pipe "$old"; printf '\0'; }; printf '%s' "$key"; } | keyctl padd user cryptsetup @u)"
 keyctl timeout "$id" 600
+# The flag that starts sdbootutil-tpm2-recovery.service
+mkdir -m 700 /run/sdbootutil 2> /dev/null || :
+: > /run/sdbootutil/tpm2-recovery

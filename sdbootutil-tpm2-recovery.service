@@ -1,0 +1,17 @@
+[Unit]
+Description=Enroll the new TPM2 after a TPM2 recovery
+# tpm2-recovery-initrd leaves it, with the key of its temporary slots
+ConditionPathExists=/run/sdbootutil/tpm2-recovery
+After=local-fs.target tpm2.target
+Before=sdbootutil-update-predictions.service
+
+[Service]
+Type=oneshot
+# The key of the temporary slots is in the user keyring (%user:cryptsetup)
+KeyringMode=shared
+# stdout can have a generated recovery PIN.  It must not reach the journal
+ExecStart=/usr/bin/sh -c '/usr/bin/sdbootutil enroll --method tpm2 > /dev/null'
+ExecStart=/usr/bin/sdbootutil enroll --method tpm2-recovery
+
+[Install]
+WantedBy=multi-user.target
