@@ -232,7 +232,7 @@ helpandquit()
 		  --ask-mok-pw		Ask the password to type in MokManager
 		  --ask-fido2-pin	Ask the PIN of the FIDO2 key
 		  --method		"tpm2", "tpm2+pin", "tpm2+fido2", "tpm2+pin+fido2", "fido2",
-		                        "password", "recovery-key"
+		                        "password", "recovery-key", "tpm2-recovery"
 		  --no-measure-pcr	Do not bind the TPM2 slots to the initrd (PCR 15); they
 		                        also unseal on the running system
 		  --pcr			Comma seperated list of PCRs to enroll
@@ -6964,7 +6964,8 @@ generate_tpm2_predictions_pcrlock()
 	fi
 }
 
-# Whether the password in the variable named $2 opens the device $1
+# Whether the password in the variable named $2 opens the device $1, or
+# only its key slot $3
 valid_password()
 {
 	local -; set +x
@@ -6974,7 +6975,7 @@ valid_password()
 	[ -n "$vp_pw" ] || return 1
 	# Without --disable-external-tokens, an enrolled TPM2 or FIDO2
 	# token opens the device, and any password looks valid
-	cryptsetup luksOpen --test-passphrase --disable-external-tokens "$vp_dev" <<<"$vp_pw" &> /dev/null
+	cryptsetup luksOpen --test-passphrase --disable-external-tokens ${3:+--key-slot "$3"} "$vp_dev" <<<"$vp_pw" &> /dev/null
 }
 
 # Find a password that opens the device.  Store it in $device_pw (empty
@@ -7992,7 +7993,7 @@ require_unlock()
 	[ -z "${device_pw:+set}" ] || return 0
 
 	# Do not unlock with a TPM2 slot when enrolling TPM2
-	if [[ "$arg_method" != tpm2* ]] && can_unlock "$dev" "tpm2"; then
+	if [[ "$arg_method" != tpm2 && "$arg_method" != tpm2+* ]] && can_unlock "$dev" "tpm2"; then
 		info "Unlocking using TPM2"
 		unlock_method="--unlock-tpm2-device=auto"
 	# Same for FIDO2.  systemd-cryptenroll cannot find two FIDO2 tokens
@@ -8453,6 +8454,54 @@ enroll_recovery_key()
 	fi
 }
 
+# Marks the TPM2 recovery slot, so systemd-cryptenroll does not take it
+# for a password.  Its secret is the base64 of 32 bytes, as in a TPM2 token
+tpm2_recovery_token=sdbootutil-tpm2-recovery
+
+# The slots of "$1" that a token of type "$2" lists, comma separated
+token_slots()
+{
+	luks_header "$1" | jq -r --arg t "$2" '[.tokens[]? | select(.type == $t) | .keyslots[]] | unique | join(",")'
+}
+
+enroll_tpm2_recovery()
+{
+	local dev="$1"
+
+	info "Enrolling with TPM2 recovery: $dev"
+
+	local extra_args=()
+	enroll_unlock_args "$dev" || return 1
+
+	# See "Secrets and --start-trace-code"
+	local -; set +x
+
+	local old_slots before slot record secret
+	old_slots="$(token_slots "$dev" "$tpm2_recovery_token")"
+	before="$(luks_header "$dev" | jq -c '.keyslots | keys')"
+	# shellcheck disable=SC2034  # passed by name
+	secret="$(head -c 32 /dev/urandom | base64 -w0)"
+	run_with_secret NEWPASSWORD secret systemd-cryptenroll --password "${extra_args[@]}" "$dev" < /dev/null || return 1
+	slot="$(luks_header "$dev" | jq -r --argjson b "$before" '.keyslots | keys - $b | .[0] // empty')"
+	[ -n "$slot" ] || { warn "systemd-cryptenroll added no slot to $dev"; return 1; }
+
+	# Without escrow nobody can open the slot, so it goes again
+	if ! jq -cn --arg s "$slot" --arg t "$tpm2_recovery_token" '{type: $t, keyslots: [$s]}' | \
+			cryptsetup token import "$dev" > /dev/null || \
+	   ! valid_password "$dev" secret "$slot" || \
+	   ! record="$(escrow_record tpm2-recovery secret "$(jq -n --arg u "$(cryptsetup luksUUID "$dev")" --argjson s "$slot" '{"luks-uuid": $u, keyslot: $s}')")"; then
+		systemd-cryptenroll --wipe-slot="$slot" "$dev" &> /dev/null || :
+		warn "Cannot escrow the TPM2 recovery slot of $dev, so it is removed again"
+		return 1
+	fi
+	escrow_upload "$record"
+
+	[ -z "$old_slots" ] || systemd-cryptenroll --wipe-slot="$old_slots" "$dev" &> /dev/null || {
+		warn "Cannot remove the old TPM2 recovery slots of $dev"
+		return 1
+	}
+}
+
 # The PIN or the password, if the method takes one, is in the variable
 # named $2
 enroll_device()
@@ -8477,6 +8526,10 @@ enroll_device()
 			enroll_recovery_key "$dev"
 			;;
 
+		"tpm2-recovery")
+			enroll_tpm2_recovery "$dev"
+			;;
+
 		*)
 			local msg
 			if [ -n "$arg_method" ]; then
@@ -8484,7 +8537,7 @@ enroll_device()
 			else
 				msg="Missing value for parameter --method="
 			fi
-			err "$msg\nValid methods: tpm2,tpm2+pin,tpm2+fido2,tpm2+pin+fido2,fido2,password,recovery-key"
+			err "$msg\nValid methods: tpm2,tpm2+pin,tpm2+fido2,tpm2+pin+fido2,fido2,password,recovery-key,tpm2-recovery"
 			;;
 	esac
 }
@@ -8587,6 +8640,17 @@ enroll()
 		"recovery-key")
 			# Check the escrow certificates before any key is made
 			! escrow_enabled || info "The recovery keys are escrowed, and not shown"
+			;;
+
+		"tpm2-recovery")
+			# A new TPM2 opens the slot only in the initrd of a UKI, with
+			# Secure Boot (PCR 7), and through the TPM2 option of crypttab
+			escrow_enabled || err "The TPM2 recovery slot needs an escrow certificate: see 'Escrow' in sdbootutil(8)"
+			uki_selected || err "The TPM2 recovery slot needs the UKIs: see 'Unified kernel images' in sdbootutil(8)"
+			is_secure_boot || err "The TPM2 recovery slot needs Secure Boot"
+			for dev in "${tracked_devices[@]}"; do
+				have_slot "$dev" "tpm2(-fido2)?" || err "$dev has no TPM2 slot: run 'sdbootutil enroll --method tpm2' first"
+			done
 			;;
 	esac
 
@@ -8723,6 +8787,10 @@ unenroll_device()
 	case "$arg_method" in
 		"tpm2"|"tpm2+pin"|"tpm2+fido2"|"tpm2+pin+fido2") kind="$(tpm2_slot_kinds)" ;;
 		"fido2"|"password") kind="$arg_method" ;;
+		"tpm2-recovery")
+			kind="$(token_slots "$dev" "$tpm2_recovery_token")"
+			[ -n "$kind" ] || return 0
+			;;
 		"recovery-key")
 			kind=recovery
 			# The recovery key and the NVIndex PIN can be the same secret.  Only the
@@ -8796,7 +8864,7 @@ unenroll()
 
 	# An unenroll can be partial.  The devices share one NVIndex, so the
 	# policy goes only when no device has a TPM2 slot
-	if [[ "$arg_method" == tpm2* ]]; then
+	if [[ "$arg_method" == tpm2* ]] && [ "$arg_method" != tpm2-recovery ]; then
 		local unenroll_all=1
 		tracked_devices=()
 		detect_tracked_devices
