@@ -509,24 +509,33 @@ t_tpm2_recovery_pcr7()
 	return 0
 }
 
-# The PCR 7 record is escrowed when it changes, and always on request
+# The PCR 7 record, and the PCR 11 key of local UKIs, are escrowed when they change, and always on request
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
-t_escrow_tpm2_recovery_pcr7()
+t_escrow_tpm2_recovery_records()
 {
 	load
-	local tpm2_recovery_pcr7_sent="$workdir/pcr7-sent" value=one
-	rm -f "$tpm2_recovery_pcr7_sent"
+	local tpm2_recovery_pcr7_sent="$workdir/pcr7-sent" tpm2_recovery_pcr11_sent="$workdir/pcr11-sent" value=one UKI=yes
+	rm -f "$tpm2_recovery_pcr7_sent" "$tpm2_recovery_pcr11_sent"
 	: > "$workdir/sent"
+	echo -n key-a > "$workdir/pcr11.pem"
 	tpm2_recovery_pcr7() { echo "$value"; }
-	escrow_record() { local -n v="$2"; echo "$v" >> "$workdir/sent"; echo record; }
+	uki_pcr_public_key() { echo "$workdir/pcr11.pem"; }
+	escrow_record() { local -n v="$2"; echo "$1:$v" >> "$workdir/sent"; echo record; }
 	escrow_upload() { :; }
 
-	escrow_tpm2_recovery_pcr7
-	escrow_tpm2_recovery_pcr7
+	escrow_tpm2_recovery_records
+	escrow_tpm2_recovery_records
 	value=two
-	escrow_tpm2_recovery_pcr7
-	escrow_tpm2_recovery_pcr7 always
-	is "sent" "one two two" "$(paste -sd ' ' "$workdir/sent")"
+	escrow_tpm2_recovery_records
+	escrow_tpm2_recovery_records always
+	is "PCR 7 only" "tpm2-recovery-pcr7:one tpm2-recovery-pcr7:two tpm2-recovery-pcr7:two" "$(paste -sd ' ' "$workdir/sent")"
+
+	: > "$workdir/sent"
+	UKI=local
+	escrow_tpm2_recovery_records
+	echo -n key-b > "$workdir/pcr11.pem"
+	escrow_tpm2_recovery_records
+	is "local PCR 11 key" "tpm2-recovery-pcr11:$(echo -n key-a | base64 -w0) tpm2-recovery-pcr11:$(echo -n key-b | base64 -w0)" "$(paste -sd ' ' "$workdir/sent")"
 	return 0
 }
 
@@ -6163,7 +6172,7 @@ done <<-'EOF'
 	t_etr_escrow                the TPM2 recovery slot opens with an escrowed secret, is replaced, and unenrolls
 	t_etr_escrow_fails          a TPM2 recovery slot that cannot be escrowed is removed again
 	t_tpm2_recovery_pcr7        the PCR 7 record has the authority events, the OS separator and MOK, only with Secure Boot
-	t_escrow_tpm2_recovery_pcr7 the PCR 7 record is escrowed when it changes, and always on request
+	t_escrow_tpm2_recovery_records  the PCR 7 record, and the PCR 11 key of local UKIs, are escrowed when they change
 	t_tpm2_recovery_request     the request has the devices, the SRK and the PCR 7 firmware part, and needs Secure Boot
 	t_tpm2_recovery_restore     the restore adds marked tokens to the recovery slot only, and asks MOK for the missing certificates
 	t_finish_tpm2_recovery      the recovery token is no pcr-oracle slot and can be removed; the finish cleans up

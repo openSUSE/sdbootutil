@@ -8575,6 +8575,9 @@ enroll_tpm2_recovery()
 # The escrow predicts PCR 7 of a new board from its firmware events and
 # this record: the part that a board change keeps
 tpm2_recovery_pcr7_sent=/var/lib/sdbootutil/tpm2-recovery-pcr7
+# The escrow knows the PCR 11 key of the distribution.  A local one is
+# escrowed
+tpm2_recovery_pcr11_sent=/var/lib/sdbootutil/tpm2-recovery-pcr11
 # Left by tpm2-recovery-initrd when it added the temporary slots
 tpm2_recovery_flag=/run/sdbootutil/tpm2-recovery
 
@@ -8597,19 +8600,31 @@ tpm2_recovery_pcr7()
 		 mok: $mok}' <<<"$cel"
 }
 
-# Escrow the PCR 7 record when it changed since the last one, or always
-# with "$1"
-escrow_tpm2_recovery_pcr7()
+# Escrow the PCR 7 record and the local PCR 11 key, when they changed
+# since the last time, or always with "$1"
+# shellcheck disable=SC2034  # pcr7 and pcr11 are passed by name
+escrow_tpm2_recovery_records()
 {
-	local pcr7 sum record
-	pcr7="$(tpm2_recovery_pcr7)" || return 0
-	sum="$(sha256sum <<<"$pcr7" | cut -d' ' -f1)"
-	[ -n "${1:-}" ] || [ "$sum" != "$(cat "$tpm2_recovery_pcr7_sent" 2> /dev/null)" ] || return 0
-	record="$(escrow_record tpm2-recovery-pcr7 pcr7 '{}')" || {
+	local pcr7 pcr11 key
+	! pcr7="$(tpm2_recovery_pcr7)" || escrow_changed tpm2-recovery-pcr7 pcr7 "$tpm2_recovery_pcr7_sent" "${1:-}" || \
 		warn "Cannot escrow the PCR 7 record of the TPM2 recovery slots"
-		return 1
-	}
-	echo "$sum" > "$tpm2_recovery_pcr7_sent"
+	# The escrow seals for the UKIs signed with this key.  The ESP has a
+	# copy, but anybody can write the ESP
+	[ "$UKI" = "local" ] && key="$(uki_pcr_public_key)" || return 0
+	pcr11="$(base64 -w0 < "$key")"
+	escrow_changed tpm2-recovery-pcr11 pcr11 "$tpm2_recovery_pcr11_sent" "${1:-}" || \
+		warn "Cannot escrow the PCR 11 key of the TPM2 recovery slots"
+}
+
+# Escrow the record of type $1 with the value in the variable named $2,
+# when it changed since the last one ($3 has its hash), or always with $4
+escrow_changed()
+{
+	local sum record
+	sum="$(sha256sum <<<"${!2}" | cut -d' ' -f1)"
+	[ -n "${4:-}" ] || [ "$sum" != "$(cat "$3" 2> /dev/null)" ] || return 0
+	record="$(escrow_record "$1" "$2" '{}')" || return 1
+	echo "$sum" > "$3"
 	escrow_upload "$record"
 }
 
@@ -8976,7 +8991,8 @@ enroll()
 	[ -z "$failed" ] || err "Failed to enroll ($arg_method): $failed"
 
 	if [ "$arg_method" = "tpm2-recovery" ]; then
-		escrow_tpm2_recovery_pcr7 always
+		# It warns, and update-predictions sends them again
+		escrow_tpm2_recovery_records always || :
 		finish_tpm2_recovery
 		# It enrolls the new TPM2 after a recovery
 		systemctl --quiet enable sdbootutil-tpm2-recovery.service 2> /dev/null || :
@@ -10613,7 +10629,8 @@ case "$1" in
 		unenroll ;;
 	update-predictions)
 		escrow_upload_pending
-		! have_tpm2_recovery || escrow_tpm2_recovery_pcr7
+		# It warns, and the next update-predictions sends them again
+		! have_tpm2_recovery || escrow_tpm2_recovery_records || :
 		update_predictions=1 ;;
 	sync-pcrlock-policy)
 		sync_pcrlock_policy ;;

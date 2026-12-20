@@ -375,6 +375,9 @@ the others.  With escrow certificates:
 * The recovery PIN of the TPM2 policy, when sdbootutil makes it, is
   escrowed and not shown.  If it cannot be escrowed, it is shown.  A
   recovery PIN that you give is not escrowed.
+* *enroll --method tpm2-recovery* escrows the secret of each TPM2
+  recovery slot, the PCR 7 record, and with *UKI=local* the PCR 11 key
+  (see *TPM2 recovery*).
 
 Each escrowed secret is a record in _/var/lib/sdbootutil/escrow/_: a
 JSON file with the machine and the device in clear, and the secret in
