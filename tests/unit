@@ -520,6 +520,38 @@ t_escrow_tpm2_recovery_pcr7()
 	return 0
 }
 
+# The request has the devices, the SRK and the PCR 7 events up to the separator, and needs Secure Boot
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_tpm2_recovery_request()
+{
+	load
+	local tmpdir="$workdir/tmp" arg_output="$workdir/request.json" out sb=1
+	mkdir -p "$tmpdir"
+	rm -f "$arg_output"
+	is_secure_boot() { [ -n "$sb" ]; }
+	have_tpm2() { :; }
+	tpm2_recovery_slots() { echo '[{"luks-uuid":"u1","keyslot":2}]'; }
+	systemd-analyze() { echo -n srk-public; }
+	pcrlock() {
+		cat <<-'EOF'
+		[{"pcr": 7, "digests": [{"hashAlg": "sha256", "digest": "aa"}], "content": {"event_type": "EV_EFI_VARIABLE_DRIVER_CONFIG", "event_data": "01"}},
+		 {"pcr": 4, "digests": [{"hashAlg": "sha256", "digest": "cc"}], "content": {"event_type": "EV_SEPARATOR", "event_data": "00"}},
+		 {"pcr": 7, "digests": [{"hashAlg": "sha256", "digest": "bb"}], "content": {"event_type": "EV_SEPARATOR", "event_data": "00"}},
+		 {"pcr": 7, "digests": [{"hashAlg": "sha256", "digest": "dd"}], "content": {"event_type": "EV_EFI_VARIABLE_AUTHORITY", "event_data": "03"}}]
+		EOF
+	}
+
+	out="$(tpm2_recovery_request 2>&1)" || fail "the request failed: $out"
+	is "type" "tpm2-recovery-request" "$(jq -r .type "$arg_output")"
+	is "devices" '[{"luks-uuid":"u1","keyslot":2}]' "$(jq -c .devices "$arg_output")"
+	is "srk" "srk-public" "$(jq -r '."srk-public"' "$arg_output" | base64 -d)"
+	is "firmware part" "aa:01 bb:00" "$(jq -r '[."pcr7-firmware"[] | "\(.digest):\(.data)"] | join(" ")' "$arg_output")"
+	sb=
+	out="$(tpm2_recovery_request 2>&1)" && fail "a request without Secure Boot"
+	says "no Secure Boot" "$out" "needs Secure Boot"
+	return 0
+}
+
 # `status_escrow` reports the certificates and warns about keys not safely escrowed
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_status_escrow()
@@ -6009,6 +6041,7 @@ done <<-'EOF'
 	t_etr_escrow_fails          a TPM2 recovery slot that cannot be escrowed is removed again
 	t_tpm2_recovery_pcr7        the PCR 7 record has the authority events, the OS separator and MOK, only with Secure Boot
 	t_escrow_tpm2_recovery_pcr7 the PCR 7 record is escrowed when it changes, and always on request
+	t_tpm2_recovery_request     the request has the devices, the SRK and the PCR 7 firmware part, and needs Secure Boot
 	t_status_escrow             status_escrow reports the escrow and warns about what is missing
 	t_recovery_key_escrowed     recovery_key_escrowed finds the escrow record of the LUKS2 UUID
 	t_erk_recovery_pin_env      enroll_recovery_key enrolls the presented recovery PIN as the key

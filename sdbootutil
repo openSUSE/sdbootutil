@@ -83,6 +83,7 @@ arg_strict=
 arg_disable_predictions=
 arg_full=
 arg_repair=
+arg_output=
 have_snapshots=
 in_buildroot=
 # The snapshot of "/", not always the one of /usr (see detect_applied_snapshot)
@@ -238,6 +239,7 @@ helpandquit()
 		  --pcr			Comma seperated list of PCRs to enroll
 		                        (the ones that cannot be predicted are dropped,
 		                        unless --strict is used)
+		  --output		File for the request of tpm2-recovery-request
 		  --devices		Comma separated list of devices to enroll or unenroll
 		                        (by default all (not ignored) devices are [un]enrolled)
 		  --rootfs		During bootloader installation, select the kind of 'root'
@@ -386,6 +388,10 @@ helpandquit()
 
 		update-predictions
 		           Update TPM2 predictions
+
+		tpm2-recovery-request
+		           On a new TPM2, ask the escrow to seal the TPM2 recovery
+		           slots for it (from a rescue system)
 
 		sync-pcrlock-policy
 		           Publish a policy made by the systemd-pcrlock service
@@ -8551,6 +8557,63 @@ have_tpm2_recovery()
 	return 1
 }
 
+# The LUKS2 devices with a TPM2 recovery slot, read from the disks: a
+# rescue system does not have their crypttab.  JSON: luks-uuid and keyslot
+tpm2_recovery_slots()
+{
+	local dev fstype slot
+	while read -r dev fstype; do
+		[ "$fstype" = crypto_LUKS ] || continue
+		cryptsetup isLuks --type luks2 "$dev" || continue
+		slot="$(token_slots "$dev" "$tpm2_recovery_token")"
+		[ -n "$slot" ] || continue
+		jq -n --arg u "$(cryptsetup luksUUID "$dev")" --argjson s "${slot%%,*}" '{"luks-uuid": $u, keyslot: $s}'
+	done < <(lsblk --noheadings --list -o PATH,FSTYPE) | jq -sc .
+}
+
+# On a new TPM2, from a rescue system: what the escrow needs to seal the
+# TPM2 recovery slots for it.  It has the SRK of the TPM2 (the escrow
+# seals for this key), and the part of PCR 7 that depends on the board.
+# Nothing in it is secret
+tpm2_recovery_request()
+{
+	is_secure_boot || err "The request needs Secure Boot: turn it on in the firmware first"
+	have_tpm2 || err "No TPM2 found"
+	[ -n "$arg_output" ] || [ -x "$escrow_hook" ] || err "No escrow hook: write the request with --output FILE"
+
+	local devices srk cel request="$tmpdir/request.json" receipt
+	devices="$(tpm2_recovery_slots)"
+	[ "$devices" != "[]" ] || err "No device has a TPM2 recovery slot"
+	# A rescue system may not have the SRK yet, so systemd-tpm2-setup
+	# makes it.  A TPM2 always makes the same SRK, so the installed
+	# system finds the same one
+	srk="$(systemd-analyze srk 2> /dev/null | base64 -w0)"
+	if [ -z "$srk" ]; then
+		SYSTEMD_LOG_LEVEL=warning /usr/lib/systemd/systemd-tpm2-setup --early=no > /dev/null || err "Cannot make the SRK of the TPM2"
+		srk="$(systemd-analyze srk | base64 -w0)"
+		[ -n "$srk" ] || err "Cannot read the SRK of the TPM2"
+	fi
+	cel="$(pcrlock cel --json=short)" || err "Cannot read the measurement log"
+
+	jq --arg id "$(tr -d - < /proc/sys/kernel/random/uuid)" --arg created "$(date -u +%FT%TZ)" \
+	   --argjson devices "$devices" --arg srk "$srk" '
+		[.[] | select(.pcr == 7)] as $e |
+		($e | map(.content.event_type? == "EV_SEPARATOR") | index(true)) as $s |
+		{version: 1, id: $id, type: "tpm2-recovery-request", created: $created,
+		 devices: $devices, "srk-public": $srk,
+		 "pcr7-firmware": [$e[0:$s + 1][] | {type: .content.event_type,
+		                                    digest: (.digests[] | select(.hashAlg == "sha256") | .digest),
+		                                    data: .content.event_data}]}' <<< "$cel" > "$request" || err "Cannot write the request"
+
+	if [ -n "$arg_output" ]; then
+		cp "$request" "$arg_output" || err "Cannot write $arg_output"
+		echo "Request written to $arg_output: give it to the escrow service"
+	else
+		receipt="$(timeout 120 "$escrow_hook" "$request")" || err "The escrow hook failed"
+		echo "Request sent to the escrow service, receipt $receipt"
+	fi
+}
+
 # The PIN or the password, if the method takes one, is in the variable
 # named $2
 enroll_device()
@@ -10012,6 +10075,7 @@ define_commands() {
 		[enroll]=""
 		[unenroll]=""
 		[update-predictions]=""
+		[tpm2-recovery-request]=""
 		[sync-pcrlock-policy]=""
 		[sync-mok]=""
 		[install-mok]=""
@@ -10064,6 +10128,7 @@ define_options() {
 		[disable-predictions]=""
 		[full]=""
 		[repair]=""
+		[output]="_file"
 	)
 	opts_long=""
 	for opt in "${!options_with_arg[@]}"; do
@@ -10144,6 +10209,7 @@ while true ; do
 		--disable-predictions) arg_disable_predictions=1; shift ;;
 		--full) arg_full=1; shift ;;
 		--repair) arg_repair=1; shift ;;
+		--output) arg_output="$2"; shift 2 ;;
 		--) shift ; break ;;
 		*) echo "Internal error!" ; exit 1 ;;
 	esac
@@ -10179,6 +10245,12 @@ eval_bootctl
 case "$1" in
 	is-installed|needs-update|list-*|status|show-entry|is-bootable|get-*|print-loader-path|bootloader) ;;
 	*) take_lock ;;
+esac
+
+# A rescue system on the new board runs these.  It has no ESP or boot
+# loader of its own
+case "$1" in
+	tpm2-recovery-request) tpm2_recovery_request; exit 0 ;;
 esac
 
 root_subvol=""
