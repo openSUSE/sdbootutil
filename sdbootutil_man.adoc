@@ -414,6 +414,121 @@ check, *install-mok*, *update-mok* and *remove-mok* print a one-time
 password.  Other commands, like a kernel update, do not ask MOK then:
 run *install-mok*.  MokManager uses a US keyboard.
 
+== TPM2 recovery
+
+A TPM2 slot opens only with the TPM2 that made it.  After a new
+motherboard, or a cleared TPM2, the devices ask for the password.  The
+TPM2 recovery slot lets the new TPM2 open them again, with the help of
+the escrow service.  Nobody types or sees a secret.
+
+It needs escrow certificates (see *Escrow*), the UKIs (see *Unified
+kernel images*), Secure Boot, and a TPM2 slot.
+
+=== The idea
+
+A TPM2 slot has two parts.  The key slot opens the device with a
+random secret.  The TPM2 token keeps that secret, sealed by the TPM2:
+only this TPM2 can unseal it, and only for the boot it was sealed for.
+*enroll --method tpm2* makes both parts at once.
+
+*enroll --method tpm2-recovery* makes only the key slot.  Its secret
+goes to the escrow service.  No TPM2 is used, and nothing on the
+machine can open the slot.
+
+After a new TPM2, the escrow service makes the token.  It seals the
+secret for the new TPM2, without the TPM2: it needs only the public key
+of the TPM2.  The token opens the slot only:
+
+* with the new TPM2, and no other one;
+* with Secure Boot on, with the keys of the new board and the shim and
+  certificates of the machine (PCR 7);
+* in the initrd of one of your UKIs (the signed PCR 11).
+
+So a rescue system, a shell, or a UKI with Secure Boot off cannot use
+it.
+
+The escrow service predicts PCR 7 from two parts.  The Secure Boot keys
+come from the new board.  The rest (shim, SBAT, the MOK certificates)
+comes from the machine: the PCR 7 record.
+
+For PCR 11, the escrow service needs the public key that signs the
+policy of the UKIs.  It knows the key of the distribution.  With
+*UKI=local*, the key of the machine is escrowed: the PCR 11 key.
+*update-predictions* escrows both records again when they change.
+
+=== Recovery after a new TPM2
+
+On the new board, with Secure Boot on:
+
+. Boot a rescue system with sdbootutil.  Run *sdbootutil
+  tpm2-recovery-request*.  With *--output* _FILE_ the request goes to a
+  file, for an offline escrow service.
+. The escrow service makes the tokens for this TPM2, and sends a file.
+. Run *sdbootutil tpm2-recovery-restore --token* _FILE_.  The tokens
+  are added to the recovery slots.  The MOK list of a new board is
+  empty, so the MOK certificates of the installed system are imported.
+. Reboot.  Confirm the certificates in MokManager (see *Secure Boot
+  commands*).
+. The installed system boots.  Its UKI opens the devices with the
+  tokens.
+
+The rest happens by itself:
+
+. The tokens open only in the initrd.  So, still in the initrd, a
+  temporary slot with a random key is added.  The key stays in the
+  keyring of root, in memory, for 10 minutes.  The devices opened after
+  the initrd use it too.
+. In the running system, *sdbootutil-tpm2-recovery.service* uses the
+  key.  It enrolls the new TPM2 (*enroll --method tpm2*), and removes
+  the slots of the old one.  Then it gives the recovery slot a new
+  secret, and escrows it (*enroll --method tpm2-recovery*).
+. Last, it removes the temporary slots and the key.
+
+Nobody can type a PIN in a boot service.  So when the slot of the old
+TPM2 had a PIN or a FIDO2 key, the service stops, and each boot opens
+the devices through the recovery.  Enroll the method again, then the
+recovery slot: *enroll --method tpm2+pin* (or *tpm2+fido2*), then
+*enroll --method tpm2-recovery*.
+
+*status* warns while a recovery is not finished.  If the service
+fails, the temporary slot stays, but its key is gone after 10 minutes.
+Then open the devices with the password, and run *enroll --method tpm2*
+and *enroll --method tpm2-recovery*.
+
+=== The old board
+
+A copy of a disk made before the recovery still has the old TPM2 slot,
+and the old TPM2 can open it.  So clear the TPM2 of the old board: in
+the firmware setup ("Clear TPM"), or from Linux with *tpm2_clear -c l*.
+Some firmware refuses a clear from Linux.  Then ask the firmware with
+*echo 5 > /sys/class/tpm/tpm0/ppi/request*, and reboot.
+
+=== What the escrow service does
+
+The request is JSON.  *devices* has the LUKS2 UUID and the key slot of
+each recovery slot.  *srk-public* is the SRK of the new TPM2 (a
+TPM2B_PUBLIC, in base64).  *pcr7-firmware* has the PCR 7 events of the
+board, up to its separator: the event type, the SHA256 digest and the
+data.
+
+For each device, the escrow service:
+
+. reads the secret from the *tpm2-recovery* record of the device, the
+  newest *tpm2-recovery-pcr7* record of the machine, and with local UKIs
+  the newest *tpm2-recovery-pcr11* record (a PEM public key, in base64);
+. predicts PCR 7: the events of the board, then the *authority* events
+  of the record, then the *os-separator* event when the record has it;
+. seals the secret for the SRK, as *systemd-cryptenroll* does, with the
+  policy: PCR 11 signed with the PCR 11 key for the policy reference
+  *initrd*, and PCR 7.
+
+It answers with JSON: *type* "tpm2-recovery-token", *devices* (the
+LUKS2 UUID and the *systemd-tpm2* token of each device), and *mok* (the
+MOK certificates of the record).
+
+The escrow service holds a secret that opens the device, with a copy of
+its LUKS2 header.
+
 == Configuration
 
 _/etc/sysconfig/bootloader_::
@@ -852,7 +967,8 @@ sdbootutil enroll --method tpm2 --ask-recovery-pin
 ----
 
 The slots and the policy of the old TPM2 are removed.  The other slots
-stay.
+stay.  With a TPM2 recovery slot, no password is needed (see *TPM2
+recovery*).
 
 === Enroll the certificate of the self-signed UKIs
 
