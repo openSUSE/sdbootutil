@@ -498,6 +498,21 @@ t_uki()
 	! unseals "$loop" "$sig" || fail "the TPM2 opens the anchor after it was measured"
 }
 
+# A new TPM2 (board replaced): enroll again opens the device, and the slot of the old TPM2 goes
+t_tpm_swap()
+{
+	reset
+	start_tpm
+	PW=linux RECOVERY_PIN=1234 sdb enroll --method tpm2 --devices "$loop" || \
+		{ fail "enroll failed: $(tail -n 5 "$workdir/out")"; return; }
+	start_tpm
+	PW=linux RECOVERY_PIN=1234 sdb enroll --method tpm2 --devices "$loop" || \
+		{ fail "enroll with the new TPM2 failed: $(tail -n 5 "$workdir/out")"; return; }
+	unseals || fail "the new TPM2 does not open the device: $(tail -n 2 "$workdir/attach")"
+	[ "$(cryptsetup luksDump --dump-json-metadata "$loop" | jq '[.tokens[] | select(.type == "systemd-tpm2")] | length')" = 1 ] || \
+		fail "more than one TPM2 slot"
+}
+
 # TPM2 and FIDO2 in one slot (systemd 263); needs a key, SWTPM_TEST_FIDO2_PIN if it has a PIN
 t_tpm2_fido2()
 {
@@ -515,7 +530,7 @@ t_tpm2_fido2()
 }
 
 setup
-[ "$#" -gt 0 ] || set -- t_enroll t_update t_deadlock t_pcr15 t_uki t_tpm2_fido2
+[ "$#" -gt 0 ] || set -- t_enroll t_update t_deadlock t_pcr15 t_uki t_tpm_swap t_tpm2_fido2
 for case in "$@"; do
 	case_failed=0 case_skipped=
 	cases=$((cases + 1))
