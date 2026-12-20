@@ -179,7 +179,15 @@ A FIDO2 key alone.  It asks for its PIN, if it has one.
 *password*, *recovery-key*::
 A password, or a recovery key made by systemd.
 
-A TPM2 method replaces the slots of the other TPM2 methods.
+*tpm2-recovery*::
+A slot for when the TPM2 is replaced.  Its secret goes only to the
+escrow service, and enrolling it needs no TPM2.  After a new TPM2, the
+escrow service seals the secret for that TPM2, and the slot opens again
+during the boot.  It needs escrow certificates (see *Escrow*), the UKIs,
+Secure Boot, and a TPM2 slot.
+
+A TPM2 method replaces the slots of the other TPM2 methods.  It does
+not touch the TPM2 recovery slot.
 
 == Secure Boot commands
 
@@ -277,7 +285,7 @@ a bug report.  With *--full*, show every detail.
 *--secure-boot*:: With *install*, install shim too.
 *--only-default*:: List only the default entry.
 *--default-snapshot*:: Use the default snapshot, not the running one.
-*--method* _METHOD_:: The way to open the disks: *tpm2*, *tpm2+pin*, *tpm2+fido2*, *tpm2+pin+fido2*, *fido2*, *password* or *recovery-key*.  See *Methods*.
+*--method* _METHOD_:: The way to open the disks: *tpm2*, *tpm2+pin*, *tpm2+fido2*, *tpm2+pin+fido2*, *fido2*, *password*, *recovery-key* or *tpm2-recovery*.  See *Methods*.
 *--devices* _DEVICES_:: Comma separated list of devices to enroll or unenroll.
 *--pcr* _PCRS_:: Comma separated list of PCRs for the pcrlock policy, instead of *FDE_SEAL_PCR_LIST*.  PCRs that cannot be predicted are left out, and PCR 11 and PCR 15 in some cases (see *Change the PCRs of the policy*).
 *--strict*:: Use all the PCRs of *--pcr*, or nothing.
