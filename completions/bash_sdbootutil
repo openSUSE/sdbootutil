@@ -51,7 +51,7 @@ _method()
 {
 	declare -ga result
 	result=()
-	for i in "tpm2" "tpm2+pin" "tpm2+fido2" "tpm2+pin+fido2" "fido2" "password" "recovery-key"; do
+	for i in "tpm2" "tpm2+pin" "tpm2+fido2" "tpm2+pin+fido2" "fido2" "password" "recovery-key" "tpm2-recovery"; do
 		result+=("$i")
 	done
 }

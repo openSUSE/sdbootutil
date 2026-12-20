@@ -413,6 +413,61 @@ t_erk_escrow_fails()
 	return 0
 }
 
+# The TPM2 recovery slot opens with an escrowed base64 of 32 bytes, is replaced by the next enrollment, and unenrolls
+# shellcheck disable=SC2034  # read by the sourced library
+t_etr_escrow()
+{
+	CURRENT_PW="$BOOTSTRAP" load
+	local escrow_vendor_dir="$workdir/etr-usr" escrow_admin_dir="$workdir/etr-etc" escrow_dir="$workdir/etr-escrow"
+	local escrow_hook="$workdir/etr-no-hook" tmpdir="$workdir/tmp" record secret slot first arg_method
+	mkdir -p "$escrow_vendor_dir" "$tmpdir"
+	openssl req -x509 -newkey rsa:2048 -noenc -keyout "$workdir/etr.key" -out "$escrow_vendor_dir/e.pem" -subj /CN=t -days 1 2> /dev/null
+
+	traced enroll_tpm2_recovery "$dev" > /dev/null 2>&1 || fail "enroll_tpm2_recovery failed"
+
+	record="$(ls "$escrow_dir"/*.json 2> /dev/null | head -n 1)"
+	[ -n "$record" ] || { fail "no escrow record"; return 0; }
+	is "record type" "tpm2-recovery" "$(jq -r .type "$record")"
+	slot="$(jq -r .keyslot "$record")"
+	is "marker token" "$slot" "$(token_slots "$dev" sdbootutil-tpm2-recovery)"
+	is "not a password" "other" "$(systemd-cryptenroll "$dev" | awk -v s="$slot" '$1 == s {print $2}')"
+	secret="$(jq -r .payload "$record" | base64 -d | openssl cms -decrypt -binary -inform DER -recip "$escrow_vendor_dir/e.pem" -inkey "$workdir/etr.key" | jq -r '."tpm2-recovery"')"
+	is "32 bytes" 32 "$(base64 -d <<<"$secret" | wc -c)"
+	opens "$secret" "escrowed secret"
+	not_traced "$secret"
+
+	# The next enrollment replaces the slot
+	first="$secret"
+	rm "$record"
+	enroll_tpm2_recovery "$dev" > /dev/null 2>&1 || fail "the second enrollment failed"
+	record="$(ls "$escrow_dir"/*.json | head -n 1)"
+	is "one slot" "$(jq -r .keyslot "$record")" "$(token_slots "$dev" sdbootutil-tpm2-recovery)"
+	cryptsetup luksOpen --test-passphrase --disable-external-tokens "$dev" <<<"$first" &> /dev/null && fail "the old secret still opens"
+
+	arg_method=tpm2-recovery
+	unenroll_device "$dev" &> /dev/null
+	is "unenrolled" "" "$(token_slots "$dev" sdbootutil-tpm2-recovery)"
+	opens "$BOOTSTRAP" "the password"
+	return 0
+}
+
+# A TPM2 recovery slot that cannot be escrowed is removed again
+# shellcheck disable=SC2034  # read by the sourced library
+t_etr_escrow_fails()
+{
+	CURRENT_PW="$BOOTSTRAP" load
+	local escrow_vendor_dir="$workdir/etr2-usr" escrow_admin_dir="$workdir/etr2-etc" escrow_dir="$workdir/etr2-escrow"
+	local escrow_hook="$workdir/etr-no-hook" tmpdir="$workdir/tmp" before
+	mkdir -p "$tmpdir"
+	before="$(luks_header "$dev" | jq -c '.keyslots | keys')"
+
+	out="$(enroll_tpm2_recovery "$dev" 2>&1)" && fail "succeeded without an escrow certificate"
+	says "output" "$out" "Cannot escrow the TPM2 recovery slot"
+	is "slots" "$before" "$(luks_header "$dev" | jq -c '.keyslots | keys')"
+	is "no token" "" "$(token_slots "$dev" sdbootutil-tpm2-recovery)"
+	return 0
+}
+
 # `status_escrow` reports the certificates and warns about keys not safely escrowed
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_status_escrow()
@@ -5898,6 +5953,8 @@ done <<-'EOF'
 	t_erk_generated             enroll_recovery_key prints the generated key and publishes it
 	t_erk_escrow                with an escrow certificate the key is per device, escrowed, not shown
 	t_erk_escrow_fails          a recovery key that cannot be escrowed is removed again, and the old one stays
+	t_etr_escrow                the TPM2 recovery slot opens with an escrowed secret, is replaced, and unenrolls
+	t_etr_escrow_fails          a TPM2 recovery slot that cannot be escrowed is removed again
 	t_status_escrow             status_escrow reports the escrow and warns about what is missing
 	t_recovery_key_escrowed     recovery_key_escrowed finds the escrow record of the LUKS2 UUID
 	t_erk_recovery_pin_env      enroll_recovery_key enrolls the presented recovery PIN as the key
