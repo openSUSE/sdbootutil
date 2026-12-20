@@ -7030,6 +7030,11 @@ get_device_password()
 			candidates+=("$(keyctl pipe "$keyid")")
 		fi
 	done
+	# The password cache of systemd-cryptsetup, split by NUL.  After a
+	# TPM2 recovery it has the key of the temporary slots
+	if keyid="$(keyctl id %user:cryptsetup 2> /dev/null)"; then
+		mapfile -d '' -t -O "${#candidates[@]}" candidates < <(keyctl pipe "$keyid")
+	fi
 
 	# Each wrong candidate costs one Argon2 per keyslot, so each
 	# value is tried once
@@ -7739,11 +7744,12 @@ check_enrolled()
 }
 
 # Whether "$1" has a TPM2 slot of pcr-oracle: a signed PCR policy
-# without pcrlock.  The slots of the UKIs have both
+# without pcrlock.  The slots of the UKIs have both.  The token of a
+# TPM2 recovery (see tpm2-recovery-restore) is not one
 has_signed_pcr_policy()
 {
 	luks_header "${1:?}" 2> /dev/null | \
-		jq -e "$jq_tpm2_token_defs"'any(.tokens[]?; .type == "systemd-tpm2" and signed and (pcrlock | not))' &> /dev/null
+		jq -e "$jq_tpm2_token_defs"'any(.tokens[]?; .type == "systemd-tpm2" and signed and (pcrlock | not) and (."sdbootutil-recovery" | not))' &> /dev/null
 }
 
 # Whether the slot of kind "$2" of "$1" can authorize a new slot with
@@ -8063,17 +8069,25 @@ enroll_tpm2()
 		warn "Could not find /var/lib/systemd/pcrlock.json"
 	fi
 
-	enroll_unlock_args "$dev" || return 1
-
 	# A slot of another TPM2 never opens here.  cryptenroll keeps it,
 	# and makes no new one, when the policy hash is the same
 	local other_tpm
 	other_tpm="$(foreign_tpm2_slots "$dev")"
+
+	# After a TPM2 recovery the service enrolls "tpm2".  It cannot ask for
+	# a PIN, so a slot that had one, or a FIDO2 key, is left to a person
+	if [ -n "$other_tpm" ] && [ "$arg_method" = tpm2 ] && [ ! -t 0 ] && luks_header "$dev" | jq -e --arg s "$other_tpm" "$jq_tpm2_token_defs"'
+			any(.tokens[]; .type == "systemd-tpm2" and person and any(.keyslots[]; IN(($s | split(","))[])))' > /dev/null; then
+		warn "The slot of the old TPM2 of $dev has a PIN or a FIDO2 key.  Enroll it again with 'sdbootutil enroll --method tpm2+pin' (or tpm2+fido2), then 'sdbootutil enroll --method tpm2-recovery'"
+		return 1
+	fi
+
+	enroll_unlock_args "$dev" || return 1
+
 	if [ -n "$other_tpm" ]; then
 		info "Removing the TPM2 slots $other_tpm of $dev, made for another TPM2"
 		systemd-cryptenroll --wipe-slot="$other_tpm" "$dev" < /dev/null || return 1
 	fi
-
 	local header
 	header="$(luks_header "$dev")"
 
@@ -8112,6 +8126,15 @@ enroll_tpm2()
 			fi
 		fi
 
+		# --wipe-slot=tpm2 would also wipe the TPM2 recovery slot, through
+		# the token of a recovery.  The slot gets a new secret later.  On a
+		# failure the token comes back, or the recovery cannot start again
+		local saved=""
+		if [ "${#wipe[@]}" -gt 0 ]; then
+			saved="$(jq -c '.tokens[] | select(.["sdbootutil-recovery"])' <<< "$header")"
+			remove_recovery_tokens "$dev" || return 1
+		fi
+
 		# Only PCR 15, when bound, is stored in the LUKS2 header.  The
 		# other PCRs are in the pcrlock policy
 		run_with_secret NEWPIN "$pin_name" "${with_fido2_pin[@]}" systemd-cryptenroll \
@@ -8120,7 +8143,14 @@ enroll_tpm2()
 		       "${public_key_args[@]}" \
 		       "${args[@]}" \
 		       --tpm2-pcrlock=/var/lib/systemd/pcrlock.json \
-		       "$dev" || return 1
+		       "$dev" || {
+			local token
+			while read -r token; do
+				[ -z "$token" ] || cryptsetup token import "$dev" <<< "$token" &> /dev/null || \
+					warn "Cannot put back the token of the TPM2 recovery of $dev"
+			done <<< "$saved"
+			return 1
+		}
 		wipe=()
 	done
 	check_enrolled "$dev" "$kind" "$header" || return 1
@@ -8479,6 +8509,31 @@ token_slots()
 	luks_header "$1" | jq -r --arg t "$2" '[.tokens[]? | select(.type == $t) | .keyslots[]] | unique | join(",")'
 }
 
+# Remove the tokens that tpm2-recovery-restore added
+remove_recovery_tokens()
+{
+	local id
+	for id in $(luks_header "$1" | jq -r '.tokens | to_entries[] | select(.value["sdbootutil-recovery"]) | .key'); do
+		cryptsetup token remove --token-id "$id" "$1" || return 1
+	done
+}
+
+# After a TPM2 recovery: remove the temporary slots of the initrd, and
+# their key (see tpm2-recovery-initrd)
+finish_tpm2_recovery()
+{
+	local dev slots keyid
+	for dev in "${tracked_devices[@]}"; do
+		slots="$(token_slots "$dev" sdbootutil-temp)"
+		[ -z "$slots" ] || systemd-cryptenroll --wipe-slot="$slots" "$dev" < /dev/null &> /dev/null || \
+			warn "Cannot remove the temporary slots $slots of $dev"
+	done
+	[ -e "$tpm2_recovery_flag" ] || return 0
+	! keyid="$(keyctl id %user:cryptsetup 2> /dev/null)" || keyctl unlink "$keyid" @u > /dev/null || :
+	rm -f "$tpm2_recovery_flag"
+	info "The TPM2 recovery is finished"
+}
+
 enroll_tpm2_recovery()
 {
 	local dev="$1"
@@ -8520,6 +8575,8 @@ enroll_tpm2_recovery()
 # The escrow predicts PCR 7 of a new board from its firmware events and
 # this record: the part that a board change keeps
 tpm2_recovery_pcr7_sent=/var/lib/sdbootutil/tpm2-recovery-pcr7
+# Left by tpm2-recovery-initrd when it added the temporary slots
+tpm2_recovery_flag=/run/sdbootutil/tpm2-recovery
 
 # Print the PCR 7 record (JSON).  Fails outside a boot of a UKI with
 # Secure Boot, which is what the recovery boots
@@ -8631,9 +8688,9 @@ tpm2_recovery_restore()
 	[ -n "$arg_token" ] || err "No file from the escrow service: use --token FILE"
 	jq -e '.type == "tpm2-recovery-token"' "$arg_token" > /dev/null 2>&1 || err "$arg_token is not a token of the escrow service"
 
-	local uuid token dev slot id ders=() i=0 imported=0
+	local uuid token dev slot der ders=()
 	# Check every device before any change
-	declare -A dev_of
+	local -A dev_of token_of
 	while read -r uuid token; do
 		if ! dev="$(blkid -U "$uuid")"; then
 			warn "The device $uuid is not here, so it is left out"
@@ -8642,29 +8699,28 @@ tpm2_recovery_restore()
 		slot="$(jq -r '.keyslots[0]' <<< "$token")"
 		[[ ",$(token_slots "$dev" "$tpm2_recovery_token")," == *",$slot,"* ]] || \
 			err "The slot $slot of $dev is not its TPM2 recovery slot"
-		dev_of["$uuid"]="$dev"
+		dev_of["$uuid"]="$dev" token_of["$uuid"]="$token"
 	done < <(jq -r '.devices[] | "\(.["luks-uuid"]) \(.token | tojson)"' "$arg_token")
 	[ "${#dev_of[@]}" -gt 0 ] || err "No device of $arg_token is here"
 
-	while read -r uuid token; do
-		dev="${dev_of[$uuid]:-}"
-		[ -n "$dev" ] || continue
+	for uuid in "${!dev_of[@]}"; do
+		dev="${dev_of[$uuid]}"
 		# A second restore replaces the token of the first one
-		for id in $(luks_header "$dev" | jq -r '.tokens | to_entries[] | select(.value["sdbootutil-recovery"]) | .key'); do
-			cryptsetup token remove --token-id "$id" "$dev" || err "Cannot remove the old recovery token of $dev"
-		done
-		jq '. + {"sdbootutil-recovery": true}' <<< "$token" | cryptsetup token import "$dev" > /dev/null || \
+		remove_recovery_tokens "$dev" || err "Cannot remove the old recovery token of $dev"
+		# With the plugin of systemd, cryptsetup says "Token N created" on stderr
+		if ! jq '. + {"sdbootutil-recovery": true}' <<< "${token_of[$uuid]}" | cryptsetup token import "$dev" &> "$tmpdir/token-import"; then
+			cat "$tmpdir/token-import" >&2
 			err "Cannot add the recovery token to $dev"
-		imported=$((imported + 1))
-	done < <(jq -r '.devices[] | "\(.["luks-uuid"]) \(.token | tojson)"' "$arg_token")
-	echo "Recovery token added to $imported devices"
+		fi
+	done
+	echo "Recovery token added to ${#dev_of[@]} devices"
 
 	while read -r token; do
-		i=$((i + 1))
-		base64 -d <<< "$token" > "$tmpdir/recovery-mok-$i.der" || err "Bad certificate in $arg_token"
-		case "$(mokutil --test-key "$tmpdir/recovery-mok-$i.der" 2> /dev/null)" in
+		der="$tmpdir/recovery-mok-${#ders[@]}.der"
+		base64 -d <<< "$token" > "$der" || err "Bad certificate in $arg_token"
+		case "$(mokutil --test-key "$der" 2> /dev/null)" in
 			*"already enrolled"*|*"enrollment request"*) ;;
-			*) ders+=("$tmpdir/recovery-mok-$i.der") ;;
+			*) ders+=("$der") ;;
 		esac
 	done < <(jq -r '.mok[]?' "$arg_token")
 	if [ "${#ders[@]}" -gt 0 ]; then
@@ -8919,7 +8975,12 @@ enroll()
 	# The trap puts /etc/crypttab back if no device was enrolled
 	[ -z "$failed" ] || err "Failed to enroll ($arg_method): $failed"
 
-	[ "$arg_method" != "tpm2-recovery" ] || escrow_tpm2_recovery_pcr7 always
+	if [ "$arg_method" = "tpm2-recovery" ]; then
+		escrow_tpm2_recovery_pcr7 always
+		finish_tpm2_recovery
+		# It enrolls the new TPM2 after a recovery
+		systemctl --quiet enable sdbootutil-tpm2-recovery.service 2> /dev/null || :
+	fi
 }
 
 unenroll_all_pcrlock()
@@ -8960,7 +9021,12 @@ unenroll_device()
 
 	local kind
 	case "$arg_method" in
-		"tpm2"|"tpm2+pin"|"tpm2+fido2"|"tpm2+pin+fido2") kind="$(tpm2_slot_kinds)" ;;
+		"tpm2"|"tpm2+pin"|"tpm2+fido2"|"tpm2+pin+fido2")
+			kind="$(tpm2_slot_kinds)"
+			# --wipe-slot=tpm2 would also wipe the TPM2 recovery slot, through
+			# the token of a recovery
+			remove_recovery_tokens "$dev" || return 1
+			;;
 		"fido2"|"password") kind="$arg_method" ;;
 		"tpm2-recovery")
 			kind="$(token_slots "$dev" "$tpm2_recovery_token")"
@@ -9037,9 +9103,11 @@ unenroll()
 		unenroll_device "$dev"
 	done
 
+	if [ "$arg_method" = tpm2-recovery ]; then
+		have_tpm2_recovery || systemctl --quiet disable sdbootutil-tpm2-recovery.service 2> /dev/null || :
 	# An unenroll can be partial.  The devices share one NVIndex, so the
 	# policy goes only when no device has a TPM2 slot
-	if [[ "$arg_method" == tpm2* ]] && [ "$arg_method" != tpm2-recovery ]; then
+	elif [[ "$arg_method" == tpm2* ]]; then
 		local unenroll_all=1
 		tracked_devices=()
 		detect_tracked_devices
