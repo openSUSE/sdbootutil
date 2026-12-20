@@ -635,6 +635,38 @@ t_finish_tpm2_recovery()
 	return 0
 }
 
+# status names the recovery and temporary slots, and warns while a recovery is not finished
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_status_tpm2_recovery()
+{
+	CURRENT_PW="$BOOTSTRAP" load
+	local -a status_warnings=()
+	local arg_full="" out
+	crypttab_field() { [ "$2" != name ] || echo test; }
+	is_tracked_device() { :; }
+	tpm2_slot_binding() { echo none; }
+	t_slot() { printf '%s' "$1" | cryptsetup luksAddKey -q --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file <(printf '%s' "$BOOTSTRAP") "$dev" -; }
+	t_slot recovery
+	echo '{"type":"sdbootutil-tpm2-recovery","keyslots":["1"]}' | cryptsetup token import "$dev" > /dev/null
+	out="$(status_device "$dev"; printf 'W: %s\n' "${status_warnings[@]}")"
+	says "recovery slot" "$out" "password, tpm2-recovery"
+	[[ "$out" != *"only the TPM2"* ]] || fail "the recovery slot taken for a TPM2 slot"
+
+	jq -n '{type: "systemd-tpm2", keyslots: ["1"], "tpm2-blob": "AAAA", "tpm2-pcrs": [7], "tpm2-pcr-bank": "sha256",
+		"tpm2-primary-alg": "ecc", "tpm2-pin": false, "tpm2-policy-hash": ("00" * 32), tpm2_pubkey: "AAAA",
+		"sdbootutil-recovery": true}' | cryptsetup token import "$dev" > /dev/null
+	out="$(status_device "$dev"; printf 'W: %s\n' "${status_warnings[@]}")"
+	says "still the recovery slot" "$out" "password, tpm2-recovery"
+	says "recovery waits" "$out" "next boot of a UKI enrolls the new TPM2"
+
+	t_slot temp
+	echo '{"type":"sdbootutil-temp","keyslots":["2"]}' | cryptsetup token import "$dev" > /dev/null
+	out="$(status_device "$dev"; printf 'W: %s\n' "${status_warnings[@]}")"
+	says "temporary slot" "$out" "password, temporary, tpm2-recovery"
+	says "not finished" "$out" "did not finish"
+	return 0
+}
+
 # `status_escrow` reports the certificates and warns about keys not safely escrowed
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_status_escrow()
@@ -6177,6 +6209,7 @@ done <<-'EOF'
 	t_tpm2_recovery_restore     the restore adds marked tokens to the recovery slot only, and asks MOK for the missing certificates
 	t_finish_tpm2_recovery      the recovery token is no pcr-oracle slot and can be removed; the finish cleans up
 	t_status_escrow             status_escrow reports the escrow and warns about what is missing
+	t_status_tpm2_recovery      status names the recovery and temporary slots, and warns while a recovery is not finished
 	t_recovery_key_escrowed     recovery_key_escrowed finds the escrow record of the LUKS2 UUID
 	t_erk_recovery_pin_env      enroll_recovery_key enrolls the presented recovery PIN as the key
 	t_erk_ask_recovery_pin      enroll_recovery_key asks the recovery PIN once and enrolls it as the key

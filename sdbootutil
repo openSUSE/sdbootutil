@@ -9226,22 +9226,26 @@ status_device()
 	# From the LUKS2 JSON: cryptenroll shows every unknown token as "other".
 	# A slot without a token is a password, the way in when the TPM2
 	# refuses.  "tpm2_pubkey" is a signed PCR policy, "tpm2_pcrlock" the
-	# NVIndex
+	# NVIndex.  The token of a TPM2 recovery sits next to the one of the
+	# recovery slot, and only adds a note
 	local slots=""
 	[ -z "$header" ] || slots="$(jq -r "$jq_tpm2_token_defs"'
 		(.tokens // {}) as $tokens |
 		(.keyslots // {}) | keys[] | . as $slot |
 		($tokens | to_entries
-		         | map(select(.value.keyslots // [] | index($slot)))
-		         | first) as $token |
+		         | map(select(.value.keyslots // [] | index($slot)))) as $of_slot |
+		($of_slot | map(select(.value["sdbootutil-recovery"] | not)) | first) as $token |
 		[ $slot,
 		  (if $token == null then "password"
 		   elif $token.value.type == "systemd-tpm2" then ($token.value | tpm2_method)
 		   elif $token.value.type == "systemd-fido2" then "fido2"
 		   elif $token.value.type == "systemd-recovery" then "recovery-key"
+		   elif $token.value.type == "sdbootutil-tpm2-recovery" then "tpm2-recovery"
+		   elif $token.value.type == "sdbootutil-temp" then "temporary"
 		   else $token.value.type end),
 		  ($token.value.type // ""),
-		  (if $token == null then ""
+		  (if ($of_slot | any(.value["sdbootutil-recovery"])) then ", with the token of a recovery"
+		   elif $token == null then ""
 		   elif ($token.value | pcrlock) then
 			", pcrlock NVIndex" + (if ($token.value | bound) then ", bound to PCR 15" else "" end)
 				+ (if ($token.value | signed) then ", signed PCR 11" else "" end)
@@ -9265,8 +9269,7 @@ status_device()
 	if [ "${#unique[@]}" -gt 0 ]; then
 		tpm2_only=1
 		for m in "${unique[@]}"; do
-			[[ "$m" == tpm2* ]] || tpm2_only=
-			[[ "$m" != tpm2* ]] || status_tpm2_device=1
+			if [[ "$m" == tpm2 || "$m" == tpm2+* ]]; then status_tpm2_device=1; else tpm2_only=; fi
 			[[ "$m" != tpm2+* ]] || person_method="$m"
 		done
 	fi
@@ -9336,6 +9339,12 @@ status_device()
 
 	[ -z "$tpm2_only" ] || \
 		status_warning "$label: only the TPM2 can open it.  A firmware update, a bootloader update or a cleared TPM2 leaves it unopenable"
+
+	if [[ "$slots" == *$'\ttemporary\t'* ]]; then
+		status_warning "$label: a TPM2 recovery did not finish, and a temporary slot is left.  See 'TPM2 recovery' in sdbootutil(8)"
+	elif [[ "$slots" == *", with the token of a recovery"* ]]; then
+		status_warning "$label: the token of a TPM2 recovery is there.  The next boot of a UKI enrolls the new TPM2"
+	fi
 
 	# See `warn_tpm2_slot_without_option`
 	[[ "$slots" != *", pcrlock NVIndex"* ]] || [ -z "$tracked" ] || [ -n "$ignored" ] || [[ "$opts" == *"tpm2-device"* ]] || \
@@ -9695,6 +9704,39 @@ status_escrow()
 		done < <(systemd-cryptenroll "$dev" 2> /dev/null)
 	done
 	[ "$total" -eq 0 ] || status_row "Recovery keys" "escrowed for $escrowed of $total recovery keys"
+
+	# The TPM2 recovery slots, and the PCR 7 record that a recovery needs
+	total=0 escrowed=0
+	for dev in "${tracked_devices[@]}"; do
+		slot="$(token_slots "$dev" "$tpm2_recovery_token" 2> /dev/null)" || slot=""
+		[ -n "$slot" ] || continue
+		total=$((total + 1))
+		uuid="$(cryptsetup luksUUID "$dev" 2> /dev/null)" || uuid=""
+		if jq -e --arg u "$uuid" --arg s "$slot" \
+		      'any(.[]; .type == "tpm2-recovery" and ."luks-uuid" == $u and (.keyslot | tostring) == $s)' <<<"$records_json" > /dev/null; then
+			escrowed=$((escrowed + 1))
+		else
+			status_warning "The TPM2 recovery slot of $dev is not escrowed: run 'sdbootutil enroll --method tpm2-recovery --devices $dev'"
+		fi
+	done
+	if [ "$total" -gt 0 ]; then
+		status_row "TPM2 recovery" "escrowed for $escrowed of $total recovery slots"
+		local created
+		created="$(jq -r '[.[] | select(.type == "tpm2-recovery-pcr7")] | sort_by(.created) | last | .created[0:10] // empty' <<<"$records_json")"
+		if [ -n "$created" ]; then
+			status_row "PCR 7 record" "escrowed $created"
+		else
+			status_warning "The PCR 7 record of the TPM2 recovery is not escrowed: run 'sdbootutil enroll --method tpm2-recovery'"
+		fi
+		if [ "$UKI" = "local" ]; then
+			created="$(jq -r '[.[] | select(.type == "tpm2-recovery-pcr11")] | sort_by(.created) | last | .created[0:10] // empty' <<<"$records_json")"
+			if [ -n "$created" ]; then
+				status_row "PCR 11 key" "escrowed $created"
+			else
+				status_warning "The PCR 11 key of the local UKIs is not escrowed: run 'sdbootutil enroll --method tpm2-recovery'"
+			fi
+		fi
+	fi
 
 	local pin
 	pin="$(jq -r '[.[] | select(.type == "recovery-pin")] | sort_by(.created) | last
