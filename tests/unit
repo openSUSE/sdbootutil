@@ -468,6 +468,58 @@ t_etr_escrow_fails()
 	return 0
 }
 
+# The PCR 7 record has the authority events, the OS separator and the MOK certificates, only from a UKI boot with Secure Boot
+# shellcheck disable=SC2329  # called by the sourced library
+t_tpm2_recovery_pcr7()
+{
+	load
+	local tmpdir="$workdir/tmp" out sb=1
+	mkdir -p "$tmpdir"
+	is_secure_boot() { [ -n "$sb" ]; }
+	systemd-analyze() { :; }
+	mokutil() { echo -n mok-cert > MOK-0001.der; }
+	pcrlock() {
+		cat <<-'EOF'
+		[{"pcr": 7, "digests": [{"hashAlg": "sha256", "digest": "aa"}], "content": {"event_type": "EV_EFI_VARIABLE_DRIVER_CONFIG", "event_data": "01"}},
+		 {"pcr": 7, "digests": [{"hashAlg": "sha256", "digest": "a0"}], "content": {"event_type": "EV_EFI_VARIABLE_AUTHORITY", "event_data": "04"}},
+		 {"pcr": 7, "digests": [{"hashAlg": "sha256", "digest": "bb"}], "content": {"event_type": "EV_SEPARATOR", "event_data": "00"}},
+		 {"pcr": 4, "digests": [{"hashAlg": "sha256", "digest": "cc"}], "content": {"event_type": "EV_EFI_VARIABLE_AUTHORITY", "event_data": "02"}},
+		 {"pcr": 7, "digests": [{"hashAlg": "sha1", "digest": "d1"}, {"hashAlg": "sha256", "digest": "dd"}], "content": {"event_type": "EV_EFI_VARIABLE_AUTHORITY", "event_data": "03"}},
+		 {"pcr": 7, "digests": [{"hashAlg": "sha256", "digest": "ee"}], "content": {"string": "os-separator"}}]
+		EOF
+	}
+
+	out="$(tpm2_recovery_pcr7)" || fail "no record"
+	# An option ROM before the separator belongs to the board, so to the request
+	is "authority" '[{"digest":"dd","data":"03"}]' "$(jq -c .authority <<<"$out")"
+	is "os-separator" true "$(jq -c '."os-separator"' <<<"$out")"
+	is "mok" "$(echo -n mok-cert | base64 -w0)" "$(jq -r '.mok[0]' <<<"$out")"
+	sb=
+	tpm2_recovery_pcr7 > /dev/null && fail "a record without Secure Boot"
+	return 0
+}
+
+# The PCR 7 record is escrowed when it changes, and always on request
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_escrow_tpm2_recovery_pcr7()
+{
+	load
+	local tpm2_recovery_pcr7_sent="$workdir/pcr7-sent" value=one
+	rm -f "$tpm2_recovery_pcr7_sent"
+	: > "$workdir/sent"
+	tpm2_recovery_pcr7() { echo "$value"; }
+	escrow_record() { local -n v="$2"; echo "$v" >> "$workdir/sent"; echo record; }
+	escrow_upload() { :; }
+
+	escrow_tpm2_recovery_pcr7
+	escrow_tpm2_recovery_pcr7
+	value=two
+	escrow_tpm2_recovery_pcr7
+	escrow_tpm2_recovery_pcr7 always
+	is "sent" "one two two" "$(paste -sd ' ' "$workdir/sent")"
+	return 0
+}
+
 # `status_escrow` reports the certificates and warns about keys not safely escrowed
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_status_escrow()
@@ -5955,6 +6007,8 @@ done <<-'EOF'
 	t_erk_escrow_fails          a recovery key that cannot be escrowed is removed again, and the old one stays
 	t_etr_escrow                the TPM2 recovery slot opens with an escrowed secret, is replaced, and unenrolls
 	t_etr_escrow_fails          a TPM2 recovery slot that cannot be escrowed is removed again
+	t_tpm2_recovery_pcr7        the PCR 7 record has the authority events, the OS separator and MOK, only with Secure Boot
+	t_escrow_tpm2_recovery_pcr7 the PCR 7 record is escrowed when it changes, and always on request
 	t_status_escrow             status_escrow reports the escrow and warns about what is missing
 	t_recovery_key_escrowed     recovery_key_escrowed finds the escrow record of the LUKS2 UUID
 	t_erk_recovery_pin_env      enroll_recovery_key enrolls the presented recovery PIN as the key

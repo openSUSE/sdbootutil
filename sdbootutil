@@ -8502,6 +8502,55 @@ enroll_tpm2_recovery()
 	}
 }
 
+# The escrow predicts PCR 7 of a new board from its firmware events and
+# this record: the part that a board change keeps
+tpm2_recovery_pcr7_sent=/var/lib/sdbootutil/tpm2-recovery-pcr7
+
+# Print the PCR 7 record (JSON).  Fails outside a boot of a UKI with
+# Secure Boot, which is what the recovery boots
+tpm2_recovery_pcr7()
+{
+	is_secure_boot && systemd-analyze condition 'ConditionSecurity=measured-uki' &> /dev/null || return 1
+	local mok="$tmpdir/mok" cel
+	cel="$(pcrlock cel --json=short)" || return 1
+	rm -rf "$mok"
+	mkdir -p "$mok"
+	(cd "$mok" && mokutil --export &> /dev/null) || :
+	jq -c --slurpfile mok <(for f in "$mok"/MOK-*.der; do [ ! -e "$f" ] || base64 -w0 "$f" | jq -R .; done) '
+		[.[] | select(.pcr == 7)] |
+		(map(.content.event_type? == "EV_SEPARATOR") | index(true)) as $s |
+		{authority: [.[$s + 1:][] | select(.content.event_type? == "EV_EFI_VARIABLE_AUTHORITY")
+		             | {digest: (.digests[] | select(.hashAlg == "sha256") | .digest), data: .content.event_data}],
+		 "os-separator": any(.[]; .content.string? == "os-separator"),
+		 mok: $mok}' <<<"$cel"
+}
+
+# Escrow the PCR 7 record when it changed since the last one, or always
+# with "$1"
+escrow_tpm2_recovery_pcr7()
+{
+	local pcr7 sum record
+	pcr7="$(tpm2_recovery_pcr7)" || return 0
+	sum="$(sha256sum <<<"$pcr7" | cut -d' ' -f1)"
+	[ -n "${1:-}" ] || [ "$sum" != "$(cat "$tpm2_recovery_pcr7_sent" 2> /dev/null)" ] || return 0
+	record="$(escrow_record tpm2-recovery-pcr7 pcr7 '{}')" || {
+		warn "Cannot escrow the PCR 7 record of the TPM2 recovery slots"
+		return 1
+	}
+	echo "$sum" > "$tpm2_recovery_pcr7_sent"
+	escrow_upload "$record"
+}
+
+have_tpm2_recovery()
+{
+	local dev
+	detect_tracked_devices || return 1
+	for dev in "${tracked_devices[@]}"; do
+		[ -z "$(token_slots "$dev" "$tpm2_recovery_token")" ] || return 0
+	done
+	return 1
+}
+
 # The PIN or the password, if the method takes one, is in the variable
 # named $2
 enroll_device()
@@ -8651,6 +8700,7 @@ enroll()
 			for dev in "${tracked_devices[@]}"; do
 				have_slot "$dev" "tpm2(-fido2)?" || err "$dev has no TPM2 slot: run 'sdbootutil enroll --method tpm2' first"
 			done
+			tpm2_recovery_pcr7 > /dev/null || err "The TPM2 recovery slot is enrolled from a boot of a UKI, with Secure Boot"
 			;;
 	esac
 
@@ -8745,6 +8795,8 @@ enroll()
 
 	# The trap puts /etc/crypttab back if no device was enrolled
 	[ -z "$failed" ] || err "Failed to enroll ($arg_method): $failed"
+
+	[ "$arg_method" != "tpm2-recovery" ] || escrow_tpm2_recovery_pcr7 always
 }
 
 unenroll_all_pcrlock()
@@ -10357,6 +10409,7 @@ case "$1" in
 		unenroll ;;
 	update-predictions)
 		escrow_upload_pending
+		! have_tpm2_recovery || escrow_tpm2_recovery_pcr7
 		update_predictions=1 ;;
 	sync-pcrlock-policy)
 		sync_pcrlock_policy ;;
