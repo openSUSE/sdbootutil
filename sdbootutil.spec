@@ -174,15 +174,18 @@ Allows the user to press TAB to see available commands,
 options and parameters.
 
 %package dracut-measure-pcr
-Summary:        Dracut module to measure PCR 15
+Summary:        Dracut module to measure PCR 15 and finish a TPM2 recovery
 BuildRequires:  pkgconfig
 BuildRequires:  rpm-config-SUSE
 BuildRequires:  pkgconfig(dracut)
+Requires:       cryptsetup
 Requires:       dracut
+Requires:       keyutils
 BuildArch:      noarch
 
 %description dracut-measure-pcr
-Dracut module from sdbootutil to measure PCR 15 in non-UKIs systems
+Dracut module from sdbootutil to measure PCR 15 in non-UKIs systems,
+and to add a temporary key slot in the initrd after a TPM2 recovery
 
 %prep
 %autosetup -p1
@@ -242,6 +245,8 @@ install -D -m 755 module-setup.sh %{buildroot}%{_prefix}/lib/dracut/modules.d/50
 install -D -m 755 measure-pcr-generator.sh %{buildroot}%{_prefix}/lib/dracut/modules.d/50measure-pcr/measure-pcr-generator.sh
 install -D -m 644 measure-pcr-boundary.service %{buildroot}%{_prefix}/lib/dracut/modules.d/50measure-pcr/measure-pcr-boundary.service
 install -D -m 644 measure-pcr-pcrextend.conf %{buildroot}%{_prefix}/lib/dracut/modules.d/50measure-pcr/measure-pcr-pcrextend.conf
+install -D -m 755 tpm2-recovery-initrd.sh %{buildroot}%{_prefix}/lib/dracut/modules.d/50measure-pcr/tpm2-recovery-initrd.sh
+install -D -m 644 tpm2-recovery-initrd.service %{buildroot}%{_prefix}/lib/dracut/modules.d/50measure-pcr/tpm2-recovery-initrd.service
 
 # kernel-install must not touch the entries of sdbootutil
 install -D -m 644 kernel-install.conf %{buildroot}%{_prefix}/lib/kernel/install.conf.d/50-%{name}.conf

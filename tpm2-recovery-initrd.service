@@ -1,0 +1,21 @@
+[Unit]
+Description=Add a temporary key slot after a TPM2 recovery
+DefaultDependencies=false
+
+# The recovery tokens open only in the initrd of a UKI
+ConditionPathExists=/etc/initrd-release
+ConditionSecurity=measured-uki
+
+# PCR 11 moves when the initrd ends
+After=tpm2.target cryptsetup.target
+Conflicts=shutdown.target
+Before=initrd.target initrd-switch-root.target shutdown.target
+
+[Service]
+Type=oneshot
+# The key goes to the keyring of root, for the system after the initrd
+KeyringMode=shared
+ExecStart=/usr/lib/sdbootutil/tpm2-recovery-initrd
+
+[Install]
+WantedBy=initrd.target
