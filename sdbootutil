@@ -8653,7 +8653,7 @@ tpm2_recovery_restore()
 		for id in $(luks_header "$dev" | jq -r '.tokens | to_entries[] | select(.value["sdbootutil-recovery"]) | .key'); do
 			cryptsetup token remove --token-id "$id" "$dev" || err "Cannot remove the old recovery token of $dev"
 		done
-		jq '. + {"sdbootutil-recovery": true}' <<< "$token" | cryptsetup token import "$dev" || \
+		jq '. + {"sdbootutil-recovery": true}' <<< "$token" | cryptsetup token import "$dev" > /dev/null || \
 			err "Cannot add the recovery token to $dev"
 		imported=$((imported + 1))
 	done < <(jq -r '.devices[] | "\(.["luks-uuid"]) \(.token | tojson)"' "$arg_token")
