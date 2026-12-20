@@ -811,6 +811,19 @@ sdbootutil unenroll --method tpm2
 sdbootutil enroll --method tpm2 --ask-recovery-pin
 ----
 
+=== Enroll again after a new TPM2
+
+A new motherboard, or a cleared TPM2, cannot open the old TPM2 slots.
+The devices ask for the password, or for the recovery key.  Enroll
+again, with a new recovery PIN:
+
+----
+sdbootutil enroll --method tpm2 --ask-recovery-pin
+----
+
+The slots and the policy of the old TPM2 are removed.  The other slots
+stay.
+
 === Enroll the certificate of the self-signed UKIs
 
 With Secure Boot and *UKI=local*, shim checks the UKIs with the
