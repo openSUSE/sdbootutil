@@ -219,7 +219,9 @@ a vTPM of libvirt does.
   enrolls a TPM2 slot and a TPM2 recovery slot. A new swtpm writes the
   request, `tests/escrow` (a toy escrow service) seals the escrowed
   secret for its SRK, and the restore adds the token. An answer for the
-  EK of the old TPM2 does not open on the new one. The token opens
+  EK of the old TPM2 does not open on the new one. The db of the new
+  board has the certificate that checked shim under another owner GUID,
+  so the escrow takes it from there. The token opens
   the device only after `enter-initrd`. `tpm2-recovery-initrd.sh` adds
   the temporary slot, then the enrollment of the new TPM2 removes it
   and makes a new recovery secret. mokutil is a stub: it cannot write
