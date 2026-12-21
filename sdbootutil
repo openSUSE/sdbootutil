@@ -8957,9 +8957,10 @@ enroll()
 
 		# A policy of another TPM2 (or of this one before a tpm2_clear) names
 		# an NV index that is not here.  It would be kept while the
-		# prediction is the same
+		# prediction is the same.  make-policy reads the copy that the
+		# initrd puts in /run first (dracut-pcr-signature)
 		local policy
-		for policy in /var/lib/systemd/pcrlock.json "${esp_root}${esp_dst}/pcrlock.json"; do
+		for policy in /run/systemd/pcrlock.json /var/lib/systemd/pcrlock.json "${esp_root}${esp_dst}/pcrlock.json"; do
 			[ -s "$policy" ] || continue
 			other_tpm_srk "$(jq -r '.srkHandle // empty' "$policy")" || continue
 			info "Removing $policy, made for another TPM2"
