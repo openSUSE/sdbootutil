@@ -156,6 +156,8 @@ boot_scenario()
 		for i in 0 1 2 3 4 5 6; do
 			echo "$i separator"
 		done
+		# The entry of db that checked shim (t_tpm2_recovery)
+		[ ! -e "$workdir/db-authority" ] || echo "7 authority db-d719b2cb-3d3a-4596-a3bc-dad00e67656f $workdir/db-authority"
 		if [ -e "$esp/EFI/systemd/shim.efi" ]; then
 			echo "4 pe $esp/EFI/systemd/shim.efi"
 			# shim measures SbatLevel, from SbatLevelRT at runtime
@@ -291,6 +293,7 @@ reset()
 	# Not the DPS names ("root", "swap"): those are the volumes of the machine
 	echo "cr_swtpm $loop none tpm2-device=auto" > /etc/crypttab
 	: > "$workdir/userspace.log"
+	rm -f "$workdir/db-authority"
 }
 
 # A reboot: the swtpm keeps the NV index and the SRK, its PCRs start again
@@ -539,6 +542,19 @@ t_tpm2_recovery()
 	printf '#!/bin/sh\n[ "$1" != --test-key ] || echo "$2 is already enrolled"\n' > "$workdir/mok/mokutil"
 	chmod +x "$workdir/mok/mokutil"
 	local -x PATH="$workdir/mok:$PATH"
+	# The db of a board: one certificate, under the owner GUID $1.  Its entry checked shim
+	t_board_db() {
+		local der="$workdir/db.der" n
+		openssl x509 -in /etc/sdbootutil/escrow.d/test.pem -outform DER -out "$der"
+		n="$(stat -c %s "$der")"
+		{ t_bytes "$1"; cat "$der"; } > "$workdir/db-authority"
+		{ t_bytes 27000000a159c0a5e494a74a87b5ab155c2bf072; t_le32 $((44 + n)); t_le32 0; t_le32 $((16 + n))
+		  cat "$workdir/db-authority"; } > /sys/firmware/efi/efivars/db-d719b2cb-3d3a-4596-a3bc-dad00e67656f
+	}
+	t_bytes() { printf "$(sed 's/../\\x&/g' <<< "$1")"; }
+	t_le32() { t_bytes "$(printf '%02x%02x%02x%02x' $(($1 & 255)) $(($1 >> 8 & 255)) $(($1 >> 16 & 255)) $(($1 >> 24 & 255)))"; }
+	# The Microsoft owner GUID
+	t_board_db bd9afa775903324dbd6028f4e78f784b
 	# A boot of a UKI (ConditionSecurity=measured-uki): "11" in UTF-16
 	printf '\x06\0\0\x001\x001\0\0\0' > /sys/firmware/efi/efivars/StubPcrKernelImage-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
 	start_tpm
@@ -552,7 +568,8 @@ t_tpm2_recovery()
 	tpm2_createek -c "$workdir/ek.ctx" -G rsa -u "$workdir/old-ek.pub" > /dev/null
 	tpm2_flushcontext -t
 
-	# The new board: another TPM2 seed, so another SRK
+	# The new board: another TPM2 seed, so another SRK.  Its db has the certificate under another owner
+	t_board_db 00112233445566778899aabbccddeeff
 	start_tpm
 	sdb tpm2-recovery-request --output "$workdir/request.json" || \
 		{ fail "tpm2-recovery-request failed: $(tail -n 5 "$workdir/out")"; return; }

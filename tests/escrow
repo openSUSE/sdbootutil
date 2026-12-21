@@ -11,7 +11,8 @@ is sealed for the SRK of the request, as systemd's tpm2_calculate_seal()
 does, without a TPM2.  The policy is the signed PCR 11 (PolicyAuthorize
 with the PCR 11 key, reference "initrd") AND PCR 7.  PCR 7 comes from
 the firmware events of the request and the newest tpm2-recovery-pcr7
-record.  The PCR 11 key is the newest tpm2-recovery-pcr11 record (local
+record.  An authority event of db gets the owner GUID that the same
+certificate has in the db of the new board.  The PCR 11 key is the newest tpm2-recovery-pcr11 record (local
 UKIs), else PCR11_PUBLIC (the key of the distribution).
 
 The devices are encrypted with a random key (openssl enc, pbkdf2), and
@@ -37,6 +38,7 @@ TPM2_ALG_RSA, TPM2_ALG_KEYEDHASH, TPM2_ALG_SHA256 = 0x0001, 0x0008, 0x000B
 TPM2_ALG_AES, TPM2_ALG_NULL, TPM2_ALG_ECC = 0x0006, 0x0010, 0x0023
 TPM2_CC_POLICY_AUTHORIZE, TPM2_CC_POLICY_PCR = 0x0000016A, 0x0000017F
 SRK_HANDLE = 0x81000001
+EFI_IMAGE_SECURITY_DATABASE = bytes.fromhex("cbb219d73a3d9645a3bcdad00e67656f")
 
 u16 = lambda v: struct.pack(">H", v)
 u32 = lambda v: struct.pack(">I", v)
@@ -174,6 +176,35 @@ def seal(secret, srk_blob, pcr11_pem, pcr7, keyslot):
     }
 
 
+# The GUID, the name and the value of a variable event (UEFI_VARIABLE_DATA)
+def variable(data):
+    n, size = struct.unpack_from("<QQ", data, 16)
+    return data[:16], data[32 : 32 + 2 * n].decode("utf-16-le"), data[32 + 2 * n : 32 + 2 * n + size]
+
+
+# The owner GUID and the data of each entry of the signature lists of a db
+def signatures(esl):
+    o = 0
+    while o + 28 <= len(esl):
+        size, header, sig = struct.unpack_from("<III", esl, o + 16)
+        for e in range(o + 28 + header, o + size, sig):
+            yield esl[e : e + 16], esl[e + 16 : e + sig]
+        o += size
+
+
+# The digest of an authority event on the new board.  The firmware
+# measures the entry of db that checked the image, with its owner GUID
+def board_authority(event, db):
+    data = bytes.fromhex(event["data"])
+    guid, name, value = variable(data)
+    if guid != EFI_IMAGE_SECURITY_DATABASE or name != "db":
+        return event["digest"]
+    for owner, cert in signatures(db):
+        if cert == value[16:]:
+            return sha256(data[: len(data) - len(value)] + owner + cert).hex()
+    sys.exit("the db of the new board does not have the certificate that checked the boot")
+
+
 # TPM2_MakeCredential of the secret for the object named "name", in the
 # file format of tpm2_makecredential (tpm2_activatecredential -i)
 def make_credential(ek_blob, name, secret):
@@ -219,7 +250,13 @@ def main():
     if not record:
         sys.exit("no tpm2-recovery-pcr7 record")
     pcr7_record = json.loads(decrypt(record))
-    events = [e["digest"] for e in request["pcr7-firmware"]] + [e["digest"] for e in pcr7_record["authority"]]
+    db = b""
+    for e in request["pcr7-firmware"]:
+        if e["type"] == "EV_EFI_VARIABLE_DRIVER_CONFIG":
+            guid, name, value = variable(bytes.fromhex(e["data"]))
+            if guid == EFI_IMAGE_SECURITY_DATABASE and name == "db":
+                db = value
+    events = [e["digest"] for e in request["pcr7-firmware"]] + [board_authority(e, db) for e in pcr7_record["authority"]]
     if pcr7_record.get("os-separator"):
         events.append(hashlib.sha256(b"os-separator").hexdigest())
     pcr7 = bytes(32)

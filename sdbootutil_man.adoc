@@ -525,7 +525,12 @@ For each device, the escrow service:
   newest *tpm2-recovery-pcr7* record of the machine, and with local UKIs
   the newest *tpm2-recovery-pcr11* record (a PEM public key, in base64);
 . predicts PCR 7: the events of the board, then the *authority* events
-  of the record, then the *os-separator* event when the record has it;
+  of the record, then the *os-separator* event when the record has it.
+  An authority event of *db* has the entry of db that checked the boot:
+  its owner GUID and its certificate.  The db of the new board can have
+  the same certificate under another owner GUID.  So the escrow service
+  takes the entry with that certificate from the db event of the board,
+  and computes the digest again;
 . seals the secret for the SRK, as *systemd-cryptenroll* does, with the
   policy: PCR 11 signed with the PCR 11 key for the policy reference
   *initrd*, and PCR 7.
