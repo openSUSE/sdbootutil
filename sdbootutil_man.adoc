@@ -253,7 +253,8 @@ the TPM2, on another machine, or without
 _/var/lib/systemd/credential.secret_.  Until then, new entries have the
 kernel and the initrd.  For a key that does not open, it works in
 any state.  Without Secure Boot, or before MOK has the certificate,
-the new key simply replaces the old one.
+the new key simply replaces the old one.  A key of the PCR 11 policy
+that does not open is replaced too, without MokManager.
 
 *remove-mok* [_FILE_]::
 Delete a certificate from MOK, at the next boot in MokManager.  Without
