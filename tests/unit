@@ -4419,9 +4419,11 @@ t_update_mok()
 	load
 	local credstore="$workdir/um-creds" secureboot_certificate="$workdir/um-cert.pem" secureboot_certificate_old="$workdir/um-cert.old.pem"
 	local secureboot_certificate_next="$workdir/um-cert.next.pem"
-	local mok_resigned="$workdir/um-resigned" t_state out
+	local mok_resigned="$workdir/um-resigned" t_state out pcr_public_key="$workdir/um-pcr.pem"
 	mkdir -p "$credstore"
 	echo "key" > "$credstore/secureboot-private-key.pem"
+	echo "pcr key" > "$credstore/tpm2-pcr-initrd-private-key.pem"
+	echo "pcr public" > "$pcr_public_key"
 	echo "cert 1" > "$secureboot_certificate"
 	uki_selected() { true; }
 	is_secure_boot() { true; }
@@ -4445,6 +4447,7 @@ t_update_mok()
 	is "next key" "new key" "$(cat "$credstore/secureboot-private-key.next.pem")"
 	[ -e "$secureboot_certificate_old" ] && fail "an old certificate before MokManager"
 	is "imported" "mok_enroll" "$(cat "$workdir/um-calls")"
+	is "the PCR 11 key stays" "pcr key" "$(cat "$credstore/tpm2-pcr-initrd-private-key.pem")"
 	says "one at a time" "$(update_mok 2>&1)" "A change of the key is going on: ROTATION STATE"
 	is "not imported again" "mok_enroll" "$(cat "$workdir/um-calls")"
 	return 0
@@ -4458,8 +4461,10 @@ t_update_mok_lost()
 	load
 	local credstore="$workdir/ul-creds" secureboot_certificate="$workdir/ul-cert.pem" secureboot_certificate_old="$workdir/ul-cert.old.pem"
 	local secureboot_certificate_next="$workdir/ul-cert.next.pem"
-	local mok_resigned="$workdir/ul-resigned" root_snapshot=7 t_state=pending t_sb=""
+	local mok_resigned="$workdir/ul-resigned" root_snapshot=7 t_state=pending t_sb="" pcr_public_key="$workdir/ul-pcr.pem"
 	mkdir -p "$credstore"
+	echo "pcr key" > "$credstore/tpm2-pcr-initrd-private-key.pem"
+	echo "pcr public" > "$pcr_public_key"
 	uki_selected() { true; }
 	is_secure_boot() { [ -n "$t_sb" ]; }
 	private_key() { false; }
@@ -4476,6 +4481,8 @@ t_update_mok_lost()
 	is "without Secure Boot: new key" "cert 2" "$(cat "$secureboot_certificate")"
 	is "without Secure Boot: UKI entries" "install 7" "$(paste -sd ' ' "$workdir/ul-calls")"
 	[ -e "$secureboot_certificate_old" ] && fail "without Secure Boot: an old certificate kept"
+	[ -e "$credstore/tpm2-pcr-initrd-private-key.pem" ] && fail "a PCR 11 key that does not open stays"
+	[ -e "$pcr_public_key" ] && fail "the public part of a lost PCR 11 key stays"
 	reset
 	t_sb=1
 	update_mok > /dev/null 2>&1 || fail "update_mok failed before MokManager"

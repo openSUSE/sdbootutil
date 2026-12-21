@@ -1434,6 +1434,11 @@ uki_rotation_text()
 update_mok()
 {
 	uki_selected || err "The UKIs are not selected (UKI in /etc/sysconfig/bootloader), so there is no key to change"
+	# The key of the PCR 11 policy is sealed with the same TPM2.  It is
+	# not in MOK, so `uki_keys` makes a new one at the next UKI
+	[ ! -e "$credstore/tpm2-pcr-initrd-private-key.pem" ] || \
+		private_key tpm2-pcr-initrd-private-key.pem > /dev/null 2>&1 || \
+		rm -f "$credstore/tpm2-pcr-initrd-private-key.pem" "$pcr_public_key"
 	# A key that does not open is replaced in any state (see `uki_keys`)
 	local key_lost=
 	[ ! -e "$credstore/secureboot-private-key.pem" ] || \
