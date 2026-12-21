@@ -1,0 +1,223 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
+"""
+A toy escrow service for tests/swtpm: answer a tpm2-recovery-request.
+
+  tests/escrow REQUEST RECORDS_DIR ESCROW_CERT ESCROW_KEY [PCR11_PUBLIC] > ANSWER
+
+For each device of the request, the secret of its tpm2-recovery record
+is sealed for the SRK of the request, as systemd's tpm2_calculate_seal()
+does, without a TPM2.  The policy is the signed PCR 11 (PolicyAuthorize
+with the PCR 11 key, reference "initrd") AND PCR 7.  PCR 7 comes from
+the firmware events of the request and the newest tpm2-recovery-pcr7
+record.  The PCR 11 key is the newest tpm2-recovery-pcr11 record (local
+UKIs), else PCR11_PUBLIC (the key of the distribution).
+"""
+
+import base64, glob, hashlib, hmac, json, os, struct, subprocess, sys
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
+try:
+    from cryptography.hazmat.decrepit.ciphers.modes import CFB
+except ImportError:
+    from cryptography.hazmat.primitives.ciphers.modes import CFB
+
+TPM2_ALG_RSA, TPM2_ALG_KEYEDHASH, TPM2_ALG_SHA256 = 0x0001, 0x0008, 0x000B
+TPM2_ALG_AES, TPM2_ALG_NULL, TPM2_ALG_ECC = 0x0006, 0x0010, 0x0023
+TPM2_CC_POLICY_AUTHORIZE, TPM2_CC_POLICY_PCR = 0x0000016A, 0x0000017F
+SRK_HANDLE = 0x81000001
+
+u16 = lambda v: struct.pack(">H", v)
+u32 = lambda v: struct.pack(">I", v)
+tpm2b = lambda b: u16(len(b)) + b
+sha256 = lambda b: hashlib.sha256(b).digest()
+
+
+def kdfa(key, label, ctx_u, ctx_v, bits):
+    out, i = b"", 1
+    while len(out) * 8 < bits:
+        out += hmac.new(key, u32(i) + label + b"\0" + ctx_u + ctx_v + u32(bits), hashlib.sha256).digest()
+        i += 1
+    return out[: bits // 8]
+
+
+def kdfe(z, label, party_u, party_v, bits):
+    out, i = b"", 1
+    while len(out) * 8 < bits:
+        out += sha256(u32(i) + z + label + b"\0" + party_u + party_v)
+        i += 1
+    return out[: bits // 8]
+
+
+class Reader:
+    def __init__(self, b):
+        self.b, self.o = b, 0
+
+    def take(self, n):
+        v = self.b[self.o : self.o + n]
+        self.o += n
+        return v
+
+    def u16(self):
+        return struct.unpack(">H", self.take(2))[0]
+
+    def u32(self):
+        return struct.unpack(">I", self.take(4))[0]
+
+    def tpm2b(self):
+        return self.take(self.u16())
+
+
+# The TPM2B_PUBLIC of the SRK, as `systemd-analyze srk` prints it
+def parse_srk(blob):
+    r = Reader(Reader(blob).tpm2b())
+    srk = {"type": r.u16(), "nameAlg": r.u16()}
+    r.u32(), r.tpm2b()
+    sym = r.u16()
+    srk["symBits"], _mode = r.u16(), r.u16()
+    if srk["nameAlg"] != TPM2_ALG_SHA256 or sym != TPM2_ALG_AES or r.u16() != TPM2_ALG_NULL:
+        sys.exit("only SHA256/AES SRKs")
+    if srk["type"] == TPM2_ALG_RSA:
+        r.u16()
+        exp = r.u32() or 65537
+        srk["key"] = rsa.RSAPublicNumbers(exp, int.from_bytes(r.tpm2b(), "big")).public_key()
+    elif srk["type"] == TPM2_ALG_ECC:
+        if r.u16() != 0x0003:
+            sys.exit("only NIST P-256 ECC SRKs")
+        r.u16()
+        x, y = r.tpm2b(), r.tpm2b()
+        srk["x"] = x
+        srk["key"] = ec.EllipticCurvePublicNumbers(int.from_bytes(x, "big"), int.from_bytes(y, "big"), ec.SECP256R1()).public_key()
+    else:
+        sys.exit("unsupported SRK type")
+    return srk
+
+
+# A seed that only the SRK opens, and its encrypted form
+def share_seed(srk):
+    label = b"DUPLICATE"
+    if srk["type"] == TPM2_ALG_RSA:
+        seed = os.urandom(32)
+        enc = srk["key"].encrypt(seed, padding.OAEP(padding.MGF1(hashes.SHA256()), hashes.SHA256(), label + b"\0"))
+        return seed, tpm2b(enc)
+    eph = ec.generate_private_key(ec.SECP256R1())
+    pn = eph.public_key().public_numbers()
+    ex, ey = pn.x.to_bytes(32, "big"), pn.y.to_bytes(32, "big")
+    seed = kdfe(eph.exchange(ec.ECDH(), srk["key"]), label, ex, srk["x"], 256)
+    return seed, tpm2b(tpm2b(ex) + tpm2b(ey))
+
+
+# The TPMT_PUBLIC that systemd makes from a PEM (tpm2_tpm2b_public_from_openssl_pkey)
+def pem_tpmt_public(pem):
+    key = serialization.load_pem_public_key(pem)
+    head = u16(TPM2_ALG_SHA256) + u32(0x00020000 | 0x00040000 | 0x00000040) + tpm2b(b"")
+    if isinstance(key, rsa.RSAPublicKey):
+        n = key.public_numbers()
+        nb = n.n.to_bytes((n.n.bit_length() + 7) // 8, "big")
+        return u16(TPM2_ALG_RSA) + head + u16(TPM2_ALG_NULL) + u16(TPM2_ALG_NULL) + u16(len(nb) * 8) + u32(n.e) + tpm2b(nb)
+    curve = {"secp256r1": 0x0003, "secp384r1": 0x0004}[key.curve.name]
+    size = (key.curve.key_size + 7) // 8
+    p = key.public_numbers()
+    return (u16(TPM2_ALG_ECC) + head + u16(TPM2_ALG_NULL) + u16(TPM2_ALG_NULL) + u16(curve) + u16(TPM2_ALG_NULL)
+            + tpm2b(p.x.to_bytes(size, "big")) + tpm2b(p.y.to_bytes(size, "big")))
+
+
+def name_of(tpmt_public):
+    return u16(TPM2_ALG_SHA256) + sha256(tpmt_public)
+
+
+# PolicyAuthorize, then PolicyPCR 7 (tpm2_calculate_sealing_policy)
+def policy(pcr11_pem, pcr7):
+    d = sha256(b"\0" * 32 + u32(TPM2_CC_POLICY_AUTHORIZE) + name_of(pem_tpmt_public(pcr11_pem)))
+    d = sha256(d + sha256(b"initrd"))
+    selection = u32(1) + u16(TPM2_ALG_SHA256) + bytes([3, 0x80, 0, 0])
+    return sha256(d + u32(TPM2_CC_POLICY_PCR) + selection + sha256(pcr7))
+
+
+# A systemd-tpm2 token of the secret, for the SRK (tpm2_calculate_seal)
+def seal(secret, srk_blob, pcr11_pem, pcr7, keyslot):
+    digest = policy(pcr11_pem, pcr7)
+    srk = parse_srk(srk_blob)
+    seed, enc_seed = share_seed(srk)
+    public = (u16(TPM2_ALG_KEYEDHASH) + u16(TPM2_ALG_SHA256) + u32(0) + tpm2b(digest)
+              + u16(TPM2_ALG_NULL) + tpm2b(sha256(seed + secret)))
+    name = name_of(public)
+    sensitive = tpm2b(u16(TPM2_ALG_KEYEDHASH) + tpm2b(b"") + tpm2b(seed) + tpm2b(secret))
+    enc = Cipher(algorithms.AES(kdfa(seed, b"STORAGE", name, b"", srk["symBits"])), CFB(b"\0" * 16)).encryptor()
+    dup = enc.update(sensitive) + enc.finalize()
+    outer = hmac.new(kdfa(seed, b"INTEGRITY", b"", b"", 256), dup + name, hashlib.sha256).digest()
+    blob = tpm2b(tpm2b(outer) + dup) + tpm2b(public) + enc_seed
+    srk_public = Reader(srk_blob).tpm2b()
+    serialized = u32(SRK_HANDLE) + tpm2b(name_of(srk_public)) + u32(1) + tpm2b(srk_public)
+    return {
+        "type": "systemd-tpm2",
+        "keyslots": [str(keyslot)],
+        "tpm2-blob": base64.b64encode(blob).decode(),
+        "tpm2-pcrs": [7],
+        "tpm2-pcr-bank": "sha256",
+        "tpm2-primary-alg": "ecc" if srk["type"] == TPM2_ALG_ECC else "rsa",
+        "tpm2-policy-hash": digest.hex(),
+        "tpm2_srk": base64.b64encode(serialized).decode(),
+        "tpm2_pubkey_pcrs": [11],
+        "tpm2_pubkey": base64.b64encode(pcr11_pem).decode(),
+        "tpm2_pubkey_ref": "initrd",
+    }
+
+
+def main():
+    if len(sys.argv) not in (5, 6):
+        sys.exit(__doc__)
+    request_f, records_dir, cert, key = sys.argv[1:5]
+    pcr11_f = sys.argv[5] if len(sys.argv) == 6 else None
+    request = json.load(open(request_f))
+    if request.get("type") != "tpm2-recovery-request":
+        sys.exit("not a tpm2-recovery-request")
+
+    records = [json.load(open(f)) for f in glob.glob(os.path.join(records_dir, "*.json"))]
+    records = [r for r in records if "payload" in r]
+
+    def newest(kind, **match):
+        found = [r for r in records if r["type"] == kind and all(str(r.get(k)) == str(v) for k, v in match.items())]
+        return max(found, key=lambda r: r["created"]) if found else None
+
+    def decrypt(record):
+        out = subprocess.run(["openssl", "cms", "-decrypt", "-binary", "-inform", "DER", "-recip", cert, "-inkey", key],
+                             input=base64.b64decode(record["payload"]), capture_output=True, check=True).stdout
+        return json.loads(out)[record["type"]]
+
+    record = newest("tpm2-recovery-pcr7")
+    if not record:
+        sys.exit("no tpm2-recovery-pcr7 record")
+    pcr7_record = json.loads(decrypt(record))
+    events = [e["digest"] for e in request["pcr7-firmware"]] + [e["digest"] for e in pcr7_record["authority"]]
+    if pcr7_record.get("os-separator"):
+        events.append(hashlib.sha256(b"os-separator").hexdigest())
+    pcr7 = bytes(32)
+    for e in events:
+        pcr7 = sha256(pcr7 + bytes.fromhex(e))
+
+    record = newest("tpm2-recovery-pcr11")
+    if record:
+        pcr11 = base64.b64decode(decrypt(record))
+    elif pcr11_f:
+        pcr11 = open(pcr11_f, "rb").read()
+    else:
+        sys.exit("no tpm2-recovery-pcr11 record and no PCR11_PUBLIC")
+    srk = base64.b64decode(request["srk-public"])
+
+    devices = []
+    for dev in request["devices"]:
+        record = newest("tpm2-recovery", **{"luks-uuid": dev["luks-uuid"], "keyslot": dev["keyslot"]})
+        if not record:
+            sys.exit(f"no tpm2-recovery record for {dev}")
+        secret = base64.b64decode(decrypt(record))
+        devices.append({"luks-uuid": dev["luks-uuid"], "token": seal(secret, srk, pcr11, pcr7, dev["keyslot"])})
+
+    print(json.dumps({"version": 1, "type": "tpm2-recovery-token", "devices": devices,
+                      "mok": pcr7_record.get("mok", [])}))
+
+
+if __name__ == "__main__":
+    main()

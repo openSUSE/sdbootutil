@@ -167,7 +167,9 @@ LUKS2 images on loop devices. The ESP is a copy on a disk image with a
 GPT. Each case empties these tmpfs, and refuses to run if one of them
 is not mounted. The keyring is not in the namespace: the test does not
 start when a key of sdbootutil is there, and purges the keys at the
-end.
+end. It does not start either when `/run/systemd/pcrlock.json` is
+there: `make-policy` reads that copy of the policy of the machine, and
+removes it.
 
 The copy of the ESP drops the published `pcrlock.json`, which belongs
 to the TPM2 of the machine. Then `add-all-kernels` writes the entries
@@ -185,9 +187,11 @@ ok   t_update
 ok   t_deadlock
 ok   t_pcr15
 ok   t_uki
-ok   t_tpm2_fido2
+ok   t_tpm_swap
+ok   t_tpm2_recovery
+skip t_tpm2_fido2: no FIDO2 key
 
-6 cases, 0 failed
+8 cases, 0 failed, 1 skipped
 ```
 
 - `t_enroll`: the device opens after the enrollment.
@@ -206,13 +210,24 @@ ok   t_tpm2_fido2
   after `enter-initrd` is measured into PCR 11, and while PCR 15 is
   zero. Only PCR 7 is in the pcrlock policy, as three UKIs give PCR 4
   too many values (bsc#1274948).
+- `t_tpm_swap`: a new TPM2. Enroll again opens the device, and the
+  slot of the old TPM2 goes.
+- `t_tpm2_recovery`: the TPM2 recovery after a new TPM2. The old TPM2
+  enrolls a TPM2 slot and a TPM2 recovery slot. A new swtpm writes the
+  request, `tests/escrow` (a toy escrow service) seals the escrowed
+  secret for its SRK, and the restore adds the token. The token opens
+  the device only after `enter-initrd`. `tpm2-recovery-initrd.sh` adds
+  the temporary slot, then the enrollment of the new TPM2 removes it
+  and makes a new recovery secret. mokutil is a stub: it cannot write
+  the EFI variables of the test.
 - `t_tpm2_fido2`: one slot for the TPM2 and a FIDO2 key (systemd 263).
   The device opens with the key and its PIN, and not without the PIN.
   It is skipped without a FIDO2 key. `SWTPM_TEST_FIDO2_PIN` is the PIN
   of the key.
 
 It needs root, `swtpm`, `libtss2-tcti-swtpm0`, `tpm2.0-tools`, loop
-devices and device-mapper. It runs on a guest, as it describes the boot
+devices and device-mapper, and `python3-cryptography` for
+`tests/escrow`. It runs on a guest, as it describes the boot
 of that guest. `SWTPM_TEST_KEEP=1` keeps the work directory, and
 `SWTPM_TEST_VERBOSE=1` and `SWTPM_TEST_SYSTEMD_LOG=debug` make the
 output of sdbootutil and systemd verbose.
