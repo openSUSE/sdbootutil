@@ -194,6 +194,9 @@ skip t_tpm2_fido2: no FIDO2 key
 8 cases, 0 failed, 1 skipped
 ```
 
+Every swtpm gets an EK certificate from a CA in the work directory, as
+a vTPM of libvirt does.
+
 - `t_enroll`: the device opens after the enrollment.
 - `t_update`: a new boot loader is predicted before the reboot, and the
   next boot opens the device. A file that sdbootutil did not install
@@ -215,7 +218,8 @@ skip t_tpm2_fido2: no FIDO2 key
 - `t_tpm2_recovery`: the TPM2 recovery after a new TPM2. The old TPM2
   enrolls a TPM2 slot and a TPM2 recovery slot. A new swtpm writes the
   request, `tests/escrow` (a toy escrow service) seals the escrowed
-  secret for its SRK, and the restore adds the token. The token opens
+  secret for its SRK, and the restore adds the token. An answer for the
+  EK of the old TPM2 does not open on the new one. The token opens
   the device only after `enter-initrd`. `tpm2-recovery-initrd.sh` adds
   the temporary slot, then the enrollment of the new TPM2 removes it
   and makes a new recovery secret. mokutil is a stub: it cannot write
