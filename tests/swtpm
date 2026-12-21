@@ -13,7 +13,8 @@
 # Usage:
 #   tests/swtpm [CASE...]
 #
-# Needs root, swtpm, libtss2-tcti-swtpm0, tpm2.0-tools, jq and keyutils.
+# Needs root, swtpm, libtss2-tcti-swtpm0, tpm2.0-tools, jq, keyutils, and
+# python3-cryptography for tests/escrow.
 
 set -u
 
@@ -23,7 +24,7 @@ sdbootutil="$top/sdbootutil"
 
 # The keyring is not in the mount namespace: the keys are purged at the
 # end, and a key that is already there stops the test
-KEYS=(cryptenroll sdbootutil sdbootutil-key sdbootutil-pw sdbootutil-pin
+KEYS=(cryptenroll cryptsetup sdbootutil sdbootutil-key sdbootutil-pw sdbootutil-pin
       sdbootutil-recovery-pin sdbootutil-tpm2-pin sdbootutil-fido2-pin fido2-pin)
 
 # Run again in a private mount namespace, once
@@ -33,6 +34,10 @@ if [ -z "${SWTPM_TEST_NS:-}" ]; then
 		! keyctl id %user:"$key" &> /dev/null || \
 			{ echo "%user:$key is in the keyring. Purge it first: keyctl purge user $key" >&2; exit 1; }
 	done
+	# make-policy reads the policy that the initrd copied there, and
+	# removes it.  The sockets in /run/systemd do not work through an overlay
+	[ ! -e /run/systemd/pcrlock.json ] || \
+		{ echo "/run/systemd/pcrlock.json is the policy of the machine. Remove it first: sdbootutil update-predictions" >&2; exit 1; }
 	exec env SWTPM_TEST_NS=1 unshare --mount --propagation private "$0" "$@"
 fi
 
@@ -513,6 +518,73 @@ t_tpm_swap()
 		fail "more than one TPM2 slot"
 }
 
+# The TPM2 recovery after a new TPM2: the escrow seals for it, the initrd of a UKI adds a temporary slot, the new TPM2 is enrolled
+t_tpm2_recovery()
+{
+	bootctl --help | grep -q -- --entry-sort-key || { case_skipped="bootctl link has no --entry-sort-key"; return; }
+	reset
+	mkdir -p /etc/sdbootutil/escrow.d
+	openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=escrow -keyout "$workdir/escrow.key" \
+		-out /etc/sdbootutil/escrow.d/test.pem 2> /dev/null
+	echo 'UKI="local"' >> /etc/sysconfig/bootloader
+	# With UKI="local" and Secure Boot, PCR 7 waits for MokManager, and PCR 4 has the kernel of the ESP copy
+	echo 'FDE_SEAL_PCR_LIST="0"' > /etc/default/sdbootutil
+	# mokutil cannot write the EFI variables of the test: MOK has every certificate
+	mkdir -p "$workdir/mok"
+	printf '#!/bin/sh\n[ "$1" != --test-key ] || echo "$2 is already enrolled"\n' > "$workdir/mok/mokutil"
+	chmod +x "$workdir/mok/mokutil"
+	local -x PATH="$workdir/mok:$PATH"
+	# A boot of a UKI (ConditionSecurity=measured-uki): "11" in UTF-16
+	printf '\x06\0\0\x001\x001\0\0\0' > /sys/firmware/efi/efivars/StubPcrKernelImage-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+	start_tpm
+	PW=linux RECOVERY_PIN=1234 sdb enroll --method tpm2 --devices "$loop" || \
+		{ fail "enroll failed: $(tail -n 5 "$workdir/out")"; return; }
+	PW=linux sdb enroll --method tpm2-recovery --devices "$loop" || \
+		{ fail "enroll of the TPM2 recovery failed: $(tail -n 5 "$workdir/out")"; return; }
+	local old_slot
+	old_slot="$(cryptsetup luksDump --dump-json-metadata "$loop" | jq -r '.tokens[] | select(.type == "sdbootutil-tpm2-recovery") | .keyslots[0]')"
+
+	# The new board: another TPM2 seed, so another SRK
+	start_tpm
+	sdb tpm2-recovery-request --output "$workdir/request.json" || \
+		{ fail "tpm2-recovery-request failed: $(tail -n 5 "$workdir/out")"; return; }
+	"$here/escrow" "$workdir/request.json" /var/lib/sdbootutil/escrow /etc/sdbootutil/escrow.d/test.pem \
+		"$workdir/escrow.key" > "$workdir/answer.json" || { fail "the escrow failed"; return; }
+	sdb tpm2-recovery-restore --token "$workdir/answer.json" || \
+		{ fail "tpm2-recovery-restore failed: $(tail -n 5 "$workdir/out")"; return; }
+
+	# The boot measured the default UKI into PCR 11.  systemd-stub puts its signature where the token finds it
+	local uki
+	uki="$(bootctl list --json=short 2> /dev/null | jq -r 'first(.[] | select(.isDefault)) | .path')"
+	uki="$(sed -n 's/^uki \+//p' "$uki")"
+	[ -n "$uki" ] || { fail "the default entry is not a UKI"; return; }
+	objcopy -O binary --only-section=.pcrsig "$workdir/esp$uki" /etc/systemd/tpm2-pcr-signature.json
+	! unseals "$loop" "tpm2-signature=/etc/systemd/tpm2-pcr-signature.json" || fail "the recovery token opens the device before enter-initrd"
+	extend 11 "$(echo -n enter-initrd | sha256sum | cut -d' ' -f1)"
+	# Only the test device: the script looks at every LUKS2 device
+	mkdir -p "$workdir/bin"
+	printf '#!/bin/sh\necho %s\n' "$loop" > "$workdir/bin/blkid"
+	chmod +x "$workdir/bin/blkid"
+	PATH="$workdir/bin:$PATH" "$top/tpm2-recovery-initrd.sh" > "$workdir/out" 2>&1 || \
+		{ fail "tpm2-recovery-initrd failed: $(tail -n 5 "$workdir/out")"; return; }
+	grep -q "^Temporary slot" "$workdir/out" || { fail "no temporary slot: $(tail -n 5 "$workdir/out")"; return; }
+	keyctl id %user:cryptsetup > /dev/null 2>&1 || fail "the key of the temporary slot is not in the keyring"
+
+	# sdbootutil-tpm2-recovery.service: no password, the key is in the keyring
+	sdb enroll --method tpm2 || { fail "enroll of the new TPM2 failed: $(tail -n 5 "$workdir/out")"; return; }
+	sdb enroll --method tpm2-recovery || { fail "enroll of a new TPM2 recovery failed: $(tail -n 5 "$workdir/out")"; return; }
+	local tokens
+	tokens="$(cryptsetup luksDump --dump-json-metadata "$loop" | jq -c '[.tokens[] | {type, keyslots, r: .["sdbootutil-recovery"]}]')"
+	[ "$(jq '[.[] | select(.type == "systemd-tpm2")] | length' <<< "$tokens")" = 1 ] || fail "not one TPM2 slot: $tokens"
+	jq -e 'all(.[]; .r != true and .type != "sdbootutil-temp")' <<< "$tokens" > /dev/null || fail "the recovery token or the temporary slot stays: $tokens"
+	[ "$(jq -r '.[] | select(.type == "sdbootutil-tpm2-recovery") | .keyslots[0]' <<< "$tokens")" != "$old_slot" ] || \
+		fail "the TPM2 recovery slot has the old secret: $tokens"
+	! keyctl id %user:cryptsetup > /dev/null 2>&1 || fail "the key of the temporary slot stays in the keyring"
+	[ ! -e /run/sdbootutil/tpm2-recovery ] || fail "the flag of the recovery stays"
+	[ "$(jq -r .type /var/lib/sdbootutil/escrow/*.json | grep -cx tpm2-recovery)" = 2 ] || fail "the new TPM2 recovery slot is not escrowed"
+	unseals || fail "the new TPM2 does not open the device: $(tail -n 2 "$workdir/attach")"
+}
+
 # TPM2 and FIDO2 in one slot (systemd 263); needs a key, SWTPM_TEST_FIDO2_PIN if it has a PIN
 t_tpm2_fido2()
 {
@@ -530,7 +602,7 @@ t_tpm2_fido2()
 }
 
 setup
-[ "$#" -gt 0 ] || set -- t_enroll t_update t_deadlock t_pcr15 t_uki t_tpm_swap t_tpm2_fido2
+[ "$#" -gt 0 ] || set -- t_enroll t_update t_deadlock t_pcr15 t_uki t_tpm_swap t_tpm2_recovery t_tpm2_fido2
 for case in "$@"; do
 	case_failed=0 case_skipped=
 	cases=$((cases + 1))
