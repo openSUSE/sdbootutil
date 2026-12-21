@@ -121,8 +121,13 @@ start_tpm()
 {
 	[ ! -e "$workdir/swtpm.pid" ] || kill "$(cat "$workdir/swtpm.pid")" 2> /dev/null
 	rm -rf "$workdir/tpm"
-	mkdir -p "$workdir/tpm"
-	swtpm_setup --tpm2 --tpmstate "$workdir/tpm" --overwrite > /dev/null 2>&1
+	mkdir -p "$workdir/tpm" "$workdir/ca"
+	# An EK certificate, as a vTPM of libvirt has, from a CA of the test
+	printf 'statedir = %s\nsigningkey = %s/signkey.pem\nissuercert = %s/issuercert.pem\ncertserial = %s/certserial\n' \
+		"$workdir/ca" "$workdir/ca" "$workdir/ca" "$workdir/ca" > "$workdir/ca/localca.conf"
+	printf 'create_certs_tool = /usr/bin/swtpm_localca\ncreate_certs_tool_config = %s\ncreate_certs_tool_options = /dev/null\n' \
+		"$workdir/ca/localca.conf" > "$workdir/ca/setup.conf"
+	swtpm_setup --tpm2 --tpmstate "$workdir/tpm" --config "$workdir/ca/setup.conf" --create-ek-cert --overwrite > /dev/null 2>&1
 	# The PCRs are extended before the SRK is made, as at boot
 	power_on
 	# As systemd-tpm2-setup.service at boot, not --early (its key goes to a
@@ -543,13 +548,25 @@ t_tpm2_recovery()
 		{ fail "enroll of the TPM2 recovery failed: $(tail -n 5 "$workdir/out")"; return; }
 	local old_slot
 	old_slot="$(cryptsetup luksDump --dump-json-metadata "$loop" | jq -r '.tokens[] | select(.type == "sdbootutil-tpm2-recovery") | .keyslots[0]')"
+	# A real EK, for a forged request from another TPM2
+	tpm2_createek -c "$workdir/ek.ctx" -G rsa -u "$workdir/old-ek.pub" > /dev/null
+	tpm2_flushcontext -t
 
 	# The new board: another TPM2 seed, so another SRK
 	start_tpm
 	sdb tpm2-recovery-request --output "$workdir/request.json" || \
 		{ fail "tpm2-recovery-request failed: $(tail -n 5 "$workdir/out")"; return; }
+	jq -e '.["ek-certificate"]' "$workdir/request.json" > /dev/null || fail "the request has no EK certificate"
 	"$here/escrow" "$workdir/request.json" /var/lib/sdbootutil/escrow /etc/sdbootutil/escrow.d/test.pem \
 		"$workdir/escrow.key" > "$workdir/answer.json" || { fail "the escrow failed"; return; }
+	# The EK of another TPM2 with the SRK of this one: the answer does not open here
+	jq --arg ek "$(base64 -w0 < "$workdir/old-ek.pub")" '.["ek-public"] = $ek | .["ek-certificate"] = null' \
+		"$workdir/request.json" > "$workdir/forged.json"
+	"$here/escrow" "$workdir/forged.json" /var/lib/sdbootutil/escrow /etc/sdbootutil/escrow.d/test.pem \
+		"$workdir/escrow.key" > "$workdir/forged-answer.json" || { fail "the escrow failed on the forged request"; return; }
+	! sdb tpm2-recovery-restore --token "$workdir/forged-answer.json" || fail "the answer for another EK was restored"
+	! cryptsetup luksDump --dump-json-metadata "$loop" | jq -e 'any(.tokens[]; .["sdbootutil-recovery"])' > /dev/null || \
+		fail "the answer for another EK added a token"
 	sdb tpm2-recovery-restore --token "$workdir/answer.json" || \
 		{ fail "tpm2-recovery-restore failed: $(tail -n 5 "$workdir/out")"; return; }
 

@@ -155,14 +155,14 @@ List the encrypted devices that sdbootutil manages.
 On a new TPM2, from a rescue system with Secure Boot on: ask the escrow
 service to seal the TPM2 recovery slots for this TPM2.  The request has
 the LUKS2 UUIDs of the devices, the public key of the TPM2 (its SRK),
-and the Secure Boot measurements of the board (PCR 7).  Nothing in it
-is secret.  It goes to the escrow hook, or with *--output* _FILE_ to a
+its EK and the EK certificate, and the Secure Boot measurements of the
+board (PCR 7).  Nothing in it is secret.  It goes to the escrow hook, or with *--output* _FILE_ to a
 file, for an offline escrow.
 
 *tpm2-recovery-restore*::
 On the new TPM2, from the same rescue system: add the tokens that the
-escrow service sent (*--token* _FILE_) to the TPM2 recovery slots.  The
-disks stay closed.  The MOK list of a new board is empty, so the MOK
+escrow service sent (*--token* _FILE_) to the TPM2 recovery slots.  Only
+the TPM2 of the request opens that file.  The disks stay closed.  The MOK list of a new board is empty, so the MOK
 certificates of the installed system, which come in the same file, are
 imported.  Confirm them in MokManager at the next boot (see *Secure
 Boot commands*).  Running it again replaces the tokens.
@@ -508,9 +508,16 @@ Some firmware refuses a clear from Linux.  Then ask the firmware with
 
 The request is JSON.  *devices* has the LUKS2 UUID and the key slot of
 each recovery slot.  *srk-public* is the SRK of the new TPM2 (a
-TPM2B_PUBLIC, in base64).  *pcr7-firmware* has the PCR 7 events of the
-board, up to its separator: the event type, the SHA256 digest and the
-data.
+TPM2B_PUBLIC, in base64).  *ek-public* is its EK (a TPM2B_PUBLIC, in
+base64): the RSA EK, or the ECC one when only that one has a
+certificate.  *ek-certificate* is the EK certificate (DER, in base64),
+or null when the TPM2 has none.  *pcr7-firmware* has the PCR 7 events
+of the board, up to its separator: the event type, the SHA256 digest
+and the data.
+
+A software TPM2 can take any PCR value.  So the escrow service checks
+the EK certificate against the CAs of the TPM2 vendors.  Without a
+certificate, it needs another way to trust the EK.
 
 For each device, the escrow service:
 
@@ -523,9 +530,15 @@ For each device, the escrow service:
   policy: PCR 11 signed with the PCR 11 key for the policy reference
   *initrd*, and PCR 7.
 
-It answers with JSON: *type* "tpm2-recovery-token", *devices* (the
-LUKS2 UUID and the *systemd-tpm2* token of each device), and *mok* (the
-MOK certificates of the record).
+It answers with JSON: *type* "tpm2-recovery-token", *credential*,
+*devices*, and *mok* (the MOK certificates of the record).  *devices*
+is a list of the LUKS2 UUID and the *systemd-tpm2* token of each
+device, encrypted with *openssl enc -aes-256-cbc -pbkdf2*, in base64.
+The passphrase is the base64 of a random key of 32 bytes.
+*credential* is that key, wrapped with TPM2_MakeCredential for the EK
+and the name of the SRK, in the format of *tpm2_makecredential*, in
+base64.  The EK certificate alone can be copied.  The credential opens
+only in the TPM2 that has both keys (TPM2_ActivateCredential).
 
 The escrow service holds a secret that opens the device, with a copy of
 its LUKS2 header.

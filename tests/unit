@@ -551,6 +551,10 @@ t_tpm2_recovery_request()
 	have_tpm2() { :; }
 	tpm2_recovery_slots() { echo '[{"luks-uuid":"u1","keyslot":2}]'; }
 	systemd-analyze() { echo -n srk-public; }
+	tpm2_nvreadpublic() { [ "$1" = 0x01c0000a ]; }
+	tpm2_createek() { [ "$4" = ecc ] && echo -n ek-public > "$6"; }
+	tpm2_flush() { :; }
+	tpm2_nvread() { [ "$3" = 0x01c0000a ] && echo -n ek-cert; }
 	pcrlock() {
 		cat <<-'EOF'
 		[{"pcr": 7, "digests": [{"hashAlg": "sha256", "digest": "aa"}], "content": {"event_type": "EV_EFI_VARIABLE_DRIVER_CONFIG", "event_data": "01"}},
@@ -564,6 +568,8 @@ t_tpm2_recovery_request()
 	is "type" "tpm2-recovery-request" "$(jq -r .type "$arg_output")"
 	is "devices" '[{"luks-uuid":"u1","keyslot":2}]' "$(jq -c .devices "$arg_output")"
 	is "srk" "srk-public" "$(jq -r '."srk-public"' "$arg_output" | base64 -d)"
+	is "the EK with a certificate" "ek-public" "$(jq -r '."ek-public"' "$arg_output" | base64 -d)"
+	is "its certificate" "ek-cert" "$(jq -r '."ek-certificate"' "$arg_output" | base64 -d)"
 	is "firmware part" "aa:01 bb:00" "$(jq -r '[."pcr7-firmware"[] | "\(.digest):\(.data)"] | join(" ")' "$arg_output")"
 	sb=
 	out="$(tpm2_recovery_request 2>&1)" && fail "a request without Secure Boot"
@@ -585,6 +591,8 @@ t_tpm2_recovery_restore()
 	blkid() { [ "$2" = "$t_uuid" ] && echo "$t_dev"; }
 	mokutil() { case "$(cat "$2")" in old) echo "is already enrolled" ;; *) echo "is not enrolled" ;; esac; }
 	mok_request() { echo "$*" > "$workdir/mok-request"; }
+	# The swtpm test unwraps a real answer of the escrow
+	tpm2_recovery_devices() { jq -c .devices "$arg_token"; }
 	t_token_file() {
 		jq -n --arg u "$t_uuid" --arg s "$1" '{version: 1, type: "tpm2-recovery-token",
 			devices: [{"luks-uuid": $u, token: {type: "systemd-tpm2", keyslots: [$s], "tpm2-blob": "AAAA",
