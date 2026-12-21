@@ -1181,10 +1181,12 @@ mok_enroll()
 	touch "$marker"
 	# The next boot goes on after MokManager (see `uki_key_sync`)
 	systemctl --quiet enable sdbootutil-sync-mok.service 2> /dev/null || :
-	if [ "$cert" = "$secureboot_certificate_next" ]; then
+	if [ "$cert" != "$secureboot_certificate_next" ]; then
+		warn "Until then, the system boots the kernel and initrd entries"
+	elif private_key secureboot-private-key.pem > /dev/null 2>&1; then
 		warn "Until then, the current key signs the UKIs and their addons, so they still boot.  At the first boot after the enrollment, sdbootutil-sync-mok.service signs them with the new key"
 	else
-		warn "Until then, the system boots the kernel and initrd entries"
+		warn "Until then, the UKIs that are installed still boot, and new entries have the kernel and the initrd.  At the first boot after the enrollment, sdbootutil-sync-mok.service signs them with the new key"
 	fi
 }
 

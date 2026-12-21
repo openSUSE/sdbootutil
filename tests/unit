@@ -3802,9 +3802,16 @@ t_mok()
 	openssl req -new -x509 -nodes -newkey rsa:2048 -keyout /dev/null -subj /CN=next \
 		-out "$secureboot_certificate_next" 2> /dev/null
 	state=missing
+	private_key() { :; }
 	mok_enroll > "$workdir/out" 2>&1
 	says "the next certificate" "$(cat "$workdir/import")" "--import $tmpdir/sb-next.der"
 	says "the current key signs until then" "$(cat "$workdir/out")" "the current key signs the UKIs"
+	# A current key that does not open signs nothing
+	rm -f /var/lib/sdbootutil/mok-import
+	private_key() { false; }
+	state=missing
+	mok_enroll > "$workdir/out" 2>&1
+	says "a lost key: only the installed UKIs" "$(cat "$workdir/out")" "the UKIs that are installed still boot"
 	rm -f /var/lib/sdbootutil/mok-import
 	return 0
 }
