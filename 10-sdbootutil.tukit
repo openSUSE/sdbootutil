@@ -3,17 +3,45 @@
 shopt -s extglob nullglob
 set -e
 
-copy_regenerate_flag()
+# The initrd flags of the transaction, kept apart from the ones of the
+# host: a dropped transaction must leave nothing behind
+flags_dir()
 {
-    path="$1"
+    echo "/run/sdbootutil/regenerate-initrd.$1"
+}
 
-    if [ -e "$path"/run/regenerate-initrd ]; then
-	cp -a "$path"/run/regenerate-initrd /run
-    fi
+# The /run of the transaction is a tmpfs that is lost after each call
+move_regenerate_flags()
+{
+    local num="$2" flags=("$1"/run/regenerate-initrd/*)
+
+    [ "${#flags[@]}" -gt 0 ] || return 0
+    mkdir -p "$(flags_dir "$num")"
+    mv -f "${flags[@]}" "$(flags_dir "$num")"
+}
+
+# The boot files of the transaction go to the ESP when it is closed.  A
+# failure drops the transaction (unless tukit --keep)
+finalize_pre()
+{
+    local path="$1" num="$2" flags sdbootutil=/usr/bin/sdbootutil reuse=()
+
+    [ ! -x "$path"/usr/bin/sdbootutil ] || sdbootutil="$path"/usr/bin/sdbootutil
+    [ -x "$sdbootutil" ] && "$sdbootutil" is-installed || return 0
+    flags="$(flags_dir "$num")"
+    [ -z "$(ls -A "$flags" 2> /dev/null)" ] || reuse=(--no-reuse-initrd)
+    "$sdbootutil" --disable-predictions "${reuse[@]}" add-all-kernels "$num" < /dev/null
+}
+
+finalize_post()
+{
+    rm -rf "$(flags_dir "$1")"
 }
 
 abort_post()
 {
+    rm -rf "$(flags_dir "$1")"
+
     systemctl --quiet is-active sdbootutil-update-predictions.timer \
 	    && systemctl stop sdbootutil-update-predictions.timer || :
 
@@ -30,8 +58,11 @@ h()
 declare -A commands
 
 # t-u run and shell use tukit call, which runs execute-post
-commands['callExt-post']=copy_regenerate_flag
-commands['execute-post']=copy_regenerate_flag
+commands['callExt-post']=move_regenerate_flags
+commands['execute-post']=move_regenerate_flags
+commands['finalize-pre']=finalize_pre
+# "finalize-post <id> discarded" too: snapper delete removes its entries
+commands['finalize-post']=finalize_post
 commands['abort-post']=abort_post
 commands['help']=h
 
