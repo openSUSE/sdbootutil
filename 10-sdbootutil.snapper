@@ -138,13 +138,8 @@ set_default_snapshot()
 	sdbootutil="$(sdbootutil_bin "$num")"
 
 	if is_transactional; then
-		# The transaction is closed and kept.  The tukit plugin copied
-		# its initrd flags to /run.  They go first: add-all-kernels
-		# then reuses their new initrds instead of making them again
-		if [ -e /usr/lib/module-init-tools/regenerate-initrd-posttrans ]; then
-			/usr/lib/module-init-tools/regenerate-initrd-posttrans
-		fi
-
+		# The tukit plugin wrote the boot files of a transaction.  This
+		# adds what is missing, as after a rollback
 		"$sdbootutil" add-all-kernels --disable-predictions "$num"
 	fi
 
