@@ -1,6 +1,8 @@
 [Unit]
 Description=Update TPM predictions
 ConditionSecurity=tpm2
+# systemd-bless-boot renames the boot entry, and a run reads it
+After=systemd-bless-boot.service
 
 [Service]
 Type=exec

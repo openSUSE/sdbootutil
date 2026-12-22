@@ -3,6 +3,8 @@ Description=Enroll the new TPM2 after a TPM2 recovery
 # tpm2-recovery-initrd leaves it, with the key of its temporary slots
 ConditionPathExists=/run/sdbootutil/tpm2-recovery
 After=local-fs.target tpm2.target
+# systemd-bless-boot renames the boot entry, and a run reads it
+After=systemd-bless-boot.service
 Before=sdbootutil-update-predictions.service
 
 [Service]
