@@ -709,10 +709,12 @@ signs the UKIs and the addons from another system, and sign UKIs and
 addons that shim accepts.  *status* warns about it.  The key is not
 bound to the Secure Boot state (PCR 7).  Without disk encryption,
 whoever boots another system can also change this one, and use the key
-at its next boot.  And PCR 7 changes with an update of the Secure Boot
-databases (dbx, db, KEK) or of the SBAT level of shim: a bound key
-would be lost, and a new one would need a person at the console, in
-MokManager.
+at its next boot.  A firmware password, with booting from other devices
+turned off, makes this harder.  It does not stop someone who takes the
+disk out, changes it on another machine, and puts it back.  And PCR 7
+changes with an update of the Secure Boot databases (dbx, db, KEK) or
+of the SBAT level of shim: a bound key would be lost, and a new one
+would need a person at the console, in MokManager.
 
 == Examples
 
@@ -829,6 +831,8 @@ reboot
 
 Build and sign the UKIs in this system, with Secure Boot, on
 Tumbleweed without disk encryption.  Set *UKI*="local" first.
+Without disk encryption the key is not protected (see above), so
+anyone who can boot another system on the machine can sign with it.
 sdbootutil makes a key, and asks MokManager to enroll its certificate.
 At the next boot, MokManager asks for the root password: select
 "Enroll MOK", "Continue" and "Yes", type it, and select "Reboot".
