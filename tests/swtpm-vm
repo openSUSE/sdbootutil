@@ -1,0 +1,97 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
+#
+# Run tests/swtpm in a throwaway Tumbleweed VM: the Minimal-VM image
+# with systemd-boot, booted with qemu, KVM and UEFI.  tests/swtpm needs
+# an installed system with an ESP, and this one is lost at the end.
+#
+# Usage:
+#   tests/swtpm-vm [CASE...]
+#
+# SWTPM_VM_IMAGE: an image to use, instead of the download.
+# SWTPM_VM_PORT: the local port for ssh (10022).
+# Needs qemu-system-x86_64, qemu-img, OVMF, swtpm, mkisofs (or
+# genisoimage), ssh, and /dev/kvm.
+
+set -u
+
+here="$(cd "$(dirname "$0")" && pwd)"
+top="$(dirname "$here")"
+url=https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-kvm-and-xen-sdboot.qcow2
+packages=(swtpm libtss2-tcti-swtpm0 tpm2.0-tools jq keyutils python3-cryptography
+	  cryptsetup dosfstools e2fsprogs binutils openssl systemd-experimental)
+
+work="$(mktemp -d -p /var/tmp swtpm-vm.XXXXXX)" || exit 1
+cleanup()
+{
+	[ ! -e "$work/qemu.pid" ] || kill "$(cat "$work/qemu.pid")" 2> /dev/null
+	rm -rf "$work"
+}
+trap cleanup EXIT
+trap "exit 1" INT TERM HUP
+
+# OVMF of openSUSE, or of Debian and Ubuntu.  It must support Secure
+# Boot, or the variables of PCR 7 are missing.  The one of Debian needs SMM
+ovmf=/usr/share/qemu/ovmf-x86_64-4m-code.bin vars=/usr/share/qemu/ovmf-x86_64-4m-vars.bin smm=off
+[ -e "$ovmf" ] || ovmf=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd vars=/usr/share/OVMF/OVMF_VARS_4M.fd smm=on
+[ -e "$ovmf" ] || { echo "No OVMF found" >&2; exit 1; }
+mkiso="$(command -v mkisofs || command -v genisoimage)" || { echo "No mkisofs" >&2; exit 1; }
+
+image="${SWTPM_VM_IMAGE:-$work/image.qcow2}"
+[ -n "${SWTPM_VM_IMAGE:-}" ] || curl -fsSL --retry 5 -o "$image" "$url" || exit 1
+qemu-img create -q -f qcow2 -b "$(realpath "$image")" -F qcow2 "$work/disk.qcow2" || exit 1
+cp "$vars" "$work/vars.fd"
+
+# Combustion sets up the first boot: the ssh key and the packages
+ssh-keygen -q -t ed25519 -N "" -f "$work/id"
+mkdir -p "$work/config/combustion"
+cp "$work/id.pub" "$work/config/combustion/id.pub"
+cat > "$work/config/combustion/script" <<EOF
+#!/bin/bash
+# combustion: prepare network
+# Without this, disk-encryption-tool encrypts the root
+if [ "\${1-}" = "--prepare" ]; then
+	mkdir -p /run/credstore
+	echo no > /run/credstore/disk-encryption-tool-dracut.encrypt
+	exit 0
+fi
+exec > >(exec tee -a /dev/ttyS0) 2>&1
+set -e
+mkdir -p -m 700 /root/.ssh
+install -m 600 id.pub /root/.ssh/authorized_keys
+zypper -n --gpg-auto-import-keys in --no-recommends ${packages[*]}
+systemctl enable sshd
+restorecon -R /root/.ssh 2> /dev/null || :
+EOF
+chmod 755 "$work/config/combustion/script"
+# Without -R, "-" becomes "_" in the file names
+"$mkiso" -quiet -R -o "$work/combustion.iso" -V combustion "$work/config"
+
+# sdbootutil enrolls only on a system with a TPM2
+mkdir "$work/tpm"
+swtpm socket --tpm2 --tpmstate dir="$work/tpm" --ctrl type=unixio,path="$work/tpm.sock" \
+	--terminate --daemon || exit 1
+
+port="${SWTPM_VM_PORT:-10022}"
+qemu-system-x86_64 -machine q35,smm="$smm" -global driver=cfi.pflash01,property=secure,value="$smm" -accel kvm -cpu host -m 4096 -smp 2 \
+	-drive if=pflash,format=raw,readonly=on,file="$ovmf" \
+	-drive if=pflash,format=raw,file="$work/vars.fd" \
+	-drive if=virtio,format=qcow2,file="$work/disk.qcow2" \
+	-chardev socket,id=tpm,path="$work/tpm.sock" -tpmdev emulator,id=tpm,chardev=tpm -device tpm-crb,tpmdev=tpm \
+	-drive media=cdrom,format=raw,readonly=on,file="$work/combustion.iso" \
+	-netdev user,id=net0,hostfwd="tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=net0 \
+	-display none -serial file:"$work/serial.log" \
+	-daemonize -pidfile "$work/qemu.pid" || exit 1
+
+vm() { ssh -q -i "$work/id" -p "$port" -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o ConnectTimeout=5 root@127.0.0.1 "$@"; }
+
+# The first boot installs the packages
+for _ in $(seq 120); do
+	vm true 2> /dev/null && break
+	sleep 5
+done
+vm true || { echo "The VM did not start. Its console:" >&2; tail -n 50 "$work/serial.log" >&2; exit 1; }
+
+tar -C "$top" -c sdbootutil tpm2-recovery-initrd.sh tests | vm "mkdir -p /root/t && tar -C /root/t -x"
+vm "cd /root/t && tests/swtpm $*"
