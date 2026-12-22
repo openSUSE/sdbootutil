@@ -1,5 +1,6 @@
 # The tests of every commit: shellcheck, and tests/unit as root and
-# without root.  They run in Tumbleweed, as the code needs its systemd
+# without root.  They run in Tumbleweed, as the code needs its systemd.
+# tests/swtpm runs in a VM, for the last commit only
 name: tests
 
 on:
@@ -66,7 +67,7 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck -S style sdbootutil
-          shellcheck -S warning tests/unit tests/swtpm
+          shellcheck -S warning tests/unit tests/swtpm tests/swtpm-vm
       - name: unit, as root
         run: tests/unit
       # 77: the tests skipped themselves (an older commit needs root)
@@ -74,3 +75,21 @@ jobs:
         run: |
           chmod -R a+rX .
           runuser -u nobody -- env HOME=/tmp tests/unit || [ "$?" = 77 ]
+
+  # tests/swtpm needs an installed system with an ESP, so a VM
+  swtpm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Install
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm genisoimage
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: swtpm
+        run: tests/swtpm-vm

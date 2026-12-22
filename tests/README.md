@@ -194,6 +194,11 @@ skip t_tpm2_fido2: no FIDO2 key
 8 cases, 0 failed, 1 skipped
 ```
 
+`tests/swtpm-vm` runs it in a throwaway VM, with no test system at
+hand: the Tumbleweed Minimal-VM image with systemd-boot, qemu, KVM and
+a TPM2 from swtpm.  The CI runs it for the last commit.  `t_uki` and
+`t_tpm2_recovery` skip until Tumbleweed has systemd 263.
+
 Every swtpm gets an EK certificate from a CA in the work directory, as
 a vTPM of libvirt does.
 
