@@ -6950,10 +6950,12 @@ generate_tpm2_predictions_pcrlock()
 	elif show_generated_recovery_pin output; then
 		# An enrolled recovery key equals the old recovery PIN.
 		# This new PIN is a different secret, and the value
-		# printed above is its only copy
+		# printed above is its only copy.  An escrowed recovery key
+		# was never the recovery PIN
 		local rdev
 		for rdev in "${tracked_devices[@]}"; do
 			have_slot "$rdev" "recovery" || continue
+			! recovery_key_escrowed "$rdev" || continue
 			warn "There is already a recovery key for $rdev"
 			warn "The recovery key and the recovery PIN are now different"
 			break
