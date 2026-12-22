@@ -45,6 +45,13 @@ script.  Then `sdbootutil-enroll.service` enrolls the methods in the
 `sdbootutil-enroll.*` credentials.  The scripts store them with
 `systemd-creds`, encrypted with the TPM2 and the host key.
 
+With `escrow.pem` next to the script, `fde-tpm2` escrows the recovery
+key and the recovery PIN instead of showing them (see "Escrow" in
+sdbootutil(8)).  The records wait in /var/lib/sdbootutil/escrow until
+they are collected, or until the escrow hook of a package uploads them.
+The TPM2 recovery slot is enrolled later, by hand, from a boot of a UKI
+with Secure Boot: `sdbootutil enroll --method tpm2-recovery`.
+
 `uki-packages` needs the network, to install the package with the UKI.
 
 sdbootutil never makes the key of the UKIs in the image or in

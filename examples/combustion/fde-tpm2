@@ -40,6 +40,13 @@ store sdbootutil-enroll.rk 1
 # store sdbootutil-enroll.tpm2+pin+fido2 "SECRET_PIN"
 [ -z "$umount_var" ] || umount /var
 
+# Escrow the recovery key and the recovery PIN instead of showing them:
+# put the certificate of the escrow service next to this script
+if [ -e escrow.pem ]; then
+	mkdir -p /etc/sdbootutil/escrow.d
+	cp escrow.pem /etc/sdbootutil/escrow.d/
+fi
+
 echo "root:$ROOT_HASH" | chpasswd -e
 
 exec 1>&- 2>&-; wait
