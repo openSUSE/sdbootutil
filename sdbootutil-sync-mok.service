@@ -5,6 +5,8 @@ After=local-fs.target tpm2.target
 # At first boot, jeos-firstboot sets the root password and the kind of
 # boot entry first
 After=jeos-firstboot.service
+# systemd-bless-boot renames the boot entry, and a run reads it
+After=systemd-bless-boot.service
 
 [Service]
 Type=oneshot
