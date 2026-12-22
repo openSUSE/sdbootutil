@@ -60,7 +60,9 @@ exec > >(exec tee -a /dev/ttyS0) 2>&1
 set -e
 mkdir -p -m 700 /root/.ssh
 install -m 600 id.pub /root/.ssh/authorized_keys
-zypper -n --gpg-auto-import-keys in --no-recommends ${packages[*]}
+# 107: a package script failed.  The %posttrans of swtpm-selinux fails
+# here, but the packages are installed
+zypper -n --gpg-auto-import-keys in --no-recommends ${packages[*]} || [ \$? = 107 ]
 systemctl enable sshd
 restorecon -R /root/.ssh 2> /dev/null || :
 EOF
