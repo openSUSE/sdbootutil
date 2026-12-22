@@ -427,6 +427,7 @@ t_erk_escrow_fails()
 # shellcheck disable=SC2034  # read by the sourced library
 t_etr_escrow()
 {
+	needs_ask_password
 	CURRENT_PW="$BOOTSTRAP" load
 	local escrow_vendor_dir="$workdir/etr-usr" escrow_admin_dir="$workdir/etr-etc" escrow_dir="$workdir/etr-escrow"
 	local escrow_hook="$workdir/etr-no-hook" tmpdir="$workdir/tmp" record secret slot first arg_method
@@ -465,6 +466,7 @@ t_etr_escrow()
 # shellcheck disable=SC2034  # read by the sourced library
 t_etr_escrow_fails()
 {
+	needs_ask_password
 	CURRENT_PW="$BOOTSTRAP" load
 	local escrow_vendor_dir="$workdir/etr2-usr" escrow_admin_dir="$workdir/etr2-etc" escrow_dir="$workdir/etr2-escrow"
 	local escrow_hook="$workdir/etr-no-hook" tmpdir="$workdir/tmp" before
