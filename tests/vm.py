@@ -241,8 +241,9 @@ restorecon -R /etc 2> /dev/null || :"""
             # wait=on: qemu starts the VM after the harness connects
             "-chardev", f"socket,id=dbg,path={w}/debugcon.sock,server=on,wait=on",
             "-device", "isa-debugcon,iobase=0x402,chardev=dbg",
-            "-nic", "none", "-display", "none",
-        ])
+            # Outgoing only, for zypper.  ssh goes over vsock
+            "-nic", "user,model=virtio-net-pci", "-display", "none",
+        ], stdout=open(f"{w}/qemu.log", "w"), stderr=subprocess.STDOUT)
         self.started = time.monotonic()
         threading.Thread(target=self._console, daemon=True).start()
         threading.Thread(target=self._debugcon, daemon=True).start()
