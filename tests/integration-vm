@@ -21,13 +21,19 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "int
 import vm as vmlib  # noqa: E402
 
 parser = argparse.ArgumentParser()
-parser.add_argument("scenario")
+parser.add_argument("scenario", nargs="?")
+parser.add_argument("--build", metavar="DIR", help="only build the RPMs into DIR, for --rpms")
 parser.add_argument("--image", default="tw-sdboot", help="a name of vm.IMAGES, or a qcow2 file")
 parser.add_argument("--artifacts", help="where the logs go on a failure (default: in the work directory)")
 parser.add_argument("--keep", action="store_true", help="keep the work directory")
 parser.add_argument("--rpms", help="use the RPMs in this directory, instead of a build")
 parser.add_argument("--hold", action="store_true", help="on a failure, leave the VM running")
 args = parser.parse_args()
+if args.build:
+    vmlib.log("version", vmlib.build_rpms(args.build))
+    sys.exit(0)
+if not args.scenario:
+    parser.error("a scenario is needed")
 
 image = args.image
 if image in vmlib.IMAGES:
