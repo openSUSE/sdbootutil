@@ -76,10 +76,12 @@ swtpm socket --tpm2 --tpmstate dir="$work/tpm" --ctrl type=unixio,path="$work/tp
 	--terminate --daemon || exit 1
 
 port="${SWTPM_VM_PORT:-10022}"
+# The disk boots first.  A boot from the CD (combustion, not bootable)
+# fails with read errors, and then OVMF can stop measuring the boot
 qemu-system-x86_64 -machine q35,smm="$smm" -global driver=cfi.pflash01,property=secure,value="$smm" -accel kvm -cpu host -m 4096 -smp 2 \
 	-drive if=pflash,format=raw,readonly=on,file="$ovmf" \
 	-drive if=pflash,format=raw,file="$work/vars.fd" \
-	-drive if=virtio,format=qcow2,file="$work/disk.qcow2" \
+	-drive if=none,id=disk,format=qcow2,file="$work/disk.qcow2" -device virtio-blk-pci,drive=disk,bootindex=1 \
 	-chardev socket,id=tpm,path="$work/tpm.sock" -tpmdev emulator,id=tpm,chardev=tpm -device tpm-crb,tpmdev=tpm \
 	-drive media=cdrom,format=raw,readonly=on,file="$work/combustion.iso" \
 	-netdev user,id=net0,hostfwd="tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=net0 \
