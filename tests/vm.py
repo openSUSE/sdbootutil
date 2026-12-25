@@ -1,0 +1,398 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
+#
+# A throwaway VM for the integration tests: qemu with KVM, OVMF and a
+# swtpm on the host.  The host talks to it over vsock: systemd sends
+# its boot messages there, and ssh goes through socat.  The serial
+# console is read to see a passphrase prompt, and written to answer it.
+
+import base64
+import os
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+
+TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PASSWORD = "linux"
+
+IMAGES = {
+    "tw-sdboot": "https://download.opensuse.org/tumbleweed/appliances/"
+                 "openSUSE-Tumbleweed-Minimal-VM.x86_64-kvm-and-xen-sdboot.qcow2",
+}
+
+CONTAINER = "registry.opensuse.org/opensuse/tumbleweed"
+# Builds the RPMs of the working tree, with the version in $VERSION
+BUILD = r"""
+set -e
+zypper -n --gpg-auto-import-keys in --no-recommends rpm-build tar > /dev/null
+d="sdbootutil-$VERSION"
+mkdir -p /root/rpmbuild/SOURCES "/root/$d"
+tar -C /src --exclude=./.git --exclude='./id_detc*' -c . | tar -C "/root/$d" -x
+sed -i "s/^Version:.*/Version:        $VERSION/" "/root/$d/sdbootutil.spec"
+tar -C /root -cf "/root/rpmbuild/SOURCES/$d.tar" "$d"
+mapfile -t deps < <(rpmspec -q --buildrequires "/root/$d/sdbootutil.spec")
+zypper -n in --no-recommends "${deps[@]}" > /dev/null
+rpmbuild -bb --nocheck --define "_topdir /root/rpmbuild" "/root/$d/sdbootutil.spec" > /out/rpmbuild.log 2>&1
+cp /root/rpmbuild/RPMS/noarch/*.rpm /out/
+# The owner of the host directory, also for a rootless podman
+chown -R --reference=/out /out
+"""
+
+
+def build_rpms(out):
+    """Build the RPMs of the working tree into out.  Returns the version."""
+    engine = shutil.which("podman") or shutil.which("docker")
+    version = time.strftime("9999.%Y%m%d%H%M%S")
+    os.makedirs(out, exist_ok=True)
+    subprocess.run([engine, "run", "--rm", "--security-opt", "label=disable",
+                    "-v", f"{TOP}:/src:ro", "-v", f"{out}:/out",
+                    "-e", f"VERSION={version}",
+                    CONTAINER, "bash", "-c", BUILD], check=True)
+    return version
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+class Failure(Exception):
+    pass
+
+
+class Infra(Failure):
+    """A failure of the test setup, not of the code under test."""
+
+
+class VM:
+    def __init__(self, image, work=None, rpms=None):
+        self.image = image
+        self.rpms = rpms
+        self.work = work or tempfile.mkdtemp(prefix="integration.", dir="/var/tmp")
+        self.cid = 3 + os.getpid() % 100000 * 10
+        self.messages = []
+        self.prompts = 0
+        self.console_bytes = 0
+        self.slow = False
+        self.boot_log = 0
+        self.qemu = None
+        self.serial = None
+        self.serial_log = open(f"{self.work}/serial.log", "ab")
+        self.lock = threading.Condition()
+
+    # The combustion script, with the files under test before its last
+    # line.  The image boots with console=tty0 last: a passphrase prompt
+    # would only go to the VGA console
+    # The combustion script, with the test part before its last line.
+    # The image boots with console=tty0 last: a passphrase prompt would
+    # only go to the VGA console
+    def combustion(self, script, version, need):
+        lines = script.rstrip("\n").split("\n")
+        block = f"""# TEST ONLY: the package under test, ssh over vsock, the serial console
+# The built subpackages that the image has, and the ones in need
+sel=()
+for f in rpms/*.rpm; do
+	n="$(rpm -qp --qf '%{{NAME}}' "$f")"
+	if rpm -q --quiet "$n" || [[ " {' '.join(need)} " == *" $n "* ]]; then
+		sel+=("$f")
+	else
+		echo "TEST: not installed: $n"
+	fi
+done
+rpm -U "${{sel[@]}}" > /etc/integration-rpm.log 2>&1 || cp /etc/integration-rpm.log /etc/integration-rpm.failed
+# A renamed subpackage leaves an old one of the image
+old="$(rpm -qa --qf '%{{NAME}} %{{VERSION}} %{{SOURCERPM}}\n' | while read -r n v s; do
+	[[ "$s" != sdbootutil-[0-9]* || "$v" = {version} ]] || echo "$n-$v"; done)"
+[ -z "$old" ] || echo "From the image, not from the tree (renamed?): $old" >> /etc/integration-rpm.failed
+cat > /etc/systemd/system/sshd-vsock.socket <<'EOF'
+[Socket]
+ListenStream=vsock::22
+Accept=yes
+[Install]
+WantedBy=sockets.target
+EOF
+cat > /etc/systemd/system/sshd-vsock@.service <<'EOF'
+[Service]
+ExecStartPre=/usr/bin/ssh-keygen -A
+ExecStart=-/usr/sbin/sshd -i
+StandardInput=socket
+EOF
+systemctl enable sshd-vsock.socket
+sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /etc/kernel/cmdline
+restorecon -R /etc 2> /dev/null || :"""
+        return "\n".join(lines[:-1] + [block] + lines[-1:]) + "\n"
+
+    def create(self, script, need=()):
+        w = self.work
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", os.path.realpath(self.image),
+                        "-F", "qcow2", f"{w}/disk.qcow2"], check=True)
+        ovmf, vars_, self.smm = "/usr/share/qemu/ovmf-x86_64-4m-code.bin", "/usr/share/qemu/ovmf-x86_64-4m-vars.bin", "off"
+        if not os.path.exists(ovmf):
+            ovmf, vars_, self.smm = "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd", "on"
+        self.ovmf = ovmf
+        shutil.copy(vars_, f"{w}/vars.fd")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f"{w}/id"], check=True)
+
+        conf = f"{w}/config/combustion"
+        if self.rpms:
+            shutil.copytree(self.rpms, f"{conf}/rpms")
+            version = next(re.match(r"sdbootutil-(\d[^-]*)-", f).group(1)
+                           for f in os.listdir(f"{conf}/rpms") if re.match(r"sdbootutil-\d", f))
+        else:
+            log("building the RPMs")
+            version = build_rpms(f"{conf}/rpms")
+        if os.path.exists(f"{conf}/rpms/rpmbuild.log"):
+            os.remove(f"{conf}/rpms/rpmbuild.log")
+        with open(f"{conf}/script", "w") as f:
+            f.write(self.combustion(script, version, need))
+        os.chmod(f"{conf}/script", 0o755)
+        mkiso = shutil.which("mkisofs") or shutil.which("genisoimage")
+        # Without -R, "-" becomes "_" in the file names
+        subprocess.run([mkiso, "-quiet", "-R", "-o", f"{w}/combustion.iso", "-V", "combustion", f"{w}/config"],
+                       check=True)
+
+        os.makedirs(f"{w}/tpm")
+        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", f"dir={w}/tpm",
+                        "--ctrl", f"type=unixio,path={w}/tpm.sock", "--terminate", "--daemon"], check=True)
+
+    def _listen(self, s):
+        while True:
+            c, _ = s.accept()
+            data = b""
+            while chunk := c.recv(4096):
+                data += chunk
+            c.close()
+            with self.lock:
+                self.messages.append(data.decode(errors="replace"))
+                self.lock.notify_all()
+
+    # A passphrase prompt is answered, so the boot ends and the logs
+    # can be collected.  It is counted: the caller decides if it is wrong
+    def _console(self):
+        # The socket file can exist before qemu listens on it
+        while True:
+            try:
+                self.serial = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.serial.connect(f"{self.work}/serial.sock")
+                break
+            except OSError:
+                if self.qemu.poll() is not None:
+                    return
+                time.sleep(0.1)
+        tail = b""
+        while data := self.serial.recv(4096):
+            self.console_bytes += len(data)
+            self.serial_log.write(data)
+            self.serial_log.flush()
+            tail = (tail + data)[-512:]
+            if re.search(rb"Please enter (passphrase|PIN|password)[^\n]*: *$", tail):
+                with self.lock:
+                    self.prompts += 1
+                log("console: a passphrase prompt, typing it")
+                self.serial.sendall(PASSWORD.encode() + b"\r")
+                tail = b""
+
+    def _debugcon(self):
+        while True:
+            try:
+                d = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                d.connect(f"{self.work}/debugcon.sock")
+                break
+            except OSError:
+                if self.qemu.poll() is not None:
+                    return
+                time.sleep(0.05)
+        with open(f"{self.work}/ovmf.log", "w") as f:
+            for line in d.makefile("rb"):
+                f.write(f"{time.monotonic() - self.started:8.2f} {line.decode(errors='replace')}")
+                f.flush()
+
+    def start(self):
+        w = self.work
+        s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+        s.bind((socket.VMADDR_CID_ANY, socket.VMADDR_PORT_ANY))
+        s.listen()
+        port = s.getsockname()[1]
+        threading.Thread(target=self._listen, args=(s,), daemon=True).start()
+        key = base64.b64encode(open(f"{w}/id.pub", "rb").read()).decode()
+        self.qemu = subprocess.Popen([
+            "qemu-system-x86_64", "-machine", f"q35,smm={self.smm}",
+            "-global", f"driver=cfi.pflash01,property=secure,value={self.smm}",
+            "-accel", "kvm", "-cpu", "host", "-m", "4096", "-smp", "2",
+            "-drive", f"if=pflash,format=raw,readonly=on,file={self.ovmf}",
+            "-drive", f"if=pflash,format=raw,file={w}/vars.fd",
+            # The disk boots first.  A boot from the CD (combustion, not
+            # bootable) fails with read errors, and then OVMF can find the
+            # TPM in "Device Error" and stop measuring the boot
+            "-drive", f"if=none,id=disk,format=qcow2,file={w}/disk.qcow2",
+            "-device", "virtio-blk-pci,drive=disk,bootindex=1",
+            "-drive", f"media=cdrom,format=raw,readonly=on,file={w}/combustion.iso",
+            "-chardev", f"socket,id=tpm,path={w}/tpm.sock", "-tpmdev", "emulator,id=tpm,chardev=tpm",
+            "-device", "tpm-crb,tpmdev=tpm",
+            "-device", f"vhost-vsock-pci,guest-cid={self.cid}",
+            "-smbios", f"type=11,value=io.systemd.credential:vmm.notify_socket=vsock-stream:2:{port}",
+            "-smbios", f"type=11,value=io.systemd.credential.binary:ssh.authorized_keys.root={key}",
+            "-chardev", f"socket,id=ser,path={w}/serial.sock,server=on,wait=off", "-serial", "chardev:ser",
+            "-monitor", f"unix:{w}/monitor.sock,server=on,wait=off",
+            # The log of OVMF, with the time of each line (_debugcon).
+            # wait=on: qemu starts the VM after the harness connects
+            "-chardev", f"socket,id=dbg,path={w}/debugcon.sock,server=on,wait=on",
+            "-device", "isa-debugcon,iobase=0x402,chardev=dbg",
+            "-nic", "none", "-display", "none",
+        ])
+        self.started = time.monotonic()
+        threading.Thread(target=self._console, daemon=True).start()
+        threading.Thread(target=self._debugcon, daemon=True).start()
+
+    def wait_message(self, text, timeout):
+        """Wait for a message of PID 1 that contains text."""
+        end = time.monotonic() + timeout
+        with self.lock:
+            while not any(text in m for m in self.messages):
+                left = end - time.monotonic()
+                if left <= 0 or self.qemu.poll() is not None:
+                    raise Failure(f"No '{text}' from the VM in {timeout} s")
+                if self.console_bytes == 0 and not self.slow and time.monotonic() - self.started > 120:
+                    self.slow = True
+                    self.monitor(f"screendump {self.work}/screen.ppm")
+                    with open(f"{self.work}/registers.txt", "w") as f:
+                        f.write(self.monitor("info registers -a"))
+                    log("warning: nothing on the serial console in 120 s, see ovmf.log")
+                self.lock.wait(min(left, 1))
+
+    def monitor(self, cmd):
+        """Run a command of the qemu monitor, and return its output."""
+        m = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        m.settimeout(10)
+        out = b""
+        try:
+            m.connect(f"{self.work}/monitor.sock")
+            m.sendall(cmd.encode() + b"\n")
+            time.sleep(2)
+            while chunk := m.recv(65536):
+                out += chunk
+        except OSError:
+            pass
+        m.close()
+        return out.decode(errors="replace")
+
+    def ssh(self, cmd, check=True, timeout=600):
+        r = subprocess.run(["ssh", "-q", "-i", f"{self.work}/id", "-o", "UserKnownHostsFile=/dev/null",
+                            "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10",
+                            "-o", f"ProxyCommand=socat - VSOCK-CONNECT:{self.cid}:22",
+                            "-o", "ProxyUseFdpass=no", f"root@vsock/{self.cid}", cmd],
+                           capture_output=True, text=True, timeout=timeout)
+        if check and r.returncode != 0:
+            raise Failure(f"'{cmd}' failed ({r.returncode}): {r.stderr.strip()}")
+        return r
+
+    def wait_boot(self, timeout=900):
+        """Wait for the end of the boot, and for ssh.  Returns the prompts typed."""
+        prompts = self.prompts
+        self.wait_message("READY=1", timeout)
+        # qemu can lose the reply of swtpm to a TPM command (seen with
+        # qemu 11.1.3).  OVMF then disables the TPM, and the boot is not
+        # measured
+        with open(f"{self.work}/ovmf.log", errors="replace") as f:
+            f.seek(self.boot_log)
+            if "Disable TPM" in f.read():
+                raise Infra("OVMF disabled the TPM in this boot (Device Error), see ovmf.log")
+        end = time.monotonic() + 120
+        while self.ssh("true", check=False, timeout=30).returncode != 0:
+            if time.monotonic() > end:
+                raise Failure("No ssh after the boot")
+            time.sleep(2)
+        return self.prompts - prompts
+
+    def reboot(self):
+        with self.lock:
+            self.messages.clear()
+        self.boot_log = os.path.getsize(f"{self.work}/ovmf.log")
+        self.ssh("systemctl reboot", check=False)
+        self.wait_message("X_SYSTEMD_SHUTDOWN=reboot", 120)
+        with self.lock:
+            self.messages.clear()
+        return self.wait_boot()
+
+    def collect(self, dest):
+        """Copy the logs of the VM into dest.  Never fails."""
+        os.makedirs(dest, exist_ok=True)
+        for f in ("serial.log", "ovmf.log", "screen.ppm", "registers.txt"):
+            if os.path.exists(f"{self.work}/{f}"):
+                shutil.copy(f"{self.work}/{f}", dest)
+        try:
+            r = subprocess.run(
+                ["ssh", "-q", "-i", f"{self.work}/id", "-o", "UserKnownHostsFile=/dev/null",
+                 "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10",
+                 "-o", f"ProxyCommand=socat - VSOCK-CONNECT:{self.cid}:22", "-o", "ProxyUseFdpass=no",
+                 f"root@vsock/{self.cid}",
+                 "d=$(mktemp -d); journalctl -b -o short-monotonic > $d/journal.txt 2>&1;"
+                 " journalctl -o short-monotonic > $d/journal-all.txt 2>&1;"
+                 " sdbootutil status > $d/status.txt 2>&1; systemctl --failed > $d/failed.txt 2>&1;"
+                 " bootctl status > $d/bootctl.txt 2>&1; efibootmgr -v > $d/efibootmgr.txt 2>&1;"
+                 " /usr/lib/systemd/systemd-pcrlock log > $d/pcrlock-log.txt 2>&1;"
+                 " ls -lR /var/lib/pcrlock.d > $d/pcrlock.d.txt 2>&1;"
+                 " cp /sys/kernel/security/tpm0/binary_bios_measurements $d/ 2> /dev/null;"
+                 " cp -a /var/log/audit/audit.log /var/lib/systemd/pcrlock.json /etc/crypttab"
+                 " /etc/kernel/cmdline $d/ 2> /dev/null;"
+                 " tar -C $d -c . ; rm -rf $d"],
+                capture_output=True, timeout=300)
+            subprocess.run(["tar", "-C", dest, "-x"], input=r.stdout)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            log("collect:", e)
+
+    def stop(self):
+        if self.qemu and self.qemu.poll() is None:
+            self.qemu.terminate()
+            try:
+                self.qemu.wait(30)
+            except subprocess.TimeoutExpired:
+                self.qemu.kill()
+
+    def hold(self):
+        """Leave the VM running, for a look after a failure."""
+        with open(f"{self.work}/ssh", "w") as f:
+            f.write(f"""#!/bin/sh
+exec ssh -i {self.work}/id -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no \\
+    -o 'ProxyCommand=socat - VSOCK-CONNECT:{self.cid}:22' -o ProxyUseFdpass=no root@vsock/{self.cid} "$@"
+""")
+        os.chmod(f"{self.work}/ssh", 0o755)
+        log(f"the VM runs (qemu pid {self.qemu.pid}): {self.work}/ssh; stop it with kill {self.qemu.pid}")
+
+    def remove(self):
+        shutil.rmtree(self.work, ignore_errors=True)
+
+
+def check_rpms(vm):
+    """The guard of the package under test, after the first boot."""
+    r = vm.ssh("cat /etc/integration-rpm.failed", check=False)
+    if r.returncode == 0:
+        raise Failure(f"the package under test is not installed: {r.stdout.strip()}")
+
+
+# The checks after each boot
+def check_boot(vm, prompts, expect_prompts=0):
+    errors = []
+    if prompts != expect_prompts:
+        errors.append(f"{prompts} passphrase prompts on the console, expected {expect_prompts}")
+    devices = vm.ssh("awk '!/^#/ && NF {print $1}' /etc/crypttab").stdout.split()
+    unlocks = vm.ssh("journalctl -b -o cat | grep -c 'TPM2 token unlocks' || :").stdout.strip()
+    if expect_prompts == 0 and int(unlocks or 0) < len(devices):
+        errors.append(f"the TPM2 opened {unlocks} of {len(devices)} devices")
+    result = vm.ssh("systemctl show -P Result sdbootutil-update-predictions.service").stdout.strip()
+    if result not in ("success", ""):
+        errors.append(f"sdbootutil-update-predictions.service: {result}")
+    failed = vm.ssh("systemctl --failed --no-legend --plain").stdout.strip()
+    if failed:
+        errors.append(f"failed units: {failed}")
+    avc = vm.ssh("grep denied /var/log/audit/audit.log 2> /dev/null | grep -c permissive=0 || :").stdout.strip()
+    if int(avc or 0):
+        errors.append(f"{avc} enforced AVC denials")
+    r = vm.ssh("sdbootutil status", check=False)
+    if r.returncode != 0:
+        errors.append(f"sdbootutil status exits {r.returncode}")
+    if errors:
+        raise Failure("; ".join(errors))
