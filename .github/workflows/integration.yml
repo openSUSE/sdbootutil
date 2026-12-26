@@ -39,9 +39,14 @@ jobs:
       fail-fast: false
       # The concurrent jobs are shared by the whole organization
       max-parallel: 4
+      # Every scenario on one image, the main ones on the others
       matrix:
-        scenario: [enroll, kernel, rollback, pin, recovery]
-        image: [tw-sdboot]
+        scenario: [enroll, kernel]
+        image: [tw-sdboot, tw-grub-bls, microos-sdboot, microos-grub-bls]
+        include:
+          - {scenario: rollback, image: tw-sdboot}
+          - {scenario: pin, image: tw-sdboot}
+          - {scenario: recovery, image: tw-sdboot}
     steps:
       - name: Install
         run: |
