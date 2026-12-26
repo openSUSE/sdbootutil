@@ -19,9 +19,12 @@ import time
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PASSWORD = "linux"
 
+APPLIANCES = "https://download.opensuse.org/tumbleweed/appliances/"
 IMAGES = {
-    "tw-sdboot": "https://download.opensuse.org/tumbleweed/appliances/"
-                 "openSUSE-Tumbleweed-Minimal-VM.x86_64-kvm-and-xen-sdboot.qcow2",
+    "tw-sdboot": APPLIANCES + "openSUSE-Tumbleweed-Minimal-VM.x86_64-kvm-and-xen-sdboot.qcow2",
+    "tw-grub-bls": APPLIANCES + "openSUSE-Tumbleweed-Minimal-VM.x86_64-kvm-and-xen-grub-bls.qcow2",
+    "microos-sdboot": APPLIANCES + "openSUSE-MicroOS.x86_64-kvm-and-xen-sdboot.qcow2",
+    "microos-grub-bls": APPLIANCES + "openSUSE-MicroOS.x86_64-kvm-and-xen-grub-bls.qcow2",
 }
 
 CONTAINER = "registry.opensuse.org/opensuse/tumbleweed"
