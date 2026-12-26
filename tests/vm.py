@@ -74,7 +74,7 @@ class VM:
         self.work = work or tempfile.mkdtemp(prefix="integration.", dir="/var/tmp")
         self.cid = 3 + os.getpid() % 100000 * 10
         self.messages = []
-        self.prompts = 0
+        self.prompts = []
         self.console_bytes = 0
         self.slow = False
         self.boot_log = 0
@@ -83,9 +83,6 @@ class VM:
         self.serial_log = open(f"{self.work}/serial.log", "ab")
         self.lock = threading.Condition()
 
-    # The combustion script, with the files under test before its last
-    # line.  The image boots with console=tty0 last: a passphrase prompt
-    # would only go to the VGA console
     # The combustion script, with the test part before its last line.
     # The image boots with console=tty0 last: a passphrase prompt would
     # only go to the VGA console
@@ -188,10 +185,14 @@ restorecon -R /etc 2> /dev/null || :"""
             self.serial_log.write(data)
             self.serial_log.flush()
             tail = (tail + data)[-512:]
-            if re.search(rb"Please enter (passphrase|PIN|password)[^\n]*: *$", tail):
+            # "Please enter passphrase for disk root:", "Please enter TPM2
+            # PIN: (press TAB for no echo)"
+            m = re.search(rb"Please enter [^\n:]*(passphrase|PIN|password)[^\n:]*:", tail)
+            if m:
+                prompt = m.group(0).decode(errors="replace").strip()
                 with self.lock:
-                    self.prompts += 1
-                log("console: a passphrase prompt, typing it")
+                    self.prompts.append(prompt)
+                log(f"console: '{prompt}', typing it")
                 self.serial.sendall(PASSWORD.encode() + b"\r")
                 tail = b""
 
@@ -292,7 +293,7 @@ restorecon -R /etc 2> /dev/null || :"""
 
     def wait_boot(self, timeout=900):
         """Wait for the end of the boot, and for ssh.  Returns the prompts typed."""
-        prompts = self.prompts
+        prompts = len(self.prompts)
         self.wait_message("READY=1", timeout)
         # qemu can lose the reply of swtpm to a TPM command (seen with
         # qemu 11.1.3).  OVMF then disables the TPM, and the boot is not
@@ -306,7 +307,7 @@ restorecon -R /etc 2> /dev/null || :"""
             if time.monotonic() > end:
                 raise Failure("No ssh after the boot")
             time.sleep(2)
-        return self.prompts - prompts
+        return self.prompts[prompts:]
 
     def reboot(self):
         with self.lock:
@@ -374,14 +375,14 @@ def check_rpms(vm):
         raise Failure(f"the package under test is not installed: {r.stdout.strip()}")
 
 
-# The checks after each boot
-def check_boot(vm, prompts, expect_prompts=0):
+# The checks after each boot.  expect: a word of each prompt, in order
+def check_boot(vm, prompts, expect=()):
     errors = []
-    if prompts != expect_prompts:
-        errors.append(f"{prompts} passphrase prompts on the console, expected {expect_prompts}")
+    if len(prompts) != len(expect) or not all(e in p for e, p in zip(expect, prompts)):
+        errors.append(f"prompts on the console: {prompts}, expected {list(expect)}")
     devices = vm.ssh("awk '!/^#/ && NF {print $1}' /etc/crypttab").stdout.split()
     unlocks = vm.ssh("journalctl -b -o cat | grep -c 'TPM2 token unlocks' || :").stdout.strip()
-    if expect_prompts == 0 and int(unlocks or 0) < len(devices):
+    if not expect and int(unlocks or 0) < len(devices):
         errors.append(f"the TPM2 opened {unlocks} of {len(devices)} devices")
     result = vm.ssh("systemctl show -P Result sdbootutil-update-predictions.service").stdout.strip()
     if result not in ("success", ""):

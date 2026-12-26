@@ -40,7 +40,7 @@ jobs:
       # The concurrent jobs are shared by the whole organization
       max-parallel: 4
       matrix:
-        scenario: [enroll, kernel]
+        scenario: [enroll, kernel, rollback, pin, recovery]
         image: [tw-sdboot]
     steps:
       - name: Install
