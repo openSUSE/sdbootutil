@@ -1,0 +1,90 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
+#
+# Run an integration test (tests/integration/SCENARIO.py) in a
+# throwaway VM, with the RPMs of the working tree.  On a failure, the
+# logs of the VM go to the artifacts directory.
+#
+# Needs qemu-system-x86_64, qemu-img, OVMF, swtpm, socat, mkisofs (or
+# genisoimage), podman (or docker), ssh, /dev/kvm and /dev/vhost-vsock.
+
+import argparse
+import importlib
+import os
+import subprocess
+import sys
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "integration"))
+import vm as vmlib  # noqa: E402
+
+parser = argparse.ArgumentParser()
+parser.add_argument("scenario", nargs="?")
+parser.add_argument("--build", metavar="DIR", help="only build the RPMs into DIR, for --rpms")
+parser.add_argument("--image", default="tw-sdboot", help="a name of vm.IMAGES, or a qcow2 file")
+parser.add_argument("--artifacts", help="where the logs go on a failure (default: in the work directory)")
+parser.add_argument("--keep", action="store_true", help="keep the work directory")
+parser.add_argument("--rpms", help="use the RPMs in this directory, instead of a build")
+parser.add_argument("--hold", action="store_true", help="on a failure, leave the VM running")
+args = parser.parse_args()
+if args.build:
+    vmlib.log("version", vmlib.build_rpms(args.build))
+    sys.exit(0)
+if not args.scenario:
+    parser.error("a scenario is needed")
+
+image = args.image
+if image in vmlib.IMAGES:
+    image = f"/var/tmp/integration-images/{args.image}.qcow2"
+    if not os.path.exists(image):
+        os.makedirs(os.path.dirname(image), exist_ok=True)
+        subprocess.run(["curl", "-fsSL", "--retry", "5", "-o", f"{image}.part", vmlib.IMAGES[args.image]],
+                       check=True)
+        os.rename(f"{image}.part", image)
+
+scenario = importlib.import_module(args.scenario)
+
+
+def attempt(rpms):
+    """Run the scenario once.  Returns "pass", "fail" or "infra", and the VM."""
+    vm = vmlib.VM(image, rpms=rpms)
+    vmlib.log(f"{args.scenario} on {args.image}, in {vm.work}")
+    result = "fail"
+    try:
+        scenario.run(vm)
+        result = "pass"
+    except vmlib.Infra as e:
+        vmlib.log(f"INFRASTRUCTURE: {e}")
+        result = "infra"
+    except vmlib.Failure as e:
+        vmlib.log(f"FAIL: {e}")
+    except Exception:
+        traceback.print_exc()
+    finally:
+        if result != "pass":
+            artifacts = args.artifacts or f"{vm.work}/artifacts"
+            if result == "infra" and args.artifacts:
+                artifacts = f"{args.artifacts}/infra-{os.path.basename(vm.work)}"
+            if vm.qemu and vm.qemu.poll() is None:
+                vm.collect(artifacts)
+            vmlib.log(f"logs in {artifacts}")
+        if result == "fail" and args.hold and vm.qemu and vm.qemu.poll() is None:
+            vm.hold()
+        else:
+            vm.stop()
+        if result == "pass" and not args.keep:
+            vm.remove()
+    return result, vm
+
+
+# A failure of the test setup is tried again, with the same RPMs
+rpms = args.rpms
+for _ in range(3):
+    result, last = attempt(rpms)
+    if result != "infra":
+        break
+    rpms = rpms or f"{last.work}/config/combustion/rpms"
+vmlib.log({"pass": "PASS", "fail": "FAIL", "infra": "FAIL (infrastructure, 3 times)"}[result])
+sys.exit(0 if result == "pass" else 1)

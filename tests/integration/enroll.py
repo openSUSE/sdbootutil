@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
+#
+# The first boot encrypts the root and enrolls the TPM2, the password
+# and a recovery key (examples/combustion/fde-tpm2).  The next boot
+# opens it with the TPM2
+
+import subprocess
+import time
+
+from vm import TOP, PASSWORD, Failure, check_boot, check_rpms, log
+
+
+def fde_tpm2():
+    root_hash = subprocess.run(["openssl", "passwd", "-6", PASSWORD], capture_output=True, text=True,
+                               check=True).stdout.strip()
+    script = open(f"{TOP}/examples/combustion/fde-tpm2").read()
+    return script.replace("SECRET_PASSWORD", PASSWORD).replace("SECRET_HASH", root_hash)
+
+
+def wait_enroll(vm, timeout=600):
+    end = time.monotonic() + timeout
+    while True:
+        state = vm.ssh("systemctl show -P ActiveState sdbootutil-enroll.service").stdout.strip()
+        if state not in ("activating", "reloading"):
+            break
+        if time.monotonic() > end:
+            raise Failure("sdbootutil-enroll.service still running")
+        time.sleep(5)
+    result = vm.ssh("systemctl show -P Result sdbootutil-enroll.service").stdout.strip()
+    if result != "success":
+        raise Failure(f"sdbootutil-enroll.service: {state} {result}")
+
+
+def first_boot(vm):
+    """The base of every scenario: a VM with an enrolled TPM2."""
+    vm.create(fde_tpm2())
+    vm.start()
+    log("first boot: encrypt and enroll")
+    vm.wait_boot()
+    check_rpms(vm)
+    wait_enroll(vm)
+
+
+def run(vm):
+    first_boot(vm)
+    log("reboot: the TPM2 opens the root")
+    check_boot(vm, vm.reboot())
+    consoles = [a for a in vm.ssh("cat /proc/cmdline").stdout.split() if a.startswith("console=")]
+    if consoles[-1:] != ["console=ttyS0,115200"]:
+        raise Failure(f"the serial console is not the last one: {' '.join(consoles)}")

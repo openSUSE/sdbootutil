@@ -1,0 +1,78 @@
+# Integration tests in VMs (tests/integration-vm): full cycles with
+# reboots.  They are slow, and a Tumbleweed change can break them, so
+# they run at night, by hand, or on a pull request with the label
+# "integration".  Only in openSUSE/sdbootutil, or by hand: forks skip
+# the nightly run
+name: integration
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+  pull_request:
+    types: [labeled, synchronize]
+
+concurrency:
+  group: integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: >-
+      (github.repository == 'openSUSE/sdbootutil' || github.event_name == 'workflow_dispatch') &&
+      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'integration'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build the RPMs
+        run: tests/integration-vm --build "$RUNNER_TEMP/rpms"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rpms
+          path: ${{ runner.temp }}/rpms/*.rpm
+
+  scenario:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      # The concurrent jobs are shared by the whole organization
+      max-parallel: 4
+      matrix:
+        scenario: [enroll, kernel, rollback, pin, recovery]
+        image: [tw-sdboot]
+    steps:
+      - name: Install
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm genisoimage socat
+          sudo modprobe vhost_vsock
+          sudo chmod 666 /dev/vhost-vsock
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: rpms
+          path: ${{ runner.temp }}/rpms
+      # The image changes every day: its checksum names the cache
+      - name: Image checksum
+        id: image
+        run: |
+          url="$(python3 -c 'import sys; sys.path.insert(0, "tests"); import vm; print(vm.IMAGES["${{ matrix.image }}"])')"
+          echo "sha=$(curl -fsSL --retry 5 "$url.sha256" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: /var/tmp/integration-images
+          key: image-${{ matrix.image }}-${{ steps.image.outputs.sha }}
+      - name: Run
+        run: |
+          tests/integration-vm ${{ matrix.scenario }} --image ${{ matrix.image }} \
+            --rpms "$RUNNER_TEMP/rpms" --artifacts "$RUNNER_TEMP/artifacts"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: logs-${{ matrix.scenario }}-${{ matrix.image }}
+          path: ${{ runner.temp }}/artifacts
