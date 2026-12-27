@@ -6189,6 +6189,23 @@ t_snapper_title()
 	return 0
 }
 
+# A UKI entry makes the snapshot bootable when its kernel is there
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_is_bootable_uki()
+{
+	load
+	local entryfile="$workdir/entries.json" have_snapshots=1 entry_token=t
+	local -A found_kernels=() installed_kernels=() stale_kernels=()
+	find_kernels() { found_kernels=([6.0-default]=abc); }
+	settle_entry_token() { :; }
+	update_entries_for_snapshot() { :; }
+	echo '[{"type": "type1", "id": "t-commit_5.5.6.0-default.conf", "version": "5.5.6.0-default", "uki": "/t/6.0-default.efi"}]' > "$entryfile"
+	is_bootable 5 || fail "a UKI of the kernel is not bootable"
+	echo '[{"type": "type1", "id": "t-commit_5.5.5.9-default.conf", "version": "5.5.5.9-default", "uki": "/t/5.9-default.efi"}]' > "$entryfile"
+	is_bootable 5 && fail "a UKI of a kernel that is gone is bootable"
+	return 0
+}
+
 ####### the runner #######
 
 run_case()
@@ -6468,6 +6485,7 @@ done <<-'EOF'
 	t_efi_boot_entry_id         the boot entry is found by its device path, not by its label
 	t_esp_root_drive_partno_dseq the partition, PARTUUID and table type of the ESP
 	t_snapper_title             the title of an important snapshot has no char that bootctl link refuses
+	t_is_bootable_uki           a UKI entry makes the snapshot bootable when its kernel is there
 EOF
 
 echo
