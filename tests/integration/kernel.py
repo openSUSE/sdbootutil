@@ -11,7 +11,8 @@ import subprocess
 from enroll import first_boot
 from vm import Failure, Infra, check_boot, log
 
-ENTRIES = "/boot/efi/loader/entries"
+# A shell expression: the entries are on XBOOTLDR, if there is one
+ENTRIES = "$(bootctl -x)/loader/entries"
 
 
 def snapshot(vm):
