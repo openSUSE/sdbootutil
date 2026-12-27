@@ -6,9 +6,10 @@
 # boot.  On a read-only root (MicroOS), the change is in a new snapshot
 
 import re
+import subprocess
 
 from enroll import first_boot
-from vm import Failure, check_boot, log
+from vm import Failure, Infra, check_boot, log
 
 ENTRIES = "/boot/efi/loader/entries"
 
@@ -34,7 +35,11 @@ def zypper(vm, args):
     then in the next boot."""
     ro = vm.ssh("findmnt -no OPTIONS /").stdout.startswith("ro")
     cmd = f"transactional-update -n pkg {args}" if ro else f"zypper -n --gpg-auto-import-keys {args}"
-    r = vm.ssh(f"{cmd} > /root/zypper.log 2>&1 || {{ tail -20 /root/zypper.log; exit 1; }}", check=False)
+    try:
+        r = vm.ssh(f"{cmd} > /root/zypper.log 2>&1 || {{ tail -20 /root/zypper.log; exit 1; }}", check=False)
+    except subprocess.TimeoutExpired:
+        # A slow mirror (seen at 110 KB/s)
+        raise Infra(f"{cmd}: still running after 10 minutes")
     if r.returncode != 0:
         raise Failure(f"{cmd}: {r.stdout.strip()}")
 
