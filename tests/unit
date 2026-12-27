@@ -6176,6 +6176,19 @@ EOF
 	return 0
 }
 
+# The title of an important snapshot has no char that bootctl link refuses
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_snapper_title()
+{
+	load
+	local snapperfile="$workdir/snapper.json" have_snapshots=1 title=T sort_key=t
+	echo '{"root": [{"number": 3, "type": "pre", "date": "2026-12-27 17:14:30", "description": "zypp(zypper)", "userdata": {"important": "yes"}}]}' > "$snapperfile"
+	set_snapper_title_and_sortkey title sort_key 3 7.3.10-1-default
+	is "title" "Snapper: (I) T (3,7.3.10-1-default,2026-12-27 17:14:30, pre, zypp(zypper))" "$title"
+	is "sort key" "snapper-t" "$sort_key"
+	return 0
+}
+
 ####### the runner #######
 
 run_case()
@@ -6454,6 +6467,7 @@ done <<-'EOF'
 	t_pcrlock_unlockable        pcrlock_unlockable names every category that systemd-pcrlock removes via varlink
 	t_efi_boot_entry_id         the boot entry is found by its device path, not by its label
 	t_esp_root_drive_partno_dseq the partition, PARTUUID and table type of the ESP
+	t_snapper_title             the title of an important snapshot has no char that bootctl link refuses
 EOF
 
 echo

@@ -107,6 +107,12 @@ List the kernels of the snapshot.
 *list-entries* [_SNAPSHOT_]::
 List the boot entries of the snapshot.  In a terminal, *+* marks the
 default entry, *-* the entry that started the system, and *** both.
++
+On a system that is not transactional, the menu title of an older
+snapshot is "Snapper: _NAME_ (_SNAPSHOT_,_KERNEL_,_DATE_, _TYPE_,
+_DESCRIPTION_)".  *(I)* before the name marks an important snapshot.
+Snapper keeps important snapshots longer.  zypper makes them when it
+changes the kernel, dracut, glibc, systemd or udev.
 
 *list-snapshots*::
 List the snapshots, with the same marks as *list-entries*.
