@@ -2478,7 +2478,8 @@ set_snapper_title_and_sortkey()
 		read -r desc <<<"$(jq -r --arg snapshot "$pre_num" '.["root"][]|select(.number==($snapshot|tonumber))|.description' < "$snapperfile")"
 	fi
 
-	if [ "$important" = "yes" ]; then important="*"; else important=""; fi
+	# Not "*": bootctl link refuses a title with a glob char
+	if [ "$important" = "yes" ]; then important="(I) "; else important=""; fi
 	[ "$type" = "single" ] && type=""
 	snapshot_info="$snapshot,$kernel_version,$date${type:+, $type}${desc:+, $desc}"
 
