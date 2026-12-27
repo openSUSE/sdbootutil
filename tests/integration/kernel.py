@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
 #
-# Kernel updates on an enrolled system: a second kernel, a boot of it,
-# its removal, and a new initrd only.  The TPM2 opens the root at every
-# boot.  On a read-only root (MicroOS), the change is in a new snapshot
+# Kernel updates on an enrolled system: a second kernel, a boot of it
+# once and as the default, its removal, and a new initrd only.  The
+# TPM2 opens the root at every boot.  On a read-only root (MicroOS), the
+# change is in a new snapshot
 
 import re
 import subprocess
+import time
 
 from enroll import first_boot
 from vm import Failure, Infra, check_boot, log
@@ -31,6 +33,20 @@ def initrd(vm, version):
     return vm.ssh(f"grep -o 'initrd-[0-9a-f]*' {ENTRIES}/{entry(vm, version)}").stdout.strip()
 
 
+def predictions_since(vm, since):
+    """The units that updated the predictions after the time SINCE (from
+    `date +%s`), in this boot and the one before.  At shutdown the
+    journal stops before the end of the run, so only its start counts"""
+    units = set()
+    for boot in ("-1", "0"):
+        units |= set(vm.ssh(
+            f"journalctl -b {boot} --since @{since} -o json -u sdbootutil-update-predictions.service"
+            " -u sdbootutil-update-predictions-shutdown.service"
+            " | jq -r 'select(.MESSAGE | strings | test(\"Updating predictions\"))"
+            " | ._SYSTEMD_UNIT'", check=False).stdout.split())
+    return units
+
+
 def zypper(vm, args):
     """zypper, or transactional-update on a read-only root: the change is
     then in the next boot."""
@@ -49,10 +65,16 @@ def run(vm):
     first_boot(vm)
     default = vm.ssh("uname -r").stdout.strip()
 
+    # A reboot at once: the shutdown service updates the predictions
     log("install kernel-longterm")
+    since = vm.ssh("date +%s").stdout.strip()
     zypper(vm, "in --no-recommends kernel-longterm")
-    log("reboot: the default entry")
+    log("reboot: the default entry, at once")
     check_boot(vm, vm.reboot())
+    units = predictions_since(vm, since)
+    if not units:
+        raise Failure("no unit updated the predictions before the reboot")
+    log(f"the predictions were updated by {', '.join(sorted(units))}")
     longterm = vm.ssh("ls /usr/lib/modules | grep -- -longterm$").stdout.strip()
     if not entry(vm, longterm):
         raise Failure(f"no entry for {longterm}")
@@ -66,12 +88,26 @@ def run(vm):
     if vm.ssh("uname -r").stdout.strip() != longterm:
         raise Failure(f"{longterm} did not boot")
 
-    log("remove kernel-longterm")
+    log(f"set-default: the entry of {longterm}")
+    vm.ssh(f"sdbootutil set-default {oneshot}")
+    log(f"reboot: the entry of {longterm}, the default")
+    check_boot(vm, vm.reboot())
+    if vm.ssh("uname -r").stdout.strip() != longterm:
+        raise Failure(f"{longterm} did not boot")
+
+    # The default kernel goes.  The timer updates the predictions
+    log("remove kernel-longterm, the default")
+    since = vm.ssh("date +%s").stdout.strip()
     zypper(vm, "rm kernel-longterm")
+    time.sleep(45)
+    if "sdbootutil-update-predictions.service" not in predictions_since(vm, since):
+        raise Failure("the timer did not update the predictions within 45 s")
     log("reboot: the default entry")
     check_boot(vm, vm.reboot())
     if entry(vm, longterm):
         raise Failure(f"the entry of {longterm} is still there")
+    if vm.ssh("uname -r").stdout.strip() != default:
+        raise Failure(f"{default} did not boot")
 
     # dracut-fips adds a dracut module, and asks for a new initrd in %post
     log("a new initrd only: install dracut-fips")
