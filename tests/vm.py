@@ -28,6 +28,16 @@ IMAGES = {
 }
 
 CONTAINER = "registry.opensuse.org/opensuse/tumbleweed"
+
+# OVMF code, vars and SMM, of openSUSE or of Debian and Ubuntu.  The
+# Secure Boot vars have the keys of Microsoft
+FIRMWARE = {
+    False: [("/usr/share/qemu/ovmf-x86_64-4m-code.bin", "/usr/share/qemu/ovmf-x86_64-4m-vars.bin", "off"),
+            ("/usr/share/OVMF/OVMF_CODE_4M.secboot.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd", "on")],
+    True: [("/usr/share/qemu/ovmf-x86_64-smm-ms-code.bin", "/usr/share/qemu/ovmf-x86_64-smm-ms-vars.bin", "on"),
+           ("/usr/share/OVMF/OVMF_CODE_4M.secboot.fd", "/usr/share/OVMF/OVMF_VARS_4M.ms.fd", "on")],
+}
+
 # Builds the RPMs of the working tree, with the version in $VERSION
 BUILD = r"""
 set -e
@@ -71,9 +81,10 @@ class Infra(Failure):
 
 
 class VM:
-    def __init__(self, image, work=None, rpms=None):
+    def __init__(self, image, work=None, rpms=None, secure_boot=False):
         self.image = image
         self.rpms = rpms
+        self.secure_boot = secure_boot
         self.work = work or tempfile.mkdtemp(prefix="integration.", dir="/var/tmp")
         self.cid = 3 + os.getpid() % 100000 * 10
         self.messages = []
@@ -129,10 +140,7 @@ restorecon -R /etc 2> /dev/null || :"""
         w = self.work
         subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", os.path.realpath(self.image),
                         "-F", "qcow2", f"{w}/disk.qcow2"], check=True)
-        ovmf, vars_, self.smm = "/usr/share/qemu/ovmf-x86_64-4m-code.bin", "/usr/share/qemu/ovmf-x86_64-4m-vars.bin", "off"
-        if not os.path.exists(ovmf):
-            ovmf, vars_, self.smm = "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd", "on"
-        self.ovmf = ovmf
+        self.ovmf, vars_, self.smm = next(f for f in FIRMWARE[self.secure_boot] if os.path.exists(f[1]))
         shutil.copy(vars_, f"{w}/vars.fd")
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f"{w}/id"], check=True)
 
@@ -396,6 +404,9 @@ def check_boot(vm, prompts, expect=()):
     avc = vm.ssh("grep denied /var/log/audit/audit.log 2> /dev/null | grep -c permissive=0 || :").stdout.strip()
     if int(avc or 0):
         errors.append(f"{avc} enforced AVC denials")
+    sb = "enabled" in vm.ssh("bootctl status 2> /dev/null | grep 'Secure Boot:'", check=False).stdout
+    if sb != vm.secure_boot:
+        errors.append(f"Secure Boot is {'on' if sb else 'off'}")
     r = vm.ssh("sdbootutil status", check=False)
     if r.returncode != 0:
         errors.append(f"sdbootutil status exits {r.returncode}")
