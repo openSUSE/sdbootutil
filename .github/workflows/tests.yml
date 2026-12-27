@@ -60,10 +60,16 @@ jobs:
           mkdir -p /etc/zypp/zypp.conf.d
           printf '[main]\ndownload.use_geoip_mirror = false\ndownload.min_download_speed = 102400\n' \
             > /etc/zypp/zypp.conf.d/90-integration.conf
-          zypper -n --gpg-auto-import-keys in --no-recommends \
-            git-core ShellCheck jq keyutils cryptsetup openssl cpio binutils \
-            diffutils findutils gawk util-linux util-linux-systemd \
-            systemd systemd-boot systemd-experimental udev libtss2-tcti-device0 tpm2.0-tools
+          # Some mirrors miss a new snapshot for a while: 403 or 404
+          for try in 1 2 3; do
+            zypper -n --gpg-auto-import-keys in --no-recommends \
+              git-core ShellCheck jq keyutils cryptsetup openssl cpio binutils \
+              diffutils findutils gawk util-linux util-linux-systemd \
+              systemd systemd-boot systemd-experimental udev libtss2-tcti-device0 tpm2.0-tools && break
+            [ "$try" -lt 3 ] || exit 1
+            sleep 60
+            zypper -n ref
+          done
           # The paths that the tests mount over.  A real system has them
           mkdir -p /var/lib/systemd /var/lib/pcrlock.d /var/lib/sdbootutil \
             /etc/kernel /etc/default /etc/sysconfig /.snapshots
