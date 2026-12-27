@@ -383,7 +383,8 @@ check_entry_files()
 	while IFS=$'\t' read -r id path; do
 		[ -n "$path" ] || continue
 		n=$((n + 1))
-		[ -e "$esp$path" ] || missing+="${missing:+ }$id:$path"
+		# With XBOOTLDR, the files of an entry there are on /boot
+		[ -e "$esp$path" ] || [ -e "$boot$path" ] || missing+="${missing:+ }$id:$path"
 	done < <(entries_json | jq -r "$jq_entry_files"'
 		.[] | select(.type == "type1") |
 		. as $e | entry_files |
@@ -429,15 +430,18 @@ check_no_orphans()
 		return
 	fi
 
-	local token f rel orphans="" n=0
+	local token f rel dir orphans="" n=0 dirs=("$esp")
+	[ "$boot" = "$esp" ] || dirs+=("$boot")
 	for token in "${!tokens[@]}"; do
-		[ -d "$esp/$token" ] || continue
-		while IFS= read -r -d '' f; do
-			rel="${f#"$esp"}"
-			n=$((n + 1))
-			[ -z "${referenced[$rel]:-}" ] || continue
-			orphans+="${orphans:+ }$rel"
-		done < <(find "$esp/$token" -type f -print0)
+		for dir in "${dirs[@]}"; do
+			[ -d "$dir/$token" ] || continue
+			while IFS= read -r -d '' f; do
+				rel="${f#"$dir"}"
+				n=$((n + 1))
+				[ -z "${referenced[$rel]:-}" ] || continue
+				orphans+="${orphans:+ }$rel"
+			done < <(find "$dir/$token" -type f -print0)
+		done
 	done
 
 	if [ -n "$orphans" ]; then
@@ -599,6 +603,50 @@ check_kernel_coverage()
 		fail "I1.7 no boot entry for installed kernel: $missing"
 	else
 		pass "I1.7 all $n installed kernel(s) have a boot entry"
+	fi
+}
+
+# I1.8 -- every entry belongs to a snapshot that still exists, and to a
+# kernel that is installed there.  snapper rm and remove-kernel must take
+# the entry away.  A left entry is on the menu, and boots a system that
+# is gone.  The version says both: "N_<kernel>" ("N@" before), and
+# "N.1.<kernel>" for a UKI, with ".<variant>" for a UKI of a package.
+# Only the entries of this installation count: their files are in the
+# directory of the entry token
+check_entry_owners()
+{
+	local token
+	token="$(cat /etc/kernel/entry-token 2> /dev/null)" || {
+		skip "I1.8 no /etc/kernel/entry-token"
+		return
+	}
+
+	local id version snap rest root kver n=0 stale=""
+	while IFS=$'\t' read -r id version; do
+		snap="" rest="$version" root=""
+		if [[ "$version" =~ ^([0-9]+)[_@](.+)$ ]]; then
+			snap="${BASH_REMATCH[1]}" rest="${BASH_REMATCH[2]}"
+		elif [ -n "$have_snapshots" ] && [[ "$version" =~ ^([0-9]+)\.[0-9]+\.(.+)$ ]]; then
+			snap="${BASH_REMATCH[1]}" rest="${BASH_REMATCH[2]}"
+		fi
+		n=$((n + 1))
+		if [ -n "$snap" ]; then
+			root="/.snapshots/$snap/snapshot"
+			[ -d "$root" ] || { stale+="${stale:+ }$id (snapshot $snap is gone)"; continue; }
+		fi
+		kver="$rest"
+		[ -e "$root/usr/lib/modules/$kver/vmlinuz" ] || kver="${rest%.*}"
+		[ -e "$root/usr/lib/modules/$kver/vmlinuz" ] || stale+="${stale:+ }$id (no kernel $rest)"
+	done < <(entries_json | jq -r --arg t "/$token/" '.[]
+		| select(.type == "type1" and .version != null and ((.linux // .uki // "") | startswith($t)))
+		| [.id, .version] | @tsv')
+
+	if [ "$n" -eq 0 ]; then
+		skip "I1.8 no entry of this installation"
+	elif [ -n "$stale" ]; then
+		fail "I1.8 entries of a gone snapshot or kernel: $stale"
+	else
+		pass "I1.8 the $n entries belong to a snapshot and a kernel that exist"
 	fi
 }
 
@@ -815,6 +863,7 @@ do_check()
 	check_duplicate_entries
 	check_default_resolves
 	check_kernel_coverage
+	check_entry_owners
 	check_free_space
 	check_tpm2_tokens
 	check_policy_fresh

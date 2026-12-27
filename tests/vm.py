@@ -81,6 +81,38 @@ printf '[main]\ndownload.use_geoip_mirror = false\ndownload.min_download_speed =
 	> /etc/zypp/zypp.conf.d/90-integration.conf
 """
 
+OBS = "https://download.opensuse.org/repositories/home:/aplanas:/branches:/Base:/System"
+
+
+def uki_stack(uki, select=True):
+    """The shell for combustion that installs what UKI="yes" or "local"
+    needs, and selects it.  Change it when systemd 263 and the UKI
+    packages are in Factory: until then they come from OBS."""
+    # sdbootutil signs the addons in both modes, and shim needs mokutil
+    pkgs = ("systemd systemd-boot systemd-ukify udev libsystemd0 libudev1"
+            " suse-module-tools suse-module-tools-scriptlets libzypp binutils openssl mokutil")
+    repos = f"zypper -n ar -p 90 {OBS}/openSUSE_Tumbleweed/ obs-base\n"
+    if uki == "yes":
+        repos += f"zypper -n ar -p 90 {OBS}:/uki/openSUSE_Tumbleweed/ obs-uki\n"
+        pkgs += " kernel-default-uki-virt tpm2-pcr-public-key"
+    return f'# TEST ONLY: UKI="{uki}", with the packages of OBS\n{repos}' + install(pkgs) + \
+        (select_uki(uki) if select else "")
+
+
+def install(pkgs):
+    """The shell for combustion that installs PKGS.  first_boot reads
+    the failure."""
+    return f"""zypper -n --gpg-auto-import-keys in --no-recommends --allow-vendor-change {pkgs} \\
+	>> /etc/integration-packages.log 2>&1 || cp /etc/integration-packages.log /etc/integration-packages.failed
+"""
+
+
+def select_uki(uki):
+    return f"""sed -i '/^UKI=/d' /etc/sysconfig/bootloader
+echo 'UKI="{uki}"' >> /etc/sysconfig/bootloader
+"""
+
+
 # Builds the RPMs of the working tree, with the version in $VERSION
 BUILD = r"""
 set -e
@@ -124,11 +156,23 @@ class Infra(Failure):
 
 
 class VM:
-    def __init__(self, image, work=None, rpms=None, secure_boot=False, xbootldr=False):
+    def __init__(self, image, work=None, rpms=None, secure_boot=False, xbootldr=False, uki=None, fido2=False):
         self.image = image
         self.rpms = rpms
         self.secure_boot = secure_boot
         self.xbootldr = xbootldr
+        self.uki = uki
+        self.fido2 = fido2
+        # False: the UKI packages are there, a scenario selects them later
+        self.uki_first_boot = True
+        # For a scenario: packages and shell for combustion, and files
+        # next to its script
+        self.packages = []
+        self.snippet = ""
+        self.files = {}
+        # The one-shot entry of the last reboot
+        self.oneshot = ""
+        self.avc = 0
         self.work = work or tempfile.mkdtemp(prefix="integration.", dir="/var/tmp")
         self.cid = 3 + os.getpid() % 100000 * 10
         self.messages = []
@@ -145,6 +189,8 @@ class VM:
     # The image boots with console=tty0 last: a passphrase prompt would
     # only go to the VGA console
     def combustion(self, script, version, need):
+        if self.uki or self.packages:
+            script = script.replace("# combustion: prepare", "# combustion: prepare network", 1)
         lines = script.rstrip("\n").split("\n")
         block = (XBOOTLDR if self.xbootldr else "") + ZYPP + f"""# TEST ONLY: the package under test, ssh over vsock, the serial console
 # The built subpackages that the image has, and the ones in need
@@ -177,7 +223,8 @@ StandardInput=socket
 EOF
 systemctl enable sshd-vsock.socket
 sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /etc/kernel/cmdline
-restorecon -R /etc 2> /dev/null || :"""
+""" + (uki_stack(self.uki, self.uki_first_boot) if self.uki else "") + \
+            (install(" ".join(self.packages)) if self.packages else "") + self.snippet + "restorecon -R /etc 2> /dev/null || :"
         return "\n".join(lines[:-1] + [block] + lines[-1:]) + "\n"
 
     def create(self, script, need=()):
@@ -200,6 +247,9 @@ restorecon -R /etc 2> /dev/null || :"""
             version = build_rpms(f"{conf}/rpms")
         if os.path.exists(f"{conf}/rpms/rpmbuild.log"):
             os.remove(f"{conf}/rpms/rpmbuild.log")
+        for name, content in self.files.items():
+            with open(f"{conf}/{name}", "w") as f:
+                f.write(content)
         with open(f"{conf}/script", "w") as f:
             f.write(self.combustion(script, version, need))
         os.chmod(f"{conf}/script", 0o755)
@@ -301,7 +351,8 @@ restorecon -R /etc 2> /dev/null || :"""
             "-device", "isa-debugcon,iobase=0x402,chardev=dbg",
             # Outgoing only, for zypper.  ssh goes over vsock
             "-nic", "user,model=virtio-net-pci", "-display", "none",
-        ], stdout=open(f"{w}/qemu.log", "w"), stderr=subprocess.STDOUT)
+        ] + (["-device", "qemu-xhci", "-device", f"canokey,file={w}/canokey"] if self.fido2 else []),
+            stdout=open(f"{w}/qemu.log", "w"), stderr=subprocess.STDOUT)
         self.started = time.monotonic()
         threading.Thread(target=self._console, daemon=True).start()
         threading.Thread(target=self._debugcon, daemon=True).start()
@@ -338,12 +389,12 @@ restorecon -R /etc 2> /dev/null || :"""
         m.close()
         return out.decode(errors="replace")
 
-    def ssh(self, cmd, check=True, timeout=600):
+    def ssh(self, cmd, check=True, timeout=600, input=None):
         r = subprocess.run(["ssh", "-q", "-i", f"{self.work}/id", "-o", "UserKnownHostsFile=/dev/null",
                             "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10",
                             "-o", f"ProxyCommand=socat - VSOCK-CONNECT:{self.cid}:22",
                             "-o", "ProxyUseFdpass=no", f"root@vsock/{self.cid}", cmd],
-                           capture_output=True, text=True, timeout=timeout)
+                           capture_output=True, text=True, timeout=timeout, input=input)
         if check and r.returncode != 0:
             raise Failure(f"'{cmd}' failed ({r.returncode}): {r.stderr.strip()}")
         return r
@@ -370,6 +421,7 @@ restorecon -R /etc 2> /dev/null || :"""
         with self.lock:
             self.messages.clear()
         self.boot_log = os.path.getsize(f"{self.work}/ovmf.log")
+        self.oneshot = efivar(self, "LoaderEntryOneShot")
         self.ssh("systemctl reboot", check=False)
         self.wait_message("X_SYSTEMD_SHUTDOWN=reboot", 120)
         with self.lock:
@@ -430,6 +482,26 @@ def check_rpms(vm):
     r = vm.ssh("cat /etc/integration-rpm.failed", check=False)
     if r.returncode == 0:
         raise Failure(f"the package under test is not installed: {r.stdout.strip()}")
+    # Other packages come from mirrors and OBS, that can fail
+    r = vm.ssh("tail -20 /etc/integration-packages.failed", check=False)
+    if r.returncode == 0:
+        raise Infra(f"the packages of the scenario: {r.stdout.strip()}")
+
+
+DOMAINS = "sdbootutil_t|snapper_sdbootutil_plugin_t|systemd_pcrlock_t"
+PLUGIN_FAILED = "failed, the boot entries may be incomplete"
+
+
+def efivar(vm, name):
+    """The string of a systemd EFI variable, or empty."""
+    f = f"/sys/firmware/efi/efivars/{name}-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+    return vm.ssh(f"[ ! -e {f} ] || tail -c +5 {f} | tr -d '\\0'", check=False).stdout.strip()
+
+
+def entry_id(name):
+    """The entry name without .conf and the boot counter.  grub2-bls
+    sets LoaderEntrySelected with neither cut."""
+    return re.sub(r"(\+[0-9]+(-[0-9]+)?)?(\.conf)?$", "", name)
 
 
 # The checks after each boot.  expect: a word of each prompt, in order
@@ -438,25 +510,77 @@ def check_boot(vm, prompts, expect=()):
     if len(prompts) != len(expect) or not all(e in p for e, p in zip(expect, prompts)):
         errors.append(f"prompts on the console: {prompts}, expected {list(expect)}")
     devices = vm.ssh("awk '!/^#/ && NF {print $1}' /etc/crypttab").stdout.split()
-    unlocks = vm.ssh("journalctl -b -o cat | grep -c 'TPM2 token unlocks' || :").stdout.strip()
+    unlocks = vm.ssh("journalctl -b -o cat | grep -cE '(TPM2|FIDO2) token unlocks|Asking FIDO2 token for authentication' || :").stdout.strip()
     if not expect and int(unlocks or 0) < len(devices):
-        errors.append(f"the TPM2 opened {unlocks} of {len(devices)} devices")
+        errors.append(f"a token opened {unlocks} of {len(devices)} devices")
+    # measure-pcr-boundary.service extends PCR 15 at the switch root
+    if vm.ssh("grep -q tpm2-measure-pcr=yes /etc/crypttab", check=False).returncode == 0 and \
+       vm.ssh("grep -q leave-initrd /run/log/systemd/tpm2-measure.log", check=False).returncode != 0:
+        errors.append("no leave-initrd in the PCR 15 log")
+    # The boot service can still be running
+    for _ in range(60):
+        state = vm.ssh("systemctl show -P ActiveState sdbootutil-update-predictions.service").stdout.strip()
+        if state not in ("activating", "reloading"):
+            break
+        time.sleep(5)
     result = vm.ssh("systemctl show -P Result sdbootutil-update-predictions.service").stdout.strip()
-    if result not in ("success", ""):
-        errors.append(f"sdbootutil-update-predictions.service: {result}")
+    if state in ("activating", "reloading") or result not in ("success", ""):
+        errors.append(f"sdbootutil-update-predictions.service: {state} {result}")
     failed = vm.ssh("systemctl --failed --no-legend --plain").stdout.strip()
     if failed:
         errors.append(f"failed units: {failed}")
     avc = vm.ssh("grep denied /var/log/audit/audit.log 2> /dev/null | grep -c permissive=0 || :").stdout.strip()
     if int(avc or 0):
         errors.append(f"{avc} enforced AVC denials")
+    # The permissive domains: denials that break once they enforce
+    avc = int(vm.ssh("grep denied /var/log/audit/audit.log 2> /dev/null"
+                     f" | grep -cE 'scontext=[^ ]*:({DOMAINS}):' || :").stdout.strip() or 0)
+    if avc > vm.avc:
+        log(f"WARNING: {avc - vm.avc} new AVC denials of {DOMAINS.replace('|', ', ')}")
+    vm.avc = avc
+    # The plugin never fails snapper, it only says so
+    plugin = vm.ssh(f"journalctl -o cat -t sdbootutil-snapper | grep -F '{PLUGIN_FAILED}' || :").stdout.strip()
+    if plugin:
+        errors.append(f"the snapper plugin: {plugin}")
+    # The booted entry: the one-shot of the reboot, else the default
+    selected = efivar(vm, "LoaderEntrySelected")
+    want = vm.oneshot or vm.ssh("sdbootutil get-default", check=False).stdout.strip()
+    if want.lower() == "@saved" or any(c in want for c in "*?["):
+        want = vm.ssh("bootctl list --json=short | jq -r 'first(.[] | select(.isDefault)) | .id // empty'",
+                      check=False).stdout.strip()
+    if selected and entry_id(selected) != entry_id(want):
+        errors.append(f"booted {selected}, the default is {want}")
     sb = "enabled" in vm.ssh("bootctl status 2> /dev/null | grep 'Secure Boot:'", check=False).stdout
     if sb != vm.secure_boot:
         errors.append(f"Secure Boot is {'on' if sb else 'off'}")
-    if vm.xbootldr and vm.ssh("bootctl -x", check=False).stdout.strip() != "/boot":
-        errors.append("no XBOOTLDR on /boot")
-    r = vm.ssh("sdbootutil status", check=False)
-    if r.returncode != 0:
-        errors.append(f"sdbootutil status exits {r.returncode}")
+    if vm.xbootldr:
+        if vm.ssh("bootctl -x", check=False).stdout.strip() != "/boot":
+            errors.append("no XBOOTLDR on /boot")
+        esp = vm.ssh('ls "$(bootctl -p)/loader/entries" 2> /dev/null', check=False).stdout.split()
+        if esp:
+            errors.append(f"entries on the ESP, not on XBOOTLDR: {' '.join(esp)}")
+    # The commands that only read
+    for cmd in ("status", "is-installed", "is-bootable", "list-entries", "list-kernels", "get-default"):
+        r = vm.ssh(f"sdbootutil {cmd} > /dev/null", check=False)
+        if r.returncode != 0:
+            errors.append(f"sdbootutil {cmd} exits {r.returncode}")
+    errors += fde_state(vm)
+    if errors:
+        raise Failure("; ".join(errors))
+
+
+def fde_state(vm):
+    """The failures of tests/fde-state check: the ESP matches the
+    snapshots and the kernels, and the TPM2 still opens the devices."""
+    r = vm.ssh("bash -s check", input=open(f"{TOP}/tests/fde-state").read(), check=False)
+    fails = [line.strip() for line in r.stdout.splitlines() if line.lstrip().startswith("FAIL")]
+    if r.returncode != 0 and not fails:
+        fails = [f"fde-state exits {r.returncode}: {r.stderr.strip()[-300:]}"]
+    return fails
+
+
+def check_state(vm):
+    """fde-state after an operation, without a reboot."""
+    errors = fde_state(vm)
     if errors:
         raise Failure("; ".join(errors))
