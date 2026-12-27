@@ -3705,6 +3705,9 @@ install_kernel()
 
 	local title sort_key
 	entry_title_and_sort_key title sort_key "$snapshot" "$subvol" "$kernel_version"
+	# The version of a UKI entry starts with the commit, so it sorts
+	# below this entry.  The boot loader would pick this one
+	! uki_selected || sort_key+="-initrd"
 
 	local entry_machine_id=
 	[ "$entry_token" = "$machine_id" ] && entry_machine_id="$machine_id"
