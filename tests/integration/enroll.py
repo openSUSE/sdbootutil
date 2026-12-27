@@ -32,9 +32,10 @@ def wait_enroll(vm, timeout=600):
         raise Failure(f"sdbootutil-enroll.service: {state} {result}")
 
 
-def first_boot(vm):
-    """The base of every scenario: a VM with an enrolled TPM2."""
-    vm.create(fde_tpm2())
+def first_boot(vm, script=None):
+    """The base of every scenario: a VM with an enrolled TPM2, or what
+    the combustion SCRIPT enrolls."""
+    vm.create(script or fde_tpm2())
     vm.start()
     log("first boot: encrypt and enroll")
     vm.wait_boot()
@@ -49,3 +50,8 @@ def run(vm):
     consoles = [a for a in vm.ssh("cat /proc/cmdline").stdout.split() if a.startswith("console=")]
     if consoles[-1:] != ["console=ttyS0,115200"]:
         raise Failure(f"the serial console is not the last one: {' '.join(consoles)}")
+    # Tumbleweed: snapper runs in the initrd, where the ESP is not mounted
+    num = vm.ssh("snapper --csvout --no-headers list --columns number,description"
+                 " | grep ',After combustion configuration$' | cut -d, -f1").stdout.strip()
+    if num and not vm.ssh(f"sdbootutil list-entries {num}", check=False).stdout.strip():
+        raise Failure(f"the combustion snapshot {num} has no entries")

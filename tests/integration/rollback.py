@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
 #
 # A rollback with snapper: an update in a new snapshot, then a rollback
-# to the snapshot before it.  The TPM2 opens the root at every boot
+# to the snapshot before it, then snapper delete and cleanup.  The TPM2
+# opens the root at every boot
 
 from enroll import first_boot
-from kernel import snapshot, zypper
-from vm import Failure, check_boot, log
+from kernel import ENTRIES, snapshot, zypper
+from vm import Failure, check_boot, check_state, log
 
 
 def snapshots(vm, kind):
@@ -39,6 +40,19 @@ def run(vm):
         raise Failure(f"the root is not snapshot {default}")
     if vm.ssh("rpm -q kernel-longterm", check=False).returncode == 0:
         raise Failure("kernel-longterm is still installed after the rollback")
+
+    log(f"snapper delete {old}")
+    vm.ssh(f"snapper delete {old}")
+    left = vm.ssh(f"grep -l '/.snapshots/{old}/snapshot' {ENTRIES}/*.conf", check=False).stdout.split()
+    if left:
+        raise Failure(f"entries of the deleted snapshot {old} are left: {' '.join(left)}")
+    check_state(vm)
+
+    # Low limits, so the cleanup deletes the pre and post snapshots
+    log("snapper cleanup number")
+    vm.ssh("snapper set-config NUMBER_LIMIT=1 NUMBER_LIMIT_IMPORTANT=1 NUMBER_MIN_AGE=0"
+           " && snapper cleanup number")
+    check_state(vm)
 
     # The policy written in the rollback snapshot
     log("reboot: again")
