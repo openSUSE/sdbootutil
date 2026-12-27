@@ -32,6 +32,10 @@ jobs:
           path: ${{ runner.temp }}/rpms/*.rpm
 
   scenario:
+    name: >-
+      ${{ matrix.scenario }} (${{ matrix.image }},
+      ${{ matrix.uki == 'local' && 'uki-self-signed' || matrix.uki == 'yes' && 'uki-obs-signed' || 'kernel+initrd' }},
+      ${{ matrix.secure-boot && 'secure-boot' || 'no-secure-boot' }}${{ matrix.xbootldr && ', xbootldr' || '' }})
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -46,6 +50,7 @@ jobs:
         # A dimension, or the entries below would only change existing jobs
         secure-boot: [false]
         xbootldr: [false]
+        uki: [""]
         include:
           - {scenario: rollback, image: tw-sdboot}
           - {scenario: pin, image: tw-sdboot}
@@ -53,6 +58,15 @@ jobs:
           - {scenario: kernel, image: tw-sdboot, secure-boot: true}
           - {scenario: kernel, image: tw-grub-bls, secure-boot: true}
           - {scenario: kernel, image: tw-sdboot, xbootldr: true}
+          - {scenario: kernel_update, image: tw-sdboot}
+          - {scenario: kernel_update, image: microos-sdboot}
+          - {scenario: cmdline, image: tw-sdboot}
+          - {scenario: cmdline, image: tw-grub-bls}
+          - {scenario: transaction, image: microos-sdboot}
+          - {scenario: transaction, image: microos-grub-bls}
+          - {scenario: escrow, image: tw-sdboot}
+          - {scenario: uki, image: tw-sdboot, uki: local}
+          - {scenario: cmdline, image: tw-sdboot, uki: local}
     steps:
       - name: Install
         run: |
@@ -81,10 +95,10 @@ jobs:
       - name: Run
         run: |
           tests/integration-vm ${{ matrix.scenario }} --image ${{ matrix.image }} ${{ matrix.secure-boot && '--secure-boot' || '' }} \
-            ${{ matrix.xbootldr && '--xbootldr' || '' }} \
+            ${{ matrix.xbootldr && '--xbootldr' || '' }} ${{ matrix.uki && format('--uki {0}', matrix.uki) || '' }} \
             --rpms "$RUNNER_TEMP/rpms" --artifacts "$RUNNER_TEMP/artifacts"
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: logs-${{ matrix.scenario }}-${{ matrix.image }}${{ matrix.secure-boot && '-sb' || '' }}${{ matrix.xbootldr && '-xbootldr' || '' }}
+          name: logs-${{ matrix.scenario }}-${{ matrix.image }}${{ matrix.secure-boot && '-sb' || '' }}${{ matrix.xbootldr && '-xbootldr' || '' }}${{ matrix.uki && format('-uki-{0}', matrix.uki) || '' }}
           path: ${{ runner.temp }}/artifacts
