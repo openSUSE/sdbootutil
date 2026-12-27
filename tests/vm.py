@@ -38,10 +38,18 @@ FIRMWARE = {
            ("/usr/share/OVMF/OVMF_CODE_4M.secboot.fd", "/usr/share/OVMF/OVMF_VARS_4M.ms.fd", "on")],
 }
 
+# zypp sends every download to the geoip mirror, even a very slow one.
+# Without it, download.opensuse.org picks a mirror for each file, and a
+# transfer slower than 100 KB/s for 60 s fails
+ZYPP = r"""mkdir -p /etc/zypp/zypp.conf.d
+printf '[main]\ndownload.use_geoip_mirror = false\ndownload.min_download_speed = 102400\n' \
+	> /etc/zypp/zypp.conf.d/90-integration.conf
+"""
+
 # Builds the RPMs of the working tree, with the version in $VERSION
 BUILD = r"""
 set -e
-zypper -n --gpg-auto-import-keys in --no-recommends rpm-build tar > /dev/null
+""" + ZYPP + r"""zypper -n --gpg-auto-import-keys in --no-recommends rpm-build tar > /dev/null
 d="sdbootutil-$VERSION"
 mkdir -p /root/rpmbuild/SOURCES "/root/$d"
 tar -C /src --exclude=./.git --exclude='./id_detc*' -c . | tar -C "/root/$d" -x
@@ -102,7 +110,7 @@ class VM:
     # only go to the VGA console
     def combustion(self, script, version, need):
         lines = script.rstrip("\n").split("\n")
-        block = f"""# TEST ONLY: the package under test, ssh over vsock, the serial console
+        block = ZYPP + f"""# TEST ONLY: the package under test, ssh over vsock, the serial console
 # The built subpackages that the image has, and the ones in need
 sel=()
 for f in rpms/*.rpm; do
