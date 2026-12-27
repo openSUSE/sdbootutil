@@ -1,0 +1,31 @@
+# A release: push a tag vX.Y.Z (the first one is v1.0.0, newer than the
+# 1+git snapshots of OBS).  All the tests run on the tagged commit, and
+# the GitHub release is made only when every one passes
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+  integration:
+    uses: ./.github/workflows/integration.yml
+  release:
+    needs: [tests, integration]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$TAG is not vX.Y.Z"; exit 1; }
+          gh release create "$TAG" --verify-tag --generate-notes --title "sdbootutil ${TAG#v}"
