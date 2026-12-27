@@ -47,8 +47,6 @@ def secret(vm, key, kind):
 def run(vm):
     key, vm.files["escrow.pem"] = escrow_key(vm)
     vm.snippet += HOOK
-    # Escrow needs it, but sdbootutil does not require it
-    vm.packages.append("openssl")
     first_boot(vm)
 
     if vm.ssh("ls /run/issue.d/90-recovery-key* 2> /dev/null", check=False).stdout.strip():

@@ -89,6 +89,7 @@ Requires:       efibootmgr
 Requires:       jq
 Requires:       keyutils
 Requires:       libtss2-tcti-device0
+Requires:       openssl
 Requires:       qrencode
 Requires:       sed
 Requires:       tpm2.0-tools
