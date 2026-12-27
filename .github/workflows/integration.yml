@@ -43,10 +43,14 @@ jobs:
       matrix:
         scenario: [enroll, kernel]
         image: [tw-sdboot, tw-grub-bls, microos-sdboot, microos-grub-bls]
+        # A dimension, or the entries below would only change existing jobs
+        secure-boot: [false]
         include:
           - {scenario: rollback, image: tw-sdboot}
           - {scenario: pin, image: tw-sdboot}
           - {scenario: recovery, image: tw-sdboot}
+          - {scenario: kernel, image: tw-sdboot, secure-boot: true}
+          - {scenario: kernel, image: tw-grub-bls, secure-boot: true}
     steps:
       - name: Install
         run: |
@@ -74,10 +78,10 @@ jobs:
           key: image-${{ matrix.image }}-${{ steps.image.outputs.sha }}
       - name: Run
         run: |
-          tests/integration-vm ${{ matrix.scenario }} --image ${{ matrix.image }} \
+          tests/integration-vm ${{ matrix.scenario }} --image ${{ matrix.image }} ${{ matrix.secure-boot && '--secure-boot' || '' }} \
             --rpms "$RUNNER_TEMP/rpms" --artifacts "$RUNNER_TEMP/artifacts"
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: logs-${{ matrix.scenario }}-${{ matrix.image }}
+          name: logs-${{ matrix.scenario }}-${{ matrix.image }}${{ matrix.secure-boot && '-sb' || '' }}
           path: ${{ runner.temp }}/artifacts
