@@ -23,6 +23,10 @@ def run(vm):
     if not m:
         raise Failure("no recovery key in /run/issue.d")
     key = m.group(0)
+    if vm.ssh(f"printf %s {key} | cryptsetup open --test-passphrase --key-file=- "
+              '"$(cryptsetup status "$(findmnt -nvo SOURCE /)" | sed -n "s/^ *device: *//p")"',
+              check=False).returncode != 0:
+        raise Failure("the recovery key does not open the root")
 
     # OVMF hashes the whole file, so one more byte changes PCR 4
     linux = vm.ssh("bootctl -x").stdout.strip() + vm.ssh(f"sed -n 's/^linux *//p' {ENTRIES}/{entry(vm, vm.ssh('uname -r').stdout.strip())}").stdout.strip()
