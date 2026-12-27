@@ -25,7 +25,7 @@ def run(vm):
     key = m.group(0)
 
     # OVMF hashes the whole file, so one more byte changes PCR 4
-    linux = "/boot/efi" + vm.ssh(f"sed -n 's/^linux *//p' {ENTRIES}/{entry(vm, vm.ssh('uname -r').stdout.strip())}").stdout.strip()
+    linux = vm.ssh("bootctl -x").stdout.strip() + vm.ssh(f"sed -n 's/^linux *//p' {ENTRIES}/{entry(vm, vm.ssh('uname -r').stdout.strip())}").stdout.strip()
     log(f"add a byte to {linux}")
     vm.ssh(f"cp -a {linux} /root/linux && printf x >> {linux}")
     log("reboot: the password")

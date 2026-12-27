@@ -38,6 +38,41 @@ FIRMWARE = {
            ("/usr/share/OVMF/OVMF_CODE_4M.secboot.fd", "/usr/share/OVMF/OVMF_VARS_4M.ms.fd", "on")],
 }
 
+# An XBOOTLDR partition in the space added at the end of the disk, with
+# the kernels and the entries of the ESP.  It stops combustion on error:
+# else the rest writes the entries to the ESP.  Not a subshell: set -e
+# does nothing on the left of ||
+XBOOTLDR = r"""# TEST ONLY: XBOOTLDR on /boot, the ESP on /boot/efi
+bash -ec "$(cat <<'XBOOTLDR'
+token="$(cat /etc/kernel/entry-token)"
+disk="/dev/$(lsblk -no PKNAME "$(findmnt -nvo SOURCE /)")"
+sfdisk --relocate gpt-bak-std "$disk"
+mkdir -p /run/xbootldr.d
+cat > /run/xbootldr.d/50-xbootldr.conf <<EOF
+[Partition]
+Type=xbootldr
+Label=p.xbootldr
+Format=vfat
+SizeMinBytes=512M
+SizeMaxBytes=512M
+MountPoint=/boot
+MakeDirectories=/efi
+CopyFiles=/boot/efi/$token:/$token
+CopyFiles=/boot/efi/loader/entries:/loader/entries
+EOF
+systemd-repart --dry-run=no --definitions=/run/xbootldr.d --append-fstab=auto --generate-fstab=/etc/fstab "$disk"
+# The by-uuid link for the fstab line.  In the chroot of combustion,
+# udevadm settle does nothing
+uuid="$(findmnt --fstab -no SOURCE /boot)"
+for _ in $(seq 100); do [ -e "/dev/disk/by-uuid/${uuid#UUID=}" ] && break; sleep 0.1; done
+rm -rf "/boot/efi/$token" /boot/efi/loader/entries
+umount /boot/efi
+mount /boot
+mount /boot/efi
+XBOOTLDR
+)" || exit 1
+"""
+
 # zypp sends every download to the geoip mirror, even a very slow one.
 # Without it, download.opensuse.org picks a mirror for each file, and a
 # transfer slower than 100 KB/s for 60 s fails
@@ -89,10 +124,11 @@ class Infra(Failure):
 
 
 class VM:
-    def __init__(self, image, work=None, rpms=None, secure_boot=False):
+    def __init__(self, image, work=None, rpms=None, secure_boot=False, xbootldr=False):
         self.image = image
         self.rpms = rpms
         self.secure_boot = secure_boot
+        self.xbootldr = xbootldr
         self.work = work or tempfile.mkdtemp(prefix="integration.", dir="/var/tmp")
         self.cid = 3 + os.getpid() % 100000 * 10
         self.messages = []
@@ -110,7 +146,7 @@ class VM:
     # only go to the VGA console
     def combustion(self, script, version, need):
         lines = script.rstrip("\n").split("\n")
-        block = ZYPP + f"""# TEST ONLY: the package under test, ssh over vsock, the serial console
+        block = (XBOOTLDR if self.xbootldr else "") + ZYPP + f"""# TEST ONLY: the package under test, ssh over vsock, the serial console
 # The built subpackages that the image has, and the ones in need
 sel=()
 for f in rpms/*.rpm; do
@@ -148,6 +184,8 @@ restorecon -R /etc 2> /dev/null || :"""
         w = self.work
         subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", os.path.realpath(self.image),
                         "-F", "qcow2", f"{w}/disk.qcow2"], check=True)
+        if self.xbootldr:
+            subprocess.run(["qemu-img", "resize", "-q", f"{w}/disk.qcow2", "+1G"], check=True)
         self.ovmf, vars_, self.smm = next(f for f in FIRMWARE[self.secure_boot] if os.path.exists(f[1]))
         shutil.copy(vars_, f"{w}/vars.fd")
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f"{w}/id"], check=True)
@@ -415,6 +453,8 @@ def check_boot(vm, prompts, expect=()):
     sb = "enabled" in vm.ssh("bootctl status 2> /dev/null | grep 'Secure Boot:'", check=False).stdout
     if sb != vm.secure_boot:
         errors.append(f"Secure Boot is {'on' if sb else 'off'}")
+    if vm.xbootldr and vm.ssh("bootctl -x", check=False).stdout.strip() != "/boot":
+        errors.append("no XBOOTLDR on /boot")
     r = vm.ssh("sdbootutil status", check=False)
     if r.returncode != 0:
         errors.append(f"sdbootutil status exits {r.returncode}")
