@@ -187,10 +187,10 @@ class VM:
 
     # The combustion script, with the test part before its last line.
     # The image boots with console=tty0 last: a passphrase prompt would
-    # only go to the VGA console
+    # only go to the VGA console.  The network is for the packages, and
+    # for a new dependency of the built RPMs
     def combustion(self, script, version, need):
-        if self.uki or self.packages:
-            script = script.replace("# combustion: prepare", "# combustion: prepare network", 1)
+        script = script.replace("# combustion: prepare", "# combustion: prepare network", 1)
         lines = script.rstrip("\n").split("\n")
         block = (XBOOTLDR if self.xbootldr else "") + ZYPP + f"""# TEST ONLY: the package under test, ssh over vsock, the serial console
 # The built subpackages that the image has, and the ones in need
@@ -203,7 +203,10 @@ for f in rpms/*.rpm; do
 		echo "TEST: not installed: $n"
 	fi
 done
-rpm -U "${{sel[@]}}" > /etc/integration-rpm.log 2>&1 || cp /etc/integration-rpm.log /etc/integration-rpm.failed
+# zypper when the image misses a dependency
+rpm -U "${{sel[@]}}" > /etc/integration-rpm.log 2>&1 ||
+	zypper -n --gpg-auto-import-keys in --no-recommends --allow-unsigned-rpm "${{sel[@]}}" \\
+		>> /etc/integration-rpm.log 2>&1 || cp /etc/integration-rpm.log /etc/integration-rpm.failed
 # A renamed subpackage leaves an old one of the image
 old="$(rpm -qa --qf '%{{NAME}} %{{VERSION}} %{{SOURCERPM}}\n' | while read -r n v s; do
 	[[ "$s" != sdbootutil-[0-9]* || "$v" = {version} ]] || echo "$n-$v"; done)"
