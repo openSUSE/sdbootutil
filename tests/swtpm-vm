@@ -20,7 +20,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 top="$(dirname "$here")"
 url=https://download.opensuse.org/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.x86_64-kvm-and-xen-sdboot.qcow2
 packages=(swtpm libtss2-tcti-swtpm0 tpm2.0-tools jq keyutils python3-cryptography
-	  cryptsetup dosfstools e2fsprogs binutils openssl systemd-experimental)
+	  cryptsetup dosfstools e2fsprogs binutils openssl)
 
 work="$(mktemp -d -p /var/tmp swtpm-vm.XXXXXX)" || exit 1
 cleanup()
