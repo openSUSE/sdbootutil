@@ -4,8 +4,11 @@
 name: tests
 
 on:
+  # A tag runs them in release.yml
   push:
+    tags-ignore: ["**"]
   pull_request:
+  workflow_call:
 
 jobs:
   commits:

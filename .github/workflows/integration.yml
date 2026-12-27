@@ -1,13 +1,11 @@
 # Integration tests in VMs (tests/integration-vm): full cycles with
-# reboots.  They are slow, and a Tumbleweed change can break them, so
-# they run at night, by hand, or on a pull request with the label
-# "integration".  Only in openSUSE/sdbootutil, or by hand: forks skip
-# the nightly run
+# reboots.  They are slow, so they run before a release (release.yml),
+# by hand, or on a pull request with the label "integration".  Only in
+# openSUSE/sdbootutil, or by hand: forks skip them
 name: integration
 
 on:
-  schedule:
-    - cron: "17 2 * * *"
+  workflow_call:
   workflow_dispatch:
   pull_request:
     types: [labeled, synchronize]
