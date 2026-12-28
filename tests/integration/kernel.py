@@ -99,8 +99,11 @@ def run(vm):
     log("remove kernel-longterm, the default")
     since = vm.ssh("date +%s").stdout.strip()
     zypper(vm, "rm kernel-longterm")
-    time.sleep(45)
-    if "sdbootutil-update-predictions.service" not in predictions_since(vm, since):
+    for _ in range(9):
+        time.sleep(5)
+        if "sdbootutil-update-predictions.service" in predictions_since(vm, since):
+            break
+    else:
         raise Failure("the timer did not update the predictions within 45 s")
     log("reboot: the default entry")
     check_boot(vm, vm.reboot())
