@@ -495,6 +495,11 @@ def check_rpms(vm):
     r = vm.ssh("cat /etc/integration-rpm.failed", check=False)
     if r.returncode == 0:
         raise Failure(f"the package under test is not installed: {r.stdout.strip()}")
+    # rpm goes on after a failed scriptlet, and bash after most errors
+    r = vm.ssh("grep -E 'scriptlet failed|invalid numeric value|: line [0-9]+: '"
+               " /etc/integration-rpm.log", check=False)
+    if r.returncode == 0:
+        raise Failure(f"errors in the scriptlets: {r.stdout.strip()}")
     # Other packages come from mirrors and OBS, that can fail
     r = vm.ssh("tail -20 /etc/integration-packages.failed", check=False)
     if r.returncode == 0:
