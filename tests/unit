@@ -6288,7 +6288,7 @@ EOF
 	return 0
 }
 
-# The title of an important snapshot has no char that bootctl link refuses
+# A snapshot title has no char that bootctl link refuses
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_snapper_title()
 {
@@ -6298,6 +6298,21 @@ t_snapper_title()
 	set_snapper_title_and_sortkey title sort_key 3 7.3.10-1-default
 	is "title" "Snapper: (I) T (3,7.3.10-1-default,2026-12-27 17:14:30, pre, zypp(zypper))" "$title"
 	is "sort key" "snapper-t" "$sort_key"
+
+	# The description of a post snapshot comes from its pre snapshot
+	cat > "$snapperfile" <<'EOF'
+{"root": [
+  {"number": 4, "type": "single", "date": "D", "description": "a|b*c?d[e]f\"g'h\\i", "userdata": {}},
+  {"number": 5, "type": "pre", "date": "D", "description": "x*y", "userdata": {}},
+  {"number": 6, "type": "post", "date": "D", "description": "", "pre-number": 5, "userdata": {}}
+]}
+EOF
+	title=T
+	set_snapper_title_and_sortkey title sort_key 4 k
+	is "refused chars" "Snapper: T (4,k,D, a_b_c_d_e]f_g_h_i)" "$title"
+	title=T
+	set_snapper_title_and_sortkey title sort_key 6 k
+	is "refused chars, from the pre snapshot" "Snapper: T (6,k,D, post, x_y)" "$title"
 	return 0
 }
 
@@ -6598,7 +6613,7 @@ done <<-'EOF'
 	t_pcrlock_unlockable        pcrlock_unlockable names every category that systemd-pcrlock removes via varlink
 	t_efi_boot_entry_id         the boot entry is found by its device path, not by its label
 	t_esp_root_drive_partno_dseq the partition, PARTUUID and table type of the ESP
-	t_snapper_title             the title of an important snapshot has no char that bootctl link refuses
+	t_snapper_title             a snapshot title has no char that bootctl link refuses
 	t_is_bootable_uki           a UKI entry makes the snapshot bootable when its kernel is there
 EOF
 

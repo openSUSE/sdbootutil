@@ -81,3 +81,9 @@ def run(vm):
     check_uki(vm)
     if uki_entry(vm, longterm):
         raise Failure(f"the entry of {longterm} is still there")
+
+    log("a snapshot with chars that bootctl link refuses")
+    num = vm.ssh("snapper create -p -d \"x [y] 'z' *?\"").stdout.strip()
+    vm.ssh(f"sdbootutil add-all-kernels {num}")
+    if not vm.ssh(f"sdbootutil list-entries {num}").stdout.strip():
+        raise Failure(f"snapshot {num} has no entries")

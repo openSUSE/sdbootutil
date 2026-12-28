@@ -2488,17 +2488,21 @@ set_snapper_title_and_sortkey()
 
 	[ -s "$snapperfile" ] || update_snapper
 
+	# bootctl link refuses a title with a glob char, a quote, a backslash
+	# or a control char.  "|" separates the fields below
+	local jq_desc='def desc: .description | gsub("[|*?\\[\"\u0027\\\\[:cntrl:]]"; "_");'
+
 	# shellcheck disable=SC2046
 	IFS="|" read -r type date desc important pre_num <<<\
 		$(jq -r --arg snapshot "$snapshot" \
-		'.["root"][]|select(.number==($snapshot|tonumber))|[.type,.date,(.description|gsub("\\|";"_")),.userdata.important,."pre-number"//""]|join("|")'\
+		"$jq_desc"'.["root"][]|select(.number==($snapshot|tonumber))|[.type,.date,desc,.userdata.important,."pre-number"//""]|join("|")'\
 		< "$snapperfile")
 
 	if [ -z "$desc" ] && [ "$type" = "post" ] && [ -n "$pre_num" ]; then
-		read -r desc <<<"$(jq -r --arg snapshot "$pre_num" '.["root"][]|select(.number==($snapshot|tonumber))|.description' < "$snapperfile")"
+		read -r desc <<<"$(jq -r --arg snapshot "$pre_num" "$jq_desc"'.["root"][]|select(.number==($snapshot|tonumber))|desc' < "$snapperfile")"
 	fi
 
-	# Not "*": bootctl link refuses a title with a glob char
+	# Not "*", for the same reason
 	if [ "$important" = "yes" ]; then important="(I) "; else important=""; fi
 	[ "$type" = "single" ] && type=""
 	snapshot_info="$snapshot,$kernel_version,$date${type:+, $type}${desc:+, $desc}"
