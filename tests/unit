@@ -4565,7 +4565,16 @@ t_update_mok_lost()
 	install_all_kernels() { echo "install $1" >> "$workdir/ul-calls"; }
 	make_uki_key() { echo "cert 3" > "$2"; echo "next key" > "$credstore/$1"; }
 	uki_rotation_text() { echo "ROTATION STATE"; }
+	enrolled_tpm2_method() { echo tpm2+pin; }
+	enroll() { echo "enroll $arg_method" >> "$workdir/ul-calls"; }
 	reset() { echo "key" > "$credstore/secureboot-private-key.pem"; echo "cert 1" > "$secureboot_certificate"; rm -f "$secureboot_certificate_old" "$secureboot_certificate_next"; : > "$workdir/ul-calls"; }
+	# /etc/crypttab says if the TPM2 is enrolled
+	if [ -n "$as_root" ] && [ -e /etc/crypttab ]; then
+		: > "$workdir/crypttab"
+		mountpoint -q /etc/crypttab || mount --bind "$workdir/crypttab" /etc/crypttab
+	elif grep -qs '^[^#]*tpm2-device' /etc/crypttab; then
+		skip "/etc/crypttab has a TPM2 device, and cannot be replaced without root"
+	fi
 	reset
 	update_mok > /dev/null 2>&1 || fail "update_mok failed without Secure Boot"
 	is "without Secure Boot: new key" "cert 2" "$(cat "$secureboot_certificate")"
@@ -4599,6 +4608,16 @@ t_update_mok_lost()
 	is "during a rotation: the old certificate stays" "cert 1" "$(cat "$secureboot_certificate_old")"
 	is "during a rotation: imported" "mok_enroll one-time" "$(paste -sd ' ' "$workdir/ul-calls")"
 	[ -e "$mok_resigned" ] && fail "during a rotation: the record of the signing stays"
+
+	# With the TPM2 enrolled, its slots get the new PCR 11 key
+	[ -n "$as_root" ] && [ -e /etc/crypttab ] || return 0
+	echo "cr_root /dev/x none tpm2-device=auto" > "$workdir/crypttab"
+	echo "pcr key" > "$credstore/tpm2-pcr-initrd-private-key.pem"
+	reset
+	t_sb="" t_state=pending
+	update_mok > /dev/null 2>&1 || fail "update_mok failed with the TPM2 enrolled"
+	is "TPM2 enrolled: enrolled again, with the same method" "enroll tpm2+pin" "$(paste -sd ' ' "$workdir/ul-calls")"
+	: > "$workdir/crypttab"
 	return 0
 }
 
