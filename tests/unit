@@ -1125,6 +1125,45 @@ t_unlink_other_entries()
 	return 0
 }
 
+# `drop_way_back_entries` removes the entry of the other kind once one of the selected kind booted
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_drop_way_back_entries()
+{
+	load
+	local boot_root="$workdir/esp-wayback" entry_token=t have_snapshots=1 root_snapshot=1
+	local entryfile="$workdir/wayback.json" e="$boot_root/loader/entries" t_selected t_uki
+	local type_a type_b uki_a="t-commit_1.1.6.0-default.conf"
+	mkdir -p "$e"
+	type_a="$(entry_conf_file 6.0-default 1)" type_b="$(entry_conf_file 6.1-default 1)"
+	bli_efi_var_get() { echo "$t_selected"; }
+	uki_selected() { [ -n "$t_uki" ]; }
+	get_default_entry() { :; }
+	bootctl_entries() { [ "$1" != unlink ] || rm -f "$e/$2"; }
+	update_entries_for_this_system() {
+		jq -n --arg a "$type_a" --arg b "$type_b" --arg u "$uki_a" '[
+			{id: $a, type: "type1", version: "1_6.0-default", linux: "/l"},
+			{id: $u, type: "type1", version: "1.1.6.0-default", uki: "/u"},
+			{id: $b, type: "type1", version: "1_6.1-default", linux: "/l"}]' > "$entryfile"
+	}
+	t_entries() { touch "$e/$type_a" "$e/$uki_a" "$e/$type_b"; }
+	t_left() { (cd "$e" && printf '%s\n' * | sort | paste -sd ' '); }
+	t_sorted() { printf '%s\n' "$@" | sort | paste -sd ' '; }
+
+	t_entries; t_uki=1 t_selected="$type_a"
+	drop_way_back_entries
+	is "before the first UKI boot" "$(t_sorted "$type_a" "$type_b" "$uki_a")" "$(t_left)"
+	t_selected="${uki_a%.conf}+2-1.conf"
+	drop_way_back_entries
+	is "after a UKI boot, a kernel without UKI keeps its entry" "$(t_sorted "$type_b" "$uki_a")" "$(t_left)"
+
+	t_entries; t_uki="" t_selected="$uki_a"
+	drop_way_back_entries
+	is "before the first kernel and initrd boot" "$(t_sorted "$type_a" "$type_b" "$uki_a")" "$(t_left)"
+	t_selected="$type_a"
+	drop_way_back_entries
+	is "after a kernel and initrd boot" "$(t_sorted "$type_a" "$type_b")" "$(t_left)"
+}
+
 # `entry_key`: grub2-bls drops ".conf" and keeps the boot counter, as it
 # records the name before systemd-bless-boot renames the file
 
@@ -6316,6 +6355,7 @@ done <<-'EOF'
 	t_rewrite_old_entry_versions the old "N@" versions of this system become "N_", once
 	t_remove_kernel_default     remove_kernel moves the default to the same snapshot, keeps its last entry, or with "all" moves it to the btrfs default
 	t_unlink_other_entries      the entries not just written go, but the booted one, and the default moves
+	t_drop_way_back_entries     the way back goes once an entry of the selected kind booted
 	t_enroll_anchor             enroll: the anchor measures, and its slot is bound to PCR 15 at zero
 	t_enroll_after_anchor       enroll: a device of the initrd is bound to PCR 15 after the anchor
 	t_enroll_after_initrd       enroll: a device out of the initrd is bound to PCR 15 after the initrd

@@ -816,8 +816,8 @@ reboot
 The same with the TPM2 enrolled.  The TPM2 slots are made for one kind
 of boot entry, so the entries keep the kernel and the initrd until
 *enroll* makes the slots for the UKIs.  The entry that is booted stays
-until the entries change again, as the way back.  It asks for the
-password:
+as the way back, until the first boot of a UKI (the same back from
+UKIs).  It asks for the password:
 
 ----
 zypper install kernel-default-uki-virt
