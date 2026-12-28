@@ -62,6 +62,8 @@ jobs:
           - {scenario: cmdline, image: tw-grub-bls}
           - {scenario: transaction, image: microos-sdboot}
           - {scenario: transaction, image: microos-grub-bls}
+          - {scenario: tu_rollback, image: microos-sdboot}
+          - {scenario: tu_rollback, image: microos-grub-bls}
           - {scenario: escrow, image: tw-sdboot}
           - {scenario: uki, image: tw-sdboot, uki: local}
           - {scenario: cmdline, image: tw-sdboot, uki: local}
