@@ -7562,6 +7562,32 @@ drop_type1_tpm2_slots()
 	done
 }
 
+# Once an entry of the selected kind booted, the way back that
+# `unlink_other_entries` keeps goes.  A kernel with no entry of that kind
+# keeps its entry
+drop_way_back_entries()
+{
+	local selected uki=false kernel_version kept
+	selected="$(entry_key "$(bli_efi_var_get "LoaderEntrySelected" 2> /dev/null)")"
+	[ -n "$selected" ] || return 0
+	! uki_selected || uki=true
+	update_entries_for_this_system
+	jq -e --arg key "$selected" --argjson uki "$uki" \
+		'any(.[]; (.id | sub("(\\+[0-9]+(-[0-9]+)?)?\\.conf$"; "")) == $key and has("uki") == $uki)' \
+		"$entryfile" > /dev/null || return 0
+
+	while read -r kernel_version; do
+		if [ "$uki" = true ]; then
+			mapfile -t kept < <(linked_entry_ids "$kernel_version" "$root_snapshot")
+		else
+			kept=("$(entry_conf_file "$kernel_version" "$root_snapshot")")
+			entry_file "${kept[0]}" > /dev/null || kept=()
+		fi
+		[ "${#kept[@]}" -eq 0 ] || unlink_other_entries "$kernel_version" "$root_snapshot" "${kept[@]}"
+	done < <(jq -r --arg snapshots "$have_snapshots" --arg s "${have_snapshots:+$root_snapshot}" "$jq_entry_version"'
+		[.[] | select(.type == "type1" and (snapshot // "") == $s) | entry_version | .kernel] | unique | .[]' "$entryfile")
+}
+
 detect_tracked_devices()
 {
 	local dev fstype
@@ -10760,6 +10786,7 @@ esac
 # One command per line: in a "&&" list, `set -e` is off inside the
 # functions
 if [ -n "$update_predictions" ] && [ -z "$arg_disable_predictions" ]; then
+	drop_way_back_entries
 	generate_tpm2_predictions
 	rebind_tpm2_slots
 	drop_type1_tpm2_slots
