@@ -17,7 +17,7 @@ def run(vm):
     if not vm.fido2:
         raise Failure("the fido2 scenario needs --fido2")
     vm.packages += ["libfido2-1", "libfido2-utils"]
-    first_boot(vm, fde_tpm2().replace("store sdbootutil-enroll.tpm2 1", "store sdbootutil-enroll.fido2 1"))
+    first_boot(vm, fde_tpm2("fido2 1"))
     if '"systemd-fido2"' not in tokens(vm):
         raise Failure(f"no FIDO2 slot: {tokens(vm)}")
     log("reboot: the key opens the root")

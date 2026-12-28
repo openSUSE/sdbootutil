@@ -13,8 +13,7 @@ def enroll(vm, method):
 
 
 def run(vm):
-    first_boot(vm, fde_tpm2().replace("store sdbootutil-enroll.tpm2 1",
-                                      f"store sdbootutil-enroll.tpm2+pin {PASSWORD}"))
+    first_boot(vm, fde_tpm2(f"tpm2+pin {PASSWORD}"))
     log("reboot: the TPM2 PIN of the first boot")
     check_boot(vm, vm.reboot(), expect=("PIN",))
 
