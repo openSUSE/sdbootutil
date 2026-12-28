@@ -44,7 +44,8 @@ disk-encryption-tool encrypts the devices in the initrd, after the
 script.  Then `sdbootutil-enroll.service` enrolls the methods in the
 `sdbootutil-enroll.*` credentials.  The scripts store them with
 `systemd-creds`, encrypted with the TPM2 and the host key.  The service
-removes the ones in /etc after all the methods are enrolled.
+deletes these files when it starts, so the password does not stay on
+the disk.
 
 With `escrow.pem` next to the script, `fde-tpm2` escrows the recovery
 key and the recovery PIN instead of showing them (see "Escrow" in
