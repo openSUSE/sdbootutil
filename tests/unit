@@ -6246,6 +6246,7 @@ t_esp_root_drive_partno_dseq()
 	local esp_root=/boot devicefile="$workdir/devices.json"
 	local strict_vars="esp_root devicefile"
 	findmnt() { echo /dev/sdh2; }
+	blkid() { :; }
 	lsblk()
 	{
 		cat <<'EOF'
@@ -6265,6 +6266,13 @@ EOF
 	findmnt() { echo /dev/sdh1; }
 	lsblk() { echo '{"blockdevices": [{"name": "sdh", "pkname": null, "disk-seq": 9, "children": [{"name": "sdh1", "pkname": "sdh", "partn": 1, "disk-seq": 9, "partuuid": null, "pttype": null}]}]}'; }
 	is "unknown" "/dev/sdh 1 0 - -" "$(strict esp_root_drive_partno_dseq)"
+
+	# Without udev (a chroot) the partition comes from blkid
+	lsblk() { echo '{"blockdevices": [{"name": "sdh", "pkname": null, "disk-seq": 9, "children": [{"name": "sdh1", "pkname": "sdh", "partn": null, "disk-seq": 9, "partuuid": null, "pttype": null}]}]}'; }
+	blkid() { printf '%s\n' DEVNAME=/dev/sdh1 PART_ENTRY_SCHEME=gpt PART_ENTRY_UUID=c160639b PART_ENTRY_NUMBER=1; }
+	is "without udev" "/dev/sdh 1 0 c160639b gpt" "$(strict esp_root_drive_partno_dseq)"
+	blkid() { :; }
+	is "without udev and blkid" "/dev/sdh - 0 - -" "$(strict esp_root_drive_partno_dseq)"
 	return 0
 }
 

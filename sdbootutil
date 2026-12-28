@@ -4440,20 +4440,31 @@ esp_root_drive_partno_dseq()
 	blkpart="$(findmnt -nvo SOURCE "$esp_root")"
 	drive="${blkpart##*/}"
 	lsblk -o NAME,PKNAME,PARTN,DISK-SEQ,PARTUUID,PTTYPE --json > "$devicefile"
+	# lsblk takes the partition from udev, missing in a chroot
+	# (combustion).  blkid reads it from the disk
+	local key value partn=- partuuid=- pttype=-
+	while IFS='=' read -r key value; do
+		case "$key" in
+			PART_ENTRY_NUMBER) partn="$value" ;;
+			PART_ENTRY_UUID) partuuid="$value" ;;
+			PART_ENTRY_SCHEME) pttype="$value" ;;
+		esac
+	done < <(blkid -p -o export "$blkpart" 2> /dev/null)
 	# Print the disk, partition number, disk sequence, PARTUUID and table
 	# type of the ESP.  "-" when unknown, so read keeps the fields.  GRUB2
 	# counts the disks from 0, so DISK-SEQ is rebased on the minimum
 	disk_seq_min="$(jq -r '[.. | ."disk-seq"? | numbers] | min' < "$devicefile")"
 	jq -r --arg name "$drive" --arg base "$disk_seq_min" \
+	   --arg partn "$partn" --arg partuuid "$partuuid" --arg pttype "$pttype" \
 	   'first(
 	     .blockdevices[]
 	     | recurse(.children[]?)
 	     | select(.children? | arrays | map(.name == $name) | any)
 	     | first(.children[] | select(.name == $name)) as $part
 	     | {
-		 "partn": $part.partn | tostring,
-		 "partuuid": ($part.partuuid // "-"),
-		 "pttype": ($part.pttype // "-"),
+		 "partn": ($part.partn // $partn | tostring),
+		 "partuuid": ($part.partuuid // $partuuid),
+		 "pttype": ($part.pttype // $pttype),
 		 "name": .name,
 		 "pkname": .pkname,
 		 "disk-seq": ."disk-seq" - ($base | tonumber) | tostring
