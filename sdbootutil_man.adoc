@@ -615,7 +615,7 @@ _/etc/kernel/install.conf.d/_ replaces it.
 *Kernel packages*:: Add and remove the entries of a kernel.
 *Snapper plugin* (_10-sdbootutil.snapper_):: Add, update and remove entries when a snapshot is made, removed or set as default.
 *sdbootutil-update-predictions.service*:: Updates the TPM2 predictions at every boot and after the changes above.
-*sdbootutil-enroll.service*:: Enrolls the encrypted devices at the first boot, with the secrets that the installer left.
+*sdbootutil-enroll.service*:: Enrolls the encrypted devices at the first boot, with the secrets that the installer left.  Then it removes the _sdbootutil-enroll.*_ credentials in _/etc/credstore_ and _/etc/credstore.encrypted_.
 *systemd-pcrlock@.service*:: Calls *sync-pcrlock-policy* after fwupd changed the policy.
 
 == Unified kernel images
