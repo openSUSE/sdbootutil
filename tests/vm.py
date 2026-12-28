@@ -9,6 +9,7 @@
 import base64
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -398,12 +399,19 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
         m.close()
         return out.decode(errors="replace")
 
+    def ssh_args(self):
+        """The ssh command, without the remote command.  The calls share
+        one connection: a handshake costs more than most commands.  A
+        reboot ends it, and the next call makes a new one"""
+        return ["ssh", "-q", "-i", f"{self.work}/id", "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10",
+                "-o", "ControlMaster=auto", "-o", f"ControlPath={self.work}/ssh.ctl", "-o", "ControlPersist=60",
+                "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
+                "-o", f"ProxyCommand=socat - VSOCK-CONNECT:{self.cid}:22",
+                "-o", "ProxyUseFdpass=no", f"root@vsock/{self.cid}"]
+
     def ssh(self, cmd, check=True, timeout=600, input=None):
-        r = subprocess.run(["ssh", "-q", "-i", f"{self.work}/id", "-o", "UserKnownHostsFile=/dev/null",
-                            "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10",
-                            "-o", f"ProxyCommand=socat - VSOCK-CONNECT:{self.cid}:22",
-                            "-o", "ProxyUseFdpass=no", f"root@vsock/{self.cid}", cmd],
-                           capture_output=True, text=True, timeout=timeout, input=input)
+        r = subprocess.run(self.ssh_args() + [cmd], capture_output=True, text=True, timeout=timeout, input=input)
         if check and r.returncode != 0:
             raise Failure(f"'{cmd}' failed ({r.returncode}): {r.stderr.strip()}")
         return r
@@ -445,11 +453,8 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
                 shutil.copy(f"{self.work}/{f}", dest)
         try:
             r = subprocess.run(
-                ["ssh", "-q", "-i", f"{self.work}/id", "-o", "UserKnownHostsFile=/dev/null",
-                 "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10",
-                 "-o", f"ProxyCommand=socat - VSOCK-CONNECT:{self.cid}:22", "-o", "ProxyUseFdpass=no",
-                 f"root@vsock/{self.cid}",
-                 "d=$(mktemp -d); journalctl -b -o short-monotonic > $d/journal.txt 2>&1;"
+                self.ssh_args() +
+                ["d=$(mktemp -d); journalctl -b -o short-monotonic > $d/journal.txt 2>&1;"
                  " journalctl -o short-monotonic > $d/journal-all.txt 2>&1;"
                  " sdbootutil status > $d/status.txt 2>&1; systemctl --failed > $d/failed.txt 2>&1;"
                  " bootctl status > $d/bootctl.txt 2>&1; efibootmgr -v > $d/efibootmgr.txt 2>&1;"
@@ -475,10 +480,7 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
     def hold(self):
         """Leave the VM running, for a look after a failure."""
         with open(f"{self.work}/ssh", "w") as f:
-            f.write(f"""#!/bin/sh
-exec ssh -i {self.work}/id -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no \\
-    -o 'ProxyCommand=socat - VSOCK-CONNECT:{self.cid}:22' -o ProxyUseFdpass=no root@vsock/{self.cid} "$@"
-""")
+            f.write(f'#!/bin/sh\nexec {shlex.join(self.ssh_args())} "$@"\n')
         os.chmod(f"{self.work}/ssh", 0o755)
         log(f"the VM runs (qemu pid {self.qemu.pid}): {self.work}/ssh; stop it with kill {self.qemu.pid}")
 
