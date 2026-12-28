@@ -92,6 +92,9 @@ wipe_enrollment_key()
 
 
 [ ! -e "/var/lib/YaST2/reconfig_system" ] || exit 0
+# A credential can have the disk password, so delete them now.  This
+# run can still read them: systemd made a copy when the service started
+rm -f /etc/credstore/sdbootutil-enroll.* /etc/credstore.encrypted/sdbootutil-enroll.*
 have_luks2 || exit 0
 
 # disk-encryption-tool leaves its key in %user:cryptenroll, so this is
@@ -225,9 +228,6 @@ fi
 	echo "Keeping the enrollment key, as some enrollment failed" >&2
 	exit 1
 }
-
-# The credentials can have the disk password, and are not needed anymore
-rm -f /etc/credstore/sdbootutil-enroll.* /etc/credstore.encrypted/sdbootutil-enroll.*
 
 # The header decides, per device, also for a device enroll never reached
 while read -r dev; do

@@ -362,6 +362,12 @@ systemd-cryptenroll asks for it on the terminal.  Without a terminal,
 sdbootutil stops.  Without a terminal, a wrong FIDO2 PIN makes
 systemd-cryptenroll wait for a password agent.
 
+At the first boot, *sdbootutil-enroll.service* reads the secrets from
+the _sdbootutil-enroll.*_ credentials that the installer left.  It
+deletes these files from _/etc/credstore_ and
+_/etc/credstore.encrypted_ when it starts, so the password does not
+stay on the disk.  If an enrollment fails, the files are gone too.
+
 == Escrow
 
 sdbootutil can escrow the secrets that it makes.  They are encrypted
@@ -615,7 +621,7 @@ _/etc/kernel/install.conf.d/_ replaces it.
 *Kernel packages*:: Add and remove the entries of a kernel.
 *Snapper plugin* (_10-sdbootutil.snapper_):: Add, update and remove entries when a snapshot is made, removed or set as default.
 *sdbootutil-update-predictions.service*:: Updates the TPM2 predictions at every boot and after the changes above.
-*sdbootutil-enroll.service*:: Enrolls the encrypted devices at the first boot, with the secrets that the installer left.  Then it removes the _sdbootutil-enroll.*_ credentials in _/etc/credstore_ and _/etc/credstore.encrypted_.
+*sdbootutil-enroll.service*:: Enrolls the encrypted devices at the first boot, with the secrets that the installer left.
 *systemd-pcrlock@.service*:: Calls *sync-pcrlock-policy* after fwupd changed the policy.
 
 == Unified kernel images
