@@ -3671,6 +3671,10 @@ t_p15_status()
 	pcr15_log "11:phase:$LEAVE"
 	out="$(status_pcr15)"
 	says "nothing measured" "$out" "NOTHING was measured"
+
+	# A comment is not a device that measures
+	echo "  # root UUID=1 none tpm2-measure-pcr=yes" > "$workdir/crypttab"
+	says "not enabled" "$(status_pcr15)" "not enabled"
 }
 
 # UKI= from sysconfig; "yes" and "local" fall back to kernel+initrd with grub2-bls or a missing tool
