@@ -4557,7 +4557,9 @@ t_update_mok_lost()
 	echo "pcr public" > "$pcr_public_key"
 	uki_selected() { true; }
 	is_secure_boot() { [ -n "$t_sb" ]; }
-	private_key() { false; }
+	local t_open="" t_tpm2=""
+	private_key() { [[ " $t_open " == *" $1 "* ]]; }
+	tpm2_in_crypttab() { [ -n "$t_tpm2" ]; }
 	foreign_system() { false; }
 	mok_state() { echo "$t_state"; }
 	uki_keys() { echo "cert 2" > "$secureboot_certificate"; echo "new key" > "$credstore/secureboot-private-key.pem"; }
@@ -4568,13 +4570,6 @@ t_update_mok_lost()
 	enrolled_tpm2_method() { echo tpm2+pin; }
 	enroll() { echo "enroll $arg_method" >> "$workdir/ul-calls"; }
 	reset() { echo "key" > "$credstore/secureboot-private-key.pem"; echo "cert 1" > "$secureboot_certificate"; rm -f "$secureboot_certificate_old" "$secureboot_certificate_next"; : > "$workdir/ul-calls"; }
-	# /etc/crypttab says if the TPM2 is enrolled
-	if [ -n "$as_root" ] && [ -e /etc/crypttab ]; then
-		: > "$workdir/crypttab"
-		mountpoint -q /etc/crypttab || mount --bind "$workdir/crypttab" /etc/crypttab
-	elif grep -qs '^[^#]*tpm2-device' /etc/crypttab; then
-		skip "/etc/crypttab has a TPM2 device, and cannot be replaced without root"
-	fi
 	reset
 	update_mok > /dev/null 2>&1 || fail "update_mok failed without Secure Boot"
 	is "without Secure Boot: new key" "cert 2" "$(cat "$secureboot_certificate")"
@@ -4610,14 +4605,31 @@ t_update_mok_lost()
 	[ -e "$mok_resigned" ] && fail "during a rotation: the record of the signing stays"
 
 	# With the TPM2 enrolled, its slots get the new PCR 11 key
-	[ -n "$as_root" ] && [ -e /etc/crypttab ] || return 0
-	echo "cr_root /dev/x none tpm2-device=auto" > "$workdir/crypttab"
+	t_tpm2=1
 	echo "pcr key" > "$credstore/tpm2-pcr-initrd-private-key.pem"
 	reset
 	t_sb="" t_state=pending
 	update_mok > /dev/null 2>&1 || fail "update_mok failed with the TPM2 enrolled"
 	is "TPM2 enrolled: enrolled again, with the same method" "enroll tpm2+pin" "$(paste -sd ' ' "$workdir/ul-calls")"
-	: > "$workdir/crypttab"
+	# Only the PCR 11 key is lost, also without Secure Boot or in a rotation
+	t_open=secureboot-private-key.pem
+	echo "pcr key" > "$credstore/tpm2-pcr-initrd-private-key.pem"
+	reset
+	update_mok > /dev/null 2>&1 || fail "update_mok failed without Secure Boot and the PCR 11 key lost"
+	is "PCR 11 key lost, no Secure Boot: enrolled again" "enroll tpm2+pin" "$(paste -sd ' ' "$workdir/ul-calls")"
+	is "PCR 11 key lost, no Secure Boot: the signing key stays" "cert 1" "$(cat "$secureboot_certificate")"
+	echo "pcr key" > "$credstore/tpm2-pcr-initrd-private-key.pem"
+	reset
+	t_sb=1
+	echo "cert 1" > "$secureboot_certificate_old"
+	update_mok > /dev/null 2>&1 || fail "update_mok failed in a rotation and the PCR 11 key lost"
+	is "PCR 11 key lost, in a rotation: enrolled again" "enroll tpm2+pin" "$(paste -sd ' ' "$workdir/ul-calls")"
+	# A PCR 11 key that opens is kept
+	t_open="secureboot-private-key.pem tpm2-pcr-initrd-private-key.pem"
+	reset
+	t_sb=""
+	update_mok > /dev/null 2>&1 || fail "update_mok failed with the keys that open"
+	is "keys that open: no enrollment" "" "$(paste -sd ' ' "$workdir/ul-calls")"
 	return 0
 }
 

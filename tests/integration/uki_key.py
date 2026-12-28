@@ -55,6 +55,20 @@ def run(vm):
     if vm.ssh("cat /etc/kernel/secureboot-certificate.pem").stdout != cert:
         raise Failure("update-mok changed a key that opens, without Secure Boot")
 
+    # Only the PCR 11 key does not open: the TPM2 is enrolled again
+    log("the PCR 11 key does not open: update-mok enrolls the TPM2 again")
+    vm.ssh("echo broken > /etc/credstore.encrypted/tpm2-pcr-initrd-private-key.pem")
+    vm.ssh(f"CURRENT_PW={PASSWORD} sdbootutil update-mok > /root/update-mok.log 2>&1"
+           " || { tail -5 /root/update-mok.log; exit 1; }")
+    if vm.ssh("grep -c 'signed PCR 11 policy is new' /root/update-mok.log", check=False).returncode:
+        raise Failure("update-mok did not enroll the TPM2 again")
+    if vm.ssh("cat /etc/kernel/secureboot-certificate.pem").stdout != cert:
+        raise Failure("update-mok changed the key that signs, for the PCR 11 key")
+    log("reboot: a UKI with the new PCR 11 key")
+    check_boot(vm, vm.reboot())
+    if not is_uki_boot(vm):
+        raise Failure("the boot is not a UKI")
+
     # As on another machine: the credentials do not open
     log("the keys do not open: a new kernel gets the kernel and the initrd")
     vm.ssh("rm /var/lib/systemd/credential.secret")
