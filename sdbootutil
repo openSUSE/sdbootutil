@@ -4190,12 +4190,16 @@ update_kernels()
 
 	# The UKI entries count too, when their kernel is in the snapshot.
 	# Without a version there is no kernel, and an empty key stops bash
-	while read -r kv id; do
-		[ -n "${found_kernels[$kv]+set}" ] || continue
+	local uki
+	while read -r kv id uki; do
+		[ -n "${found_kernels[$kv]+set}" ] || {
+			stale_kernels["$uki"]="$id"
+			continue
+		}
 		is_bootable=1
 		path="/$entry_token/$kv/linux-${found_kernels[$kv]}"
 		[ -n "${installed_kernels[$path]}" ] || installed_kernels["$path"]="$id"
-	done < <(jq -r --arg snapshots "$have_snapshots" "$jq_entry_version"'.[]|select(has("uki"))|[(entry_version|.kernel), .id]|select(.[0] != "")|join(" ")' < "$entryfile")
+	done < <(jq -r --arg snapshots "$have_snapshots" "$jq_entry_version"'.[]|select(has("uki"))|[(entry_version|.kernel), .id, .uki]|select(.[0] != "")|join(" ")' < "$entryfile")
 }
 
 list_kernels()
