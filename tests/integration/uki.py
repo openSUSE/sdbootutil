@@ -9,7 +9,7 @@ import re
 
 from enroll import first_boot
 from kernel import snapshot, zypper
-from vm import Failure, check_boot, log
+from vm import ROOT, Failure, check_boot, log
 
 
 def uki_entry(vm, version):
@@ -24,8 +24,7 @@ def uki_entry(vm, version):
 def tpm2_slots(vm):
     """The TPM2 slots of the root: "uki" (the signed PCR 11 policy and
     PCR 15) or "plain" (the kernel and the initrd)."""
-    dev = vm.ssh('cryptsetup status "$(findmnt -nvo SOURCE /)" | sed -n "s/^ *device: *//p"').stdout.strip()
-    return vm.ssh(f"cryptsetup luksDump --dump-json-metadata {dev} | jq -r '.tokens[]"
+    return vm.ssh(f"cryptsetup luksDump --dump-json-metadata {ROOT} | jq -r '.tokens[]"
                   ' | select(.type == "systemd-tpm2")'
                   ' | if .tpm2_pubkey_pcrs == [11] and (.["tpm2-pcrs"] | index(15)) then "uki" else "plain" end\'').stdout.split()
 

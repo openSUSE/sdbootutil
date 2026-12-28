@@ -6,12 +6,11 @@
 # at boot.  Then the TPM2 and the key together, when systemd has it
 
 from enroll import fde_tpm2, first_boot
-from vm import PASSWORD, Failure, check_boot, log
+from vm import PASSWORD, ROOT, Failure, check_boot, log
 
 
 def tokens(vm):
-    return vm.ssh('dev="$(cryptsetup status "$(findmnt -nvo SOURCE /)" | sed -n "s/^ *device: *//p")";'
-                  ' cryptsetup luksDump --dump-json-metadata "$dev" | jq -c "[.tokens[]]"').stdout.strip()
+    return vm.ssh(f'cryptsetup luksDump --dump-json-metadata {ROOT} | jq -c "[.tokens[]]"').stdout.strip()
 
 
 def run(vm):

@@ -9,7 +9,7 @@ import re
 
 from enroll import first_boot
 from kernel import ENTRIES, entry
-from vm import Failure, check_boot, log
+from vm import ROOT, Failure, check_boot, log
 
 # A systemd recovery key: 8 groups of 8 modhex characters
 KEY = r"[cbdefghijklnrtuv]{8}(-[cbdefghijklnrtuv]{8}){7}"
@@ -23,9 +23,7 @@ def run(vm):
     if not m:
         raise Failure("no recovery key in /run/issue.d")
     key = m.group(0)
-    if vm.ssh(f"printf %s {key} | cryptsetup open --test-passphrase --key-file=- "
-              '"$(cryptsetup status "$(findmnt -nvo SOURCE /)" | sed -n "s/^ *device: *//p")"',
-              check=False).returncode != 0:
+    if vm.ssh(f"printf %s {key} | cryptsetup open --test-passphrase --key-file=- {ROOT}", check=False).returncode != 0:
         raise Failure("the recovery key does not open the root")
 
     # OVMF hashes the whole file, so one more byte changes PCR 4

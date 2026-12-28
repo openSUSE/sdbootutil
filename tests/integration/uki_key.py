@@ -9,9 +9,8 @@
 from enroll import first_boot
 from uki import check_uki, is_uki_boot, uki_entry
 from kernel import zypper
-from vm import PASSWORD, Failure, check_boot, log
+from vm import PASSWORD, ROOT, Failure, check_boot, log
 
-ROOT = '"$(cryptsetup status "$(findmnt -nvo SOURCE /)" | sed -n "s/^ *device: *//p")"'
 # A copy of the LUKS2 header on a loop device: the live root cannot be
 # attached twice
 COPY = f"""cryptsetup luksHeaderBackup {ROOT} --header-backup-file /root/header
