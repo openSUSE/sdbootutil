@@ -9711,7 +9711,7 @@ pcr15_events()
 
 status_pcr15()
 {
-	if ! grep -q "^[^#]*tpm2-measure-pcr=yes" /etc/crypttab 2> /dev/null; then
+	if ! pcr15_measured; then
 		status_row "PCR 15" "not enabled"
 		return 0
 	fi
