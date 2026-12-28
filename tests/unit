@@ -6352,8 +6352,11 @@ t_list_kernels_uki()
 	find_kernels() { found_kernels=([6.0-default]=abc [5.9-default]=def); }
 	settle_entry_token() { :; }
 	update_entries_for_snapshot() { :; }
-	echo '[{"type": "type1", "id": "t-commit_5.5.6.0-default.conf", "version": "5.5.6.0-default", "uki": "/t/6.0-default.efi"}]' > "$entryfile"
+	echo '[{"type": "type1", "id": "t-commit_5.5.6.0-default.conf", "version": "5.5.6.0-default", "uki": "/t/6.0-default.efi"},
+	       {"type": "type1", "id": "t-commit_5.5.4.0-default.conf", "version": "5.5.4.0-default", "uki": "/t/4.0-default.efi"}]' > "$entryfile"
 	out="$(list_kernels 5)"
+	grep -qx "stale t-commit_5.5.4.0-default.conf" <<< "$out" \
+		|| fail "a UKI entry of a kernel that is gone is not stale: $out"
 	grep -qx "ok /lib/modules/6.0-default/vmlinuz -> t-commit_5.5.6.0-default.conf" <<< "$out" \
 		|| fail "the kernel of a UKI entry is not ok: $out"
 	grep -qx "missing /lib/modules/5.9-default/vmlinuz" <<< "$out" \
@@ -6643,7 +6646,7 @@ done <<-'EOF'
 	t_esp_root_drive_partno_dseq the partition, PARTUUID and table type of the ESP
 	t_snapper_title             a snapshot title has no char that bootctl link refuses
 	t_is_bootable_uki           a UKI entry makes the snapshot bootable when its kernel is there
-	t_list_kernels_uki          list-kernels shows the kernel of a UKI entry as ok
+	t_list_kernels_uki          list-kernels shows the kernels of the UKI entries as ok or stale
 EOF
 
 echo
