@@ -10827,7 +10827,7 @@ esac
 # One command per line: in a "&&" list, `set -e` is off inside the
 # functions
 if [ -n "$update_predictions" ] && [ -z "$arg_disable_predictions" ]; then
-	drop_way_back_entries
+	drop_way_back_entries || warn "Cannot remove the entries of the way back"
 	generate_tpm2_predictions
 	rebind_tpm2_slots
 	drop_type1_tpm2_slots
