@@ -6343,6 +6343,24 @@ t_is_bootable_uki()
 	return 0
 }
 
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_list_kernels_uki()
+{
+	load
+	local entryfile="$workdir/entries.json" have_snapshots=1 entry_token=t image=vmlinuz out
+	local -A found_kernels=() installed_kernels=() stale_kernels=()
+	find_kernels() { found_kernels=([6.0-default]=abc [5.9-default]=def); }
+	settle_entry_token() { :; }
+	update_entries_for_snapshot() { :; }
+	echo '[{"type": "type1", "id": "t-commit_5.5.6.0-default.conf", "version": "5.5.6.0-default", "uki": "/t/6.0-default.efi"}]' > "$entryfile"
+	out="$(list_kernels 5)"
+	grep -qx "ok /lib/modules/6.0-default/vmlinuz -> t-commit_5.5.6.0-default.conf" <<< "$out" \
+		|| fail "the kernel of a UKI entry is not ok: $out"
+	grep -qx "missing /lib/modules/5.9-default/vmlinuz" <<< "$out" \
+		|| fail "a kernel without an entry is not missing: $out"
+	return 0
+}
+
 ####### the runner #######
 
 run_case()
@@ -6625,6 +6643,7 @@ done <<-'EOF'
 	t_esp_root_drive_partno_dseq the partition, PARTUUID and table type of the ESP
 	t_snapper_title             a snapshot title has no char that bootctl link refuses
 	t_is_bootable_uki           a UKI entry makes the snapshot bootable when its kernel is there
+	t_list_kernels_uki          list-kernels shows the kernel of a UKI entry as ok
 EOF
 
 echo
