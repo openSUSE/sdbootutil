@@ -226,6 +226,9 @@ fi
 	exit 1
 }
 
+# The credentials can have the disk password, and are not needed anymore
+rm -f /etc/credstore/sdbootutil-enroll.* /etc/credstore.encrypted/sdbootutil-enroll.*
+
 # The header decides, per device, also for a device enroll never reached
 while read -r dev; do
 	wipe_enrollment_key "$dev"

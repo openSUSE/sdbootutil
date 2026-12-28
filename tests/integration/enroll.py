@@ -30,6 +30,10 @@ def wait_enroll(vm, timeout=600):
     result = vm.ssh("systemctl show -P Result sdbootutil-enroll.service").stdout.strip()
     if result != "success":
         raise Failure(f"sdbootutil-enroll.service: {state} {result}")
+    left = vm.ssh("ls /etc/credstore/sdbootutil-enroll.* /etc/credstore.encrypted/sdbootutil-enroll.*",
+                  check=False).stdout.split()
+    if left:
+        raise Failure(f"the credentials of the enrollment stay: {' '.join(left)}")
 
 
 def first_boot(vm, script=None):
