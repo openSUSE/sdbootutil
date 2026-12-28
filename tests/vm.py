@@ -19,6 +19,8 @@ import time
 
 TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PASSWORD = "linux"
+# The LUKS2 device of the root, as a quoted word for the guest shell
+ROOT = '"$(cryptsetup status "$(findmnt -nvo SOURCE /)" | sed -n "s/^ *device: *//p")"'
 
 APPLIANCES = "https://download.opensuse.org/tumbleweed/appliances/"
 IMAGES = {

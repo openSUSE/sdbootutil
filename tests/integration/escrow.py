@@ -10,7 +10,7 @@ import json
 import subprocess
 
 from enroll import first_boot
-from vm import Failure, check_boot, log
+from vm import ROOT, Failure, check_boot, log
 
 # Keeps a copy of each record: sdbootutil drops the payload after the hook
 HOOK = r"""# TEST ONLY: an escrow hook that keeps the records
@@ -57,8 +57,7 @@ def run(vm):
 
     log("the escrowed recovery key opens the root")
     rk = secret(vm, key, "recovery-key")
-    r = vm.ssh(f"printf %s '{rk}' | cryptsetup open --test-passphrase --key-file=- "
-               '"$(cryptsetup status "$(findmnt -nvo SOURCE /)" | sed -n "s/^ *device: *//p")"', check=False)
+    r = vm.ssh(f"printf %s '{rk}' | cryptsetup open --test-passphrase --key-file=- {ROOT}", check=False)
     if r.returncode != 0:
         raise Failure("the escrowed recovery key does not open the root")
 
