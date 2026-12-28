@@ -157,7 +157,7 @@ class Infra(Failure):
 
 
 class VM:
-    def __init__(self, image, work=None, rpms=None, secure_boot=False, xbootldr=False, uki=None, fido2=False):
+    def __init__(self, image, rpms=None, secure_boot=False, xbootldr=False, uki=None, fido2=False):
         self.image = image
         self.rpms = rpms
         self.secure_boot = secure_boot
@@ -174,7 +174,7 @@ class VM:
         # The one-shot entry of the last reboot
         self.oneshot = ""
         self.avc = 0
-        self.work = work or tempfile.mkdtemp(prefix="integration.", dir="/var/tmp")
+        self.work = tempfile.mkdtemp(prefix="integration.", dir="/var/tmp")
         self.cid = 3 + os.getpid() % 100000 * 10
         self.messages = []
         self.prompts = []
@@ -190,15 +190,15 @@ class VM:
     # The image boots with console=tty0 last: a passphrase prompt would
     # only go to the VGA console.  The network is for the packages, and
     # for a new dependency of the built RPMs
-    def combustion(self, script, version, need):
+    def combustion(self, script, version):
         script = script.replace("# combustion: prepare", "# combustion: prepare network", 1)
         lines = script.rstrip("\n").split("\n")
         block = (XBOOTLDR if self.xbootldr else "") + ZYPP + f"""# TEST ONLY: the package under test, ssh over vsock, the serial console
-# The built subpackages that the image has, and the ones in need
+# The built subpackages that the image has
 sel=()
 for f in rpms/*.rpm; do
 	n="$(rpm -qp --qf '%{{NAME}}' "$f")"
-	if rpm -q --quiet "$n" || [[ " {' '.join(need)} " == *" $n "* ]]; then
+	if rpm -q --quiet "$n"; then
 		sel+=("$f")
 	else
 		echo "TEST: not installed: $n"
@@ -237,7 +237,7 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
             (install(" ".join(self.packages)) if self.packages else "") + self.snippet + "restorecon -R /etc 2> /dev/null || :"
         return "\n".join(lines[:-1] + [block] + lines[-1:]) + "\n"
 
-    def create(self, script, need=()):
+    def create(self, script):
         w = self.work
         subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", os.path.realpath(self.image),
                         "-F", "qcow2", f"{w}/disk.qcow2"], check=True)
@@ -261,7 +261,7 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
             with open(f"{conf}/{name}", "w") as f:
                 f.write(content)
         with open(f"{conf}/script", "w") as f:
-            f.write(self.combustion(script, version, need))
+            f.write(self.combustion(script, version))
         os.chmod(f"{conf}/script", 0o755)
         mkiso = shutil.which("mkisofs") or shutil.which("genisoimage")
         # Without -R, "-" becomes "_" in the file names
