@@ -471,6 +471,17 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
         except (subprocess.TimeoutExpired, OSError) as e:
             log("collect:", e)
 
+    def save_avc(self, dest):
+        """Copy the AVC denials of the VM into dest/avc.log.  Never fails."""
+        os.makedirs(dest, exist_ok=True)
+        try:
+            r = subprocess.run(self.ssh_args() + ["grep denied /var/log/audit/audit.log || :"],
+                               capture_output=True, text=True, timeout=60)
+            with open(f"{dest}/avc.log", "w") as f:
+                f.write(r.stdout)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            log("save_avc:", e)
+
     def stop(self):
         if self.qemu and self.qemu.poll() is None:
             self.qemu.terminate()

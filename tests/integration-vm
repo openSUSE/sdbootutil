@@ -70,6 +70,9 @@ def attempt(rpms):
     except Exception:
         traceback.print_exc()
     finally:
+        # For the summary of the AVC denials of all the jobs (tests/avc-summary)
+        if args.artifacts and result != "infra" and vm.qemu and vm.qemu.poll() is None:
+            vm.save_avc(args.artifacts)
         if result != "pass":
             artifacts = args.artifacts or f"{vm.work}/artifacts"
             if result == "infra" and args.artifacts:

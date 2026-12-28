@@ -1,0 +1,99 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
+#
+# Summarise the AVC denials of the integration tests, in markdown for
+# the summary of a GitHub run.  One line per domain, target type and
+# class (one allow rule), with the jobs that saw it.
+#
+# Usage:
+#   tests/avc-summary DIR...
+#
+# Each DIR has the avc.log of one job (tests/integration-vm --artifacts).
+# The name of DIR is the name of the job, without an "avc-" prefix.
+
+import os
+import re
+import sys
+from collections import defaultdict
+
+FIELD = re.compile(r'(\w+)=("[^"]*"|\S+)')
+PERMS = re.compile(r"denied\s+\{ ([^}]*) \}")
+
+
+def kind(line):
+    """The kind of a denial (as an allow rule: domain, target and class),
+    its permissions, command and file.  None for another line."""
+    perms = PERMS.search(line)
+    if not perms:
+        return None
+    f = {k: v.strip('"') for k, v in FIELD.findall(line)}
+    if "scontext" not in f or "tcontext" not in f:
+        return None
+    mode = "enforced" if f.get("permissive") == "0" else "permissive"
+    key = (mode, f["scontext"].split(":")[2], f["tcontext"].split(":")[2], f.get("tclass", ""))
+    return key, perms.group(1).split(), f.get("comm", ""), f.get("path") or f.get("name") or ""
+
+
+def jobs_text(jobs, total):
+    if len(jobs) == total and total > 1:
+        return "all"
+    names = sorted(jobs)
+    return ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+
+
+def main(dirs):
+    count = defaultdict(int)
+    jobs = defaultdict(set)
+    perms = defaultdict(set)
+    comms = defaultdict(set)
+    example = {}
+    # Unchanged lines for a bug report: one per access, without the
+    # repeats that differ only in the pid, the time or the inode
+    raw = defaultdict(dict)
+    seen = 0
+    for d in dirs:
+        path = os.path.join(d, "avc.log")
+        if not os.path.exists(path):
+            continue
+        seen += 1
+        job = os.path.basename(os.path.normpath(d)).removeprefix("avc-")
+        with open(path, errors="replace") as f:
+            for line in f:
+                k = kind(line)
+                if not k:
+                    continue
+                key, p, comm, file = k
+                count[key] += 1
+                jobs[key].add(job)
+                perms[key].update(p)
+                comms[key].add(comm)
+                example.setdefault(key, file)
+                raw[key].setdefault((comm, tuple(p), file), line.rstrip("\n"))
+
+    print("## AVC denials\n")
+    if not count:
+        print(f"No AVC denials in {seen} jobs.")
+        return
+    print(f"{sum(count.values())} denials of {len(count)} kinds, in"
+          f" {len(set().union(*jobs.values()))} of {seen} jobs.\n")
+    print("| mode | domain | target | class | permissions | commands | example | count | jobs |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    # Enforced first: those break something now
+    order = sorted(count, key=lambda k: (k[0] != "enforced", k[1], -count[k]))
+    for k in order:
+        mode, domain, target, tclass = k
+        print(f"| {mode} | {domain} | {target} | {tclass} | {' '.join(sorted(perms[k]))}"
+              f" | {', '.join(sorted(comms[k]))} | {example[k]} | {count[k]} | {jobs_text(jobs[k], seen)} |")
+
+    lines = [line for k in order for line in raw[k].values()]
+    print(f"\n<details><summary>The raw AVC lines, one per access ({len(lines)})</summary>\n")
+    print("```")
+    print("\n".join(lines))
+    print("```\n</details>")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit("usage: tests/avc-summary DIR...")
+    main(sys.argv[1:])

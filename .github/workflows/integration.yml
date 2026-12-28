@@ -37,6 +37,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      ARTIFACT: ${{ matrix.scenario }}-${{ matrix.image }}${{ matrix.secure-boot && '-sb' || '' }}${{ matrix.xbootldr && '-xbootldr' || '' }}${{ matrix.uki && format('-uki-{0}', matrix.uki) || '' }}
     strategy:
       fail-fast: false
       # The concurrent jobs are shared by the whole organization
@@ -100,5 +102,25 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: logs-${{ matrix.scenario }}-${{ matrix.image }}${{ matrix.secure-boot && '-sb' || '' }}${{ matrix.xbootldr && '-xbootldr' || '' }}${{ matrix.uki && format('-uki-{0}', matrix.uki) || '' }}
+          name: logs-${{ env.ARTIFACT }}
           path: ${{ runner.temp }}/artifacts
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: avc-${{ env.ARTIFACT }}
+          path: ${{ runner.temp }}/artifacts/avc.log
+          if-no-files-found: ignore
+
+  # The AVC denials of all the jobs, in the summary of the run
+  avc:
+    needs: scenario
+    if: always() && needs.scenario.result != 'skipped'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: avc-*
+          path: ${{ runner.temp }}/avc
+      - name: Summary
+        run: tests/avc-summary "$RUNNER_TEMP"/avc/* >> "$GITHUB_STEP_SUMMARY"
