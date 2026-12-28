@@ -203,14 +203,20 @@ for f in rpms/*.rpm; do
 		echo "TEST: not installed: $n"
 	fi
 done
-# zypper when the image misses a dependency
+# zypper when the image misses a dependency.  A mirror without the
+# dependency is not a failure of the package
 rpm -U "${{sel[@]}}" > /etc/integration-rpm.log 2>&1 ||
 	zypper -n --gpg-auto-import-keys in --no-recommends --allow-unsigned-rpm "${{sel[@]}}" \\
-		>> /etc/integration-rpm.log 2>&1 || cp /etc/integration-rpm.log /etc/integration-rpm.failed
+		>> /etc/integration-rpm.log 2>&1 || {{
+	failed=rpm
+	! grep -q 'The requested URL returned error' /etc/integration-rpm.log || failed=packages
+	cp /etc/integration-rpm.log "/etc/integration-$failed.failed"
+}}
 # A renamed subpackage leaves an old one of the image
 old="$(rpm -qa --qf '%{{NAME}} %{{VERSION}} %{{SOURCERPM}}\n' | while read -r n v s; do
 	[[ "$s" != sdbootutil-[0-9]* || "$v" = {version} ]] || echo "$n-$v"; done)"
-[ -z "$old" ] || echo "From the image, not from the tree (renamed?): $old" >> /etc/integration-rpm.failed
+[ -z "$old" ] || [ "${{failed:-}}" = packages ] || \\
+	echo "From the image, not from the tree (renamed?): $old" >> /etc/integration-rpm.failed
 cat > /etc/systemd/system/sshd-vsock.socket <<'EOF'
 [Socket]
 ListenStream=vsock::22
