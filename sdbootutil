@@ -704,7 +704,7 @@ uki_config=
 settle_uki_mode()
 {
 	uki_config="${UKI:-}"
-	grep -qs "^[^#]*tpm2-device" /etc/crypttab || return 0
+	tpm2_in_crypttab || return 0
 	# All the devices, not only the ones given with --devices
 	local tracked_devices=()
 	detect_tracked_devices || return 0
@@ -728,7 +728,7 @@ settle_uki_mode()
 # has the signed PCR 11 policy
 uki_only_devices()
 {
-	grep -qs "^[^#]*tpm2-device" /etc/crypttab || return 0
+	tpm2_in_crypttab || return 0
 	local tracked_devices=() dev
 	detect_tracked_devices || return 0
 	for dev in "${tracked_devices[@]}"; do
@@ -923,7 +923,7 @@ uki_keys()
 
 	# The UKIs of the distribution are signed by the distribution
 	[ "$UKI" = "local" ] || return 0
-	grep -qs "^[^#]*tpm2-device" /etc/crypttab || return 0
+	tpm2_in_crypttab || return 0
 	if [ ! -e "$credstore/tpm2-pcr-initrd-private-key.pem" ] || [ ! -e "$pcr_public_key" ]; then
 		info "Making the key that signs the PCR 11 policy"
 		local bits=2048
@@ -1431,6 +1431,16 @@ uki_rotation_text()
 	fi
 }
 
+# The TPM2 slots of the UKIs trust the public key of the PCR 11 policy,
+# so a new key needs a new enrollment.  enroll makes the entries again
+enroll_new_pcr_key()
+{
+	arg_method="$(enrolled_tpm2_method)"
+	echo "The key of the signed PCR 11 policy is new: enrolling ${arg_method^^} again" >&2
+	echo "If this fails, run 'sdbootutil enroll --method=$arg_method'" >&2
+	enroll
+}
+
 # Start a rotation of the key that signs the UKIs, or say where the
 # current one is.  The rest happens at boot (see `uki_key_sync`)
 update_mok()
@@ -1448,6 +1458,10 @@ update_mok()
 	local key_lost=
 	[ ! -e "$credstore/secureboot-private-key.pem" ] || \
 		private_key secureboot-private-key.pem > /dev/null 2>&1 || key_lost=1
+	# With a lost signing key, this waits for the new one below
+	if [ -n "$pcr_key_lost" ] && [ -z "$key_lost" ] && tpm2_in_crypttab; then
+		enroll_new_pcr_key
+	fi
 	if ! is_secure_boot && [ -z "$key_lost" ]; then
 		echo "Secure Boot is disabled in the firmware: the UKIs boot without MOK" >&2
 		return 0
@@ -1471,12 +1485,8 @@ update_mok()
 		if is_secure_boot; then
 			mok_enroll one-time
 		fi
-		# The TPM2 slots of the UKIs trust the public key that is gone.
-		# enroll makes the entries again too
-		if [ -n "$pcr_key_lost" ] && grep -qs '^[^#]*tpm2-device' /etc/crypttab; then
-			info "The key of the signed PCR 11 policy is new: enrolling the TPM2 again"
-			arg_method="$(enrolled_tpm2_method)"
-			enroll
+		if [ -n "$pcr_key_lost" ] && tpm2_in_crypttab; then
+			enroll_new_pcr_key
 		elif ! is_secure_boot; then
 			install_all_kernels "$root_snapshot"
 		fi
@@ -7150,7 +7160,7 @@ warn_tpm2_slot_without_option()
 generate_tpm2_predictions()
 {
 	[ -e /etc/crypttab ] || return 0
-	grep -q "^[^#]*tpm2-device" /etc/crypttab || { warn_tpm2_slot_without_option; return 0; }
+	tpm2_in_crypttab || { warn_tpm2_slot_without_option; return 0; }
 	! in_lockout || err "The TPM2 is in lockout. Use 'tpm2_dictionarylockout -c [ -p passwd ]' to clear the DA lockout and re-try the sdbootutil command"
 
 	info "Updating predictions"
@@ -7631,6 +7641,11 @@ detect_tracked_devices()
 have_tpm2()
 {
 	[ -n "$(systemd-cryptenroll --tpm2-device=list 2> /dev/null)" ]
+}
+
+tpm2_in_crypttab()
+{
+	grep -qs '^[^#]*tpm2-device' /etc/crypttab
 }
 
 have_fido2()
@@ -10090,7 +10105,7 @@ status_boot()
 		else
 			status_row "UKI key" "not made yet"
 		fi
-		if [ "$UKI" = "local" ] && grep -qs "^[^#]*tpm2-device" /etc/crypttab; then
+		if [ "$UKI" = "local" ] && tpm2_in_crypttab; then
 			if [ -e "$credstore/tpm2-pcr-initrd-private-key.pem" ]; then
 				[ -z "$arg_full" ] || status_row "PCR 11 key" "$pcr_public_key"
 			else
