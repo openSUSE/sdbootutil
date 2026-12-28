@@ -4188,10 +4188,11 @@ update_kernels()
 		fi
 	done < <(jq -r '.[]|select(has("linux"))|[.linux,.id]|join(" ")'< "$entryfile")
 
-	# The UKI entries count too, when their kernel is in the snapshot
+	# The UKI entries count too, when their kernel is in the snapshot.
+	# Without a version there is no kernel, and an empty key stops bash
 	while read -r kv; do
 		[ -z "${found_kernels[$kv]+set}" ] || is_bootable=1
-	done < <(jq -r --arg snapshots "$have_snapshots" "$jq_entry_version"'.[]|select(has("uki"))|entry_version|.kernel' < "$entryfile")
+	done < <(jq -r --arg snapshots "$have_snapshots" "$jq_entry_version"'.[]|select(has("uki"))|entry_version|.kernel|select(. != "")' < "$entryfile")
 }
 
 list_kernels()

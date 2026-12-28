@@ -6330,6 +6330,12 @@ t_is_bootable_uki()
 	is_bootable 5 || fail "a UKI of the kernel is not bootable"
 	echo '[{"type": "type1", "id": "t-commit_5.5.5.9-default.conf", "version": "5.5.5.9-default", "uki": "/t/5.9-default.efi"}]' > "$entryfile"
 	is_bootable 5 && fail "a UKI of a kernel that is gone is bootable"
+
+	# A UKI entry without a version does not stop the run
+	local strict_vars="entryfile have_snapshots entry_token"
+	echo '[{"type": "type1", "id": "t-other.conf", "uki": "/t/other.efi"},
+	       {"type": "type1", "id": "t-commit_5.5.6.0-default.conf", "version": "5.5.6.0-default", "uki": "/t/6.0-default.efi"}]' > "$entryfile"
+	strict is_bootable 5 2> /dev/null || fail "a UKI entry without a version stops is_bootable"
 	return 0
 }
 
