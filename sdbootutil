@@ -4653,6 +4653,8 @@ install_bootloader()
 		[ -n "$arg_portable" ] || install -p -D "$prefix$shimdir/fallback.efi" "${esp_root}/EFI/BOOT/fallback.efi"
 		install -p -D "$prefix$shimdir/shim.efi" "${esp_root}/EFI/BOOT/BOOT${firmware_arch^^}.EFI"
 		[ -n "$arg_portable" ] || record_esp_file "${esp_root}${esp_dst}/shim.efi"
+		[ -n "$arg_portable" ] || record_esp_file "${esp_root}${esp_dst}/MokManager.efi"
+		record_esp_file "${esp_root}/EFI/BOOT/MokManager.efi"
 		record_esp_file "${esp_root}${esp_dst}/grub.efi"
 	else
 		info "Installing $bldr_name without shim into $esp_root"
@@ -6757,6 +6759,46 @@ os_separator_variations()
 	echo '{"records": []}' > "$dir/zz-none.pcrlock"
 }
 
+# A request of mokutil (import, delete, validation, password) makes shim
+# start MokManager at the next boot, even without Secure Boot
+mok_request_pending()
+{
+	local v
+	for v in MokNew MokDel MokXNew MokXDel MokSB MokPW; do
+		[ ! -e "/sys/firmware/efi/efivars/$v-605dab50-e046-4300-abb6-3dd810dd8b23" ] || return 0
+	done
+	return 1
+}
+
+# PCR 4 then has MokManager between shim and the boot loader: one more
+# variation of the boot loader.  The request is gone after that boot,
+# and so is the variation
+pcrlock_mokmanager()
+{
+	local mokmanager="$1" packaged digest
+	local dir=/var/lib/pcrlock.d/640-boot-loader-efi-application.pcrlock.d
+	[ -e "$mokmanager" ] || return 0
+
+	# Older versions did not record it.  The copy of the shim package
+	# is as trusted as the record
+	packaged="$(find_shim)"
+	packaged="${packaged%/*}/MokManager.efi"
+	file_digest "$mokmanager" digest
+	[ "$(esp_file_digest "$mokmanager")" = "$digest" ] || ! cmp -s "$mokmanager" "$packaged" || \
+		record_esp_file "$mokmanager"
+	if [ -e "$esp_files" ] && [ "$(esp_file_digest "$mokmanager")" != "$digest" ]; then
+		warn "$mokmanager was not installed by sdbootutil: the boot with MokManager will ask for the password"
+		return 0
+	fi
+
+	info "A MOK request waits: predicting MokManager before the boot loader"
+	track_esp_file "$mokmanager"
+	pcrlock_file lock-pe "$tmpdir/mokmanager.pcrlock" "$mokmanager"
+	jq --slurp '{"records": [.[].records[]]}' "$tmpdir/mokmanager.pcrlock" "$dir/generated.pcrlock" \
+	   > "$dir/mokmanager.pcrlock"
+	rm "$tmpdir/mokmanager.pcrlock"
+}
+
 generate_tpm2_predictions_pcrlock()
 {
 	local pcrs="$FDE_SEAL_PCR_LIST"
@@ -6865,6 +6907,8 @@ generate_tpm2_predictions_pcrlock()
 		lock-pe \
 		--pcrlock=/var/lib/pcrlock.d/640-boot-loader-efi-application.pcrlock.d/generated.pcrlock \
 		"${bootloader_path}"
+
+	[ -z "$shim_path" ] || ! mok_request_pending || pcrlock_mokmanager "${shim_path%/*}/MokManager.efi"
 
 	if is_sdboot; then
 		pcrlock_sdboot
