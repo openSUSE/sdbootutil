@@ -77,6 +77,9 @@ jobs:
           - {scenario: sbat, image: tw-sdboot}
           - {scenario: sbat, image: tw-sdboot, secure-boot: true}
           - {scenario: sbat, image: tw-grub-bls, secure-boot: true}
+          - {scenario: nvram_reset, image: tw-sdboot}
+          - {scenario: nvram_reset, image: microos-sdboot}
+          - {scenario: nvram_reset, image: microos-grub-bls}
           - {scenario: escrow, image: tw-sdboot}
           - {scenario: uki, image: tw-sdboot, uki: local}
           - {scenario: cmdline, image: tw-sdboot, uki: local}
