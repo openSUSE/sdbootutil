@@ -5067,6 +5067,29 @@ warn_default_snapshot_diverged()
 	warn "Run 'sdbootutil set-default-snapshot $esp' to align them"
 }
 
+# The default entry is only in an EFI variable, as with bootctl.  A reset
+# of the firmware loses it, and the boot loader takes the top entry: on
+# MicroOS, a snapshot newer than a rollback.  This does again what the
+# snapper plugin did for the default snapshot
+restore_default_entry()
+{
+	[ -z "$TRANSACTIONAL_UPDATE" ] && has_efivars && [ -z "$arg_no_variables" ] || return 0
+	[ -z "$(bli_efi_var_get "LoaderEntryDefault")" ] || return 0
+	if is_sdboot; then
+		[ -z "$(bli_efi_var_get "LoaderEntryPreferred")" ] && [ -z "$(loader_conf_get "preferred")" ] && \
+			[ -z "$(loader_conf_get "default")" ] || return 0
+	elif is_grub2_bls; then
+		[ -z "$(grubenv_get "default")" ] || return 0
+	else
+		return 0
+	fi
+
+	local snapshot
+	snapshot="$(default_snapper_snapshot)"
+	warn "No default boot entry: setting the top one${snapshot:+ of snapshot $snapshot}"
+	set_default_snapshot "$snapshot"
+}
+
 set_timeout_sdboot()
 {
 	local timeout="${1:?}"
@@ -10917,6 +10940,7 @@ case "$1" in
 	unenroll)
 		unenroll ;;
 	update-predictions)
+		restore_default_entry
 		escrow_upload_pending
 		# It warns, and the next update-predictions sends them again
 		! have_tpm2_recovery || escrow_tpm2_recovery_records || :
