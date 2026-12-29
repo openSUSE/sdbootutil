@@ -3596,6 +3596,152 @@ t_generator_late_tpm2()
 	[ -z "$(ls -A "$out")" ] || fail "a late /var is waited for"
 }
 
+####### The snapper and tukit plugins: a copy with the paths of the host
+####### moved into "$d", and stubs for the commands they run
+
+# "$d/calls" gets each call of sdbootutil (its path in "$d", arguments and
+# stdin) and of systemctl and systemd-run.  A sdbootutil call with the
+# arguments of a line of "$d/fail" fails.  With "$d/ro", / is read-only
+# shellcheck disable=SC2034  # read by the cases
+plugin_setup()
+{
+	d="$(mktemp -d -p "$workdir")"
+	plugin="$d/plugin"
+	mkdir -p "$d/usr/bin" "$d/etc" "$d/bin"
+	# Not "$path"/usr/bin/sdbootutil of tukit: that one is in the snapshot
+	sed "s#\([ \t=]\|[^h]\"\)/usr/bin/sdbootutil#\1$d/usr/bin/sdbootutil#g; s#/etc/crypttab#$d/etc/crypttab#g;
+	     s#/run/sdbootutil#$d/run/sdbootutil#g; s#/\.snapshots/#$d/snapshots/#g" "$top/$1" > "$plugin"
+	cat > "$d/bin/sdbootutil" <<-EOF
+		#!/bin/bash
+		echo "\${0#"$d"} \$* <\$(readlink /proc/self/fd/0)" >> "$d/calls"
+		! grep -sqxF -- "\$*" "$d/fail"
+	EOF
+	cat > "$d/bin/systemctl" <<-EOF
+		#!/bin/bash
+		echo "systemctl \$*" >> "$d/calls"
+		[ "\$2" != is-active ] || grep -sqxF "\$3" "$d/active"
+	EOF
+	printf '#!/bin/bash\necho "systemd-run $*" >> "%s/calls"\n' "$d" > "$d/bin/systemd-run"
+	printf '#!/bin/bash\n[ -e "%s/ro" ]\n' "$d" > "$d/bin/findmnt"
+	chmod +x "$d"/bin/*
+	cp "$d/bin/sdbootutil" "$d/usr/bin/sdbootutil"
+	echo "root UUID=1 none tpm2-device=auto" > "$d/etc/crypttab"
+}
+
+# Runs the plugin with the arguments, and the caller's terminal as stdin
+run_plugin()
+{
+	: > "$d/calls"
+	PATH="$d/bin:$PATH" SDBOOTUTIL_PLUGIN_JOURNAL=1 bash "$plugin" "$@" < "$d/etc/crypttab" > /dev/null
+}
+
+t_snapper_plugin()
+{
+	plugin_setup 10-sdbootutil.snapper
+	local out
+
+	# Tumbleweed: the entries of the new snapshot, and the predictions later
+	run_plugin create-snapshot-post / btrfs 5 2> /dev/null || fail "create-snapshot-post failed"
+	is "create, sdbootutil" "/usr/bin/sdbootutil update --disable-predictions </dev/null
+/usr/bin/sdbootutil add-all-kernels --disable-predictions 5 </dev/null
+/usr/bin/sdbootutil cleanup --disable-predictions </dev/null" "$(grep "^/" "$d/calls")"
+	says "create, timer" "$(cat "$d/calls")" "systemd-run --on-active=30 --unit sdbootutil-update-predictions.service"
+	[ -e "$d/run/sdbootutil/update-predictions" ] || fail "no marker of a pending prediction"
+
+	# Not the root, or a transactional system: nothing
+	run_plugin create-snapshot-post /home btrfs 5
+	is "create, /home" "" "$(cat "$d/calls")"
+	touch "$d/ro"
+	run_plugin create-snapshot-post / btrfs 5
+	is "create, transactional" "" "$(cat "$d/calls")"
+	rm "$d/ro"
+
+	# Without TPM2 in crypttab, no timer
+	echo "root UUID=1 none fido2-device=auto" > "$d/etc/crypttab"
+	run_plugin delete-snapshot-post / btrfs 5 2> /dev/null
+	is "delete-post, no TPM2" "/usr/bin/sdbootutil cleanup --disable-predictions 5 </dev/null" "$(cat "$d/calls")"
+	echo "root UUID=1 none tpm2-device=auto" > "$d/etc/crypttab"
+	run_plugin delete-snapshot-pre / btrfs 5
+	is "delete-pre" "/usr/bin/sdbootutil remove-all-kernels --disable-predictions 5 </dev/null" "$(cat "$d/calls")"
+
+	# A failure never fails snapper, and stops the next steps
+	echo "add-all-kernels --disable-predictions 5" > "$d/fail"
+	out="$(run_plugin create-snapshot-post / btrfs 5 2>&1)" || fail "a failure failed snapper"
+	says "the failure" "$out" "'create-snapshot-post' failed, the boot entries may be incomplete"
+	[[ "$(cat "$d/calls")" != *cleanup* ]] || fail "cleanup ran after a failed add-all-kernels"
+	out="$(run_plugin create-snapshot-post / ext4 5 2>&1)" || fail "ext4 failed snapper"
+	says "ext4" "$out" "failed"
+	return 0
+}
+
+t_snapper_plugin_set_default()
+{
+	plugin_setup 10-sdbootutil.snapper
+
+	# Tumbleweed: the running sdbootutil, no add-all-kernels
+	run_plugin set-default-snapshot-post / btrfs 7 2> /dev/null
+	is "Tumbleweed" "/usr/bin/sdbootutil set-default-snapshot --disable-predictions 7 </dev/null
+/usr/bin/sdbootutil update --disable-predictions --sync 7 </dev/null" "$(grep "^/" "$d/calls")"
+
+	# Transactional: the sdbootutil of the snapshot, when it has one
+	touch "$d/ro"
+	run_plugin set-default-snapshot-post / btrfs 7 2> /dev/null
+	is "no sdbootutil in the snapshot" "/usr/bin/sdbootutil add-all-kernels --disable-predictions 7 </dev/null" \
+	   "$(grep -m1 "^/" "$d/calls")"
+	mkdir -p "$d/snapshots/7/snapshot/usr/bin"
+	cp "$d/bin/sdbootutil" "$d/snapshots/7/snapshot/usr/bin/sdbootutil"
+	run_plugin set-default-snapshot-post / btrfs 7 2> /dev/null
+	is "transactional" "/snapshots/7/snapshot/usr/bin/sdbootutil add-all-kernels --disable-predictions 7 </dev/null
+/snapshots/7/snapshot/usr/bin/sdbootutil set-default-snapshot --disable-predictions 7 </dev/null
+/snapshots/7/snapshot/usr/bin/sdbootutil update --disable-predictions --sync 7 </dev/null" "$(grep "^/" "$d/calls")"
+
+	# A failed add-all-kernels keeps the old default
+	echo "add-all-kernels --disable-predictions 7" > "$d/fail"
+	run_plugin set-default-snapshot-post / btrfs 7 2> /dev/null
+	[[ "$(cat "$d/calls")" != *set-default-snapshot* ]] || fail "set-default-snapshot ran after a failed add-all-kernels"
+	return 0
+}
+
+t_tukit_plugin()
+{
+	plugin_setup 10-sdbootutil.tukit
+	local snap="$d/snap" flags="$d/run/sdbootutil/regenerate-initrd.9"
+	mkdir -p "$snap/run/regenerate-initrd"
+
+	# The flags of the transaction leave its /run
+	touch "$snap/run/regenerate-initrd/all"
+	run_plugin execute-post "$snap" 9
+	[ -e "$flags/all" ] && [ ! -e "$snap/run/regenerate-initrd/all" ] || fail "the flags were not moved"
+
+	# finalize-pre: with flags, no initrd is reused; the sdbootutil of the snapshot first
+	run_plugin finalize-pre "$snap" 9 || fail "finalize-pre failed"
+	is "flags" "/usr/bin/sdbootutil is-installed </dev/null
+/usr/bin/sdbootutil --disable-predictions --no-reuse-initrd add-all-kernels 9 </dev/null" "$(cat "$d/calls")"
+	mkdir -p "$snap/usr/bin"
+	cp "$d/bin/sdbootutil" "$snap/usr/bin/sdbootutil"
+	run_plugin finalize-post 9
+	[ ! -e "$flags" ] || fail "finalize-post left the flags"
+	run_plugin finalize-pre "$snap" 9
+	is "snapshot" "/snap/usr/bin/sdbootutil is-installed </dev/null
+/snap/usr/bin/sdbootutil --disable-predictions add-all-kernels 9 </dev/null" "$(cat "$d/calls")"
+
+	# A failure drops the transaction.  Not installed: nothing
+	echo "--disable-predictions add-all-kernels 9" > "$d/fail"
+	! run_plugin finalize-pre "$snap" 9 || fail "a failed add-all-kernels did not fail finalize-pre"
+	echo "is-installed" > "$d/fail"
+	run_plugin finalize-pre "$snap" 9 || fail "a system without sdbootutil failed finalize-pre"
+	is "not installed" "/snap/usr/bin/sdbootutil is-installed </dev/null" "$(cat "$d/calls")"
+
+	# abort-post: the flags go, and a pending prediction is stopped
+	mkdir -p "$flags"
+	echo "sdbootutil-update-predictions.timer" > "$d/active"
+	run_plugin abort-post 9
+	[ ! -e "$flags" ] || fail "abort-post left the flags"
+	says "abort-post" "$(cat "$d/calls")" "systemctl stop sdbootutil-update-predictions.timer"
+	[[ "$(cat "$d/calls")" != *"stop sdbootutil-update-predictions-shutdown"* ]] || fail "an inactive service was stopped"
+	return 0
+}
+
 # A pcrlock component with one sha256 digest
 pcrlock_variation()
 {
@@ -6705,6 +6851,9 @@ done <<-'EOF'
 	t_generator_fido2_order     measure-pcr-generator orders the FIDO2 devices after the anchor
 	t_generator_boundary_needs_anchor the end of the initrd is measured only when a device measures
 	t_generator_late_tpm2       sdbootutil-pcrlock-generator makes a late TPM2 device wait for /var
+	t_snapper_plugin            the snapper plugin adds and removes the entries, and never fails snapper
+	t_snapper_plugin_set_default set-default-snapshot-post uses the sdbootutil of the snapshot on MicroOS
+	t_tukit_plugin              the tukit plugin moves the initrd flags, and fails the transaction on error
 	t_shift                     shift_component and restore_shifts keep the current boot only when it differs
 	t_shift_limit               restore_shifts makes room for the current boot in a full component
 	t_entries_bind              entries_bind_pcr15 checks the measurement layout and the devices of every initrd
