@@ -74,6 +74,9 @@ jobs:
           - {scenario: kexec, image: tw-sdboot}
           - {scenario: kexec, image: microos-sdboot}
           - {scenario: snapper, image: tw-sdboot}
+          - {scenario: sbat, image: tw-sdboot}
+          - {scenario: sbat, image: tw-sdboot, secure-boot: true}
+          - {scenario: sbat, image: tw-grub-bls, secure-boot: true}
           - {scenario: escrow, image: tw-sdboot}
           - {scenario: uki, image: tw-sdboot, uki: local}
           - {scenario: cmdline, image: tw-sdboot, uki: local}
