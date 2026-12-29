@@ -3742,6 +3742,34 @@ t_tukit_plugin()
 	return 0
 }
 
+# wipe_enrollment_key of the jeos-firstboot module, on the LUKS2 header
+# in "$luks_header"
+# shellcheck disable=SC2329  # called by the function under test
+t_jeos_wipe_enrollment_key()
+{
+	eval "$(sed -n '/^wipe_enrollment_key()/,/^}/p' "$top/jeos-firstboot-enroll")"
+	local luks_header wiped fails=
+	cryptsetup() { echo "$luks_header"; }
+	systemd-cryptenroll() { wiped+="${1#--wipe-slot=} "; [ -z "$fails" ]; }
+	wipe()
+	{
+		luks_header="$1" wiped=
+		wipe_enrollment_key /dev/x
+		echo "rc=$? wiped=$wiped"
+	}
+
+	is "no enrollment key" "rc=0 wiped=" \
+	   "$(wipe '{"keyslots": {"0": {}}, "tokens": {"0": {"type": "systemd-recovery", "keyslots": ["0"]}}}')"
+	# The token names a slot that is gone: other tools leave stale ones
+	is "with a password" "rc=0 wiped=1 " \
+	   "$(wipe '{"keyslots": {"0": {}, "1": {}}, "tokens": {"0": {"type": "enrollment-key", "keyslots": ["1", "7"]}}}')"
+	is "the only slot" "rc=1 wiped=" \
+	   "$(wipe '{"keyslots": {"1": {}}, "tokens": {"0": {"type": "enrollment-key", "keyslots": ["1"]}}}')"
+	fails=1
+	is "the wipe fails" "rc=2 wiped=1 " \
+	   "$(wipe '{"keyslots": {"0": {}, "1": {}}, "tokens": {"0": {"type": "enrollment-key", "keyslots": ["1"]}}}')"
+}
+
 # A pcrlock component with one sha256 digest
 pcrlock_variation()
 {
@@ -6854,6 +6882,7 @@ done <<-'EOF'
 	t_snapper_plugin            the snapper plugin adds and removes the entries, and never fails snapper
 	t_snapper_plugin_set_default set-default-snapshot-post uses the sdbootutil of the snapshot on MicroOS
 	t_tukit_plugin              the tukit plugin moves the initrd flags, and fails the transaction on error
+	t_jeos_wipe_enrollment_key  jeos-firstboot wipes the enrollment key only when another slot opens the device
 	t_shift                     shift_component and restore_shifts keep the current boot only when it differs
 	t_shift_limit               restore_shifts makes room for the current boot in a full component
 	t_entries_bind              entries_bind_pcr15 checks the measurement layout and the devices of every initrd
