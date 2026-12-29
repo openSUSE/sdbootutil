@@ -3,6 +3,9 @@
 shopt -s extglob nullglob
 set -e
 
+# tukit gives a plugin its terminal: sdbootutil must never ask on it
+exec < /dev/null
+
 # The initrd flags of the transaction, kept apart from the ones of the
 # host: a dropped transaction must leave nothing behind
 flags_dir()
