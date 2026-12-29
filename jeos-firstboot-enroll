@@ -324,12 +324,15 @@ enroll_jeos_config() {
 		valid_password "$result" && break
 		d_styled --yesno $"The password does not open any encrypted device. Retry?" 0 0 || return 0
 	done
-	# Every method reads the password from here
-	echo -n "$result" | keyctl padd user cryptenroll @u &> /dev/null || {
+	# Every method reads the password from here.  sdbootutil does not
+	# expire a key that it did not add, so it is removed after the run
+	local keyid
+	keyid="$(echo -n "$result" | keyctl padd user cryptenroll @u 2> /dev/null)" || {
 		report_error $"Failed to store the password in the kernel keyring"
 		return 0
 	}
 
 	enroll_systemd_firstboot
 	do_enroll
+	keyctl unlink "$keyid" @u &> /dev/null || :
 }
