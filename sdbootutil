@@ -122,6 +122,11 @@ state_file="/var/lib/misc/transactional-update.state"
 # Files that sdbootutil installed in the ESP, see `verify_esp_files`
 esp_files="/var/lib/sdbootutil/esp-files"
 
+# shim measures it as SbatLevel into PCR 7.  mokutil --set-sbat-policy
+# writes the policy for the next boot
+sbatlevel_var="/sys/firmware/efi/efivars/SbatLevelRT-605dab50-e046-4300-abb6-3dd810dd8b23"
+sbatpolicy_var="/sys/firmware/efi/efivars/SbatPolicy-605dab50-e046-4300-abb6-3dd810dd8b23"
+
 update_predictions=
 # Set only by the update-predictions command, not by a side effect
 
@@ -5575,40 +5580,99 @@ pcrlock_secureboot_sbatlevel()
 		return 0
 	}
 
-	local guid="605dab50-e046-4300-abb6-3dd810dd8b23"
-	# The first three fields are little endian
-	local guid_le='\x50\xab\x5d\x60\x46\xe0\x00\x43\xab\xb6\x3d\xd8\x10\xdd\x8b\x23'
-
-	# Measured as SbatLevel, exposed at runtime as SbatLevelRT
-	local name="SbatLevel"
-	local var="/sys/firmware/efi/efivars/${name}RT-$guid"
-
 	# Without shim there is nothing to claim
-	[ -e "$var" ] || {
-		dbg "Missing $var, skipping the SbatLevel component"
+	[ -e "$sbatlevel_var" ] || {
+		dbg "Missing $sbatlevel_var, skipping the SbatLevel component"
 		return 0
 	}
 
-	# A UEFI_VARIABLE_DATA: GUID, name length (chars), data length, UTF-16LE
-	# name, data.  The efivarfs file starts with 4 bytes of attributes
-	local size
-	size="$(stat -c%s "$var")"
-	size=$((size - 4))
+	mkdir -p "$component_dir"
+	tail -c +5 "$sbatlevel_var" > "$tmpdir/sbatlevel-now"
+	sbatlevel_pcrlock "$tmpdir/sbatlevel-now" "$component_dir/generated.pcrlock"
+	rm "$tmpdir/sbatlevel-now"
+	dbg_cat "$component_dir/generated.pcrlock"
+}
 
+# Writes to "$2" the pcrlock record of SbatLevel with the value in file "$1"
+sbatlevel_pcrlock()
+{
+	local level="$1" out="$2" name="SbatLevel" size
+	# The first three fields of the GUID are little endian
+	local guid_le='\x50\xab\x5d\x60\x46\xe0\x00\x43\xab\xb6\x3d\xd8\x10\xdd\x8b\x23'
+
+	# A UEFI_VARIABLE_DATA: GUID, name length (chars), data length, UTF-16LE
+	# name, data
+	size="$(stat -c%s "$level")"
 	{
 		echo -ne "$guid_le$(uint64_le "${#name}")$(uint64_le "$size")"
 		echo -n "$name" | iconv -t UTF-16LE
-		tail -c "$size" "$var"
+		cat "$level"
 	} > "$tmpdir/sbatlevel"
 
-	mkdir -p "$component_dir"
 	pcrlock \
 		lock-raw \
 		--pcr=7 \
-		--pcrlock="$component_dir/generated.pcrlock" \
+		--pcrlock="$out" \
 		"$tmpdir/sbatlevel"
 	rm "$tmpdir/sbatlevel"
-	dbg_cat "$component_dir/generated.pcrlock"
+}
+
+# Writes to "$2" the SbatLevel that shim "$1" sets at the next boot, as
+# set_sbat_uefi_variable() of shim does.  Returns 1 when it does not change
+next_sbatlevel()
+{
+	local shim="$1" out="$2" policy=0 levels
+	[ -e "$sbatlevel_var" ] || return 1
+	[ ! -e "$sbatpolicy_var" ] || policy="$(od -An -t u1 -j 4 -N 1 "$sbatpolicy_var" | tr -d ' ')"
+
+	# shim has three levels, each ending with NUL.  By date: the original
+	# one, the previous one (automatic) and the latest one
+	mapfile -t -d '' levels < <(grep -zaoP 'sbat,\d+,\d{10}\n(?:[\w.-]+,\d+\n)*' "$shim" | sort -z)
+	[ "${#levels[@]}" = 3 ] || return 1
+
+	# The policy (mokutil --set-sbat-policy): 1 latest, 2 automatic, 3
+	# reset.  Without Secure Boot, shim resets the level at every boot
+	# without latest or automatic
+	if ! is_secure_boot && [ "$policy" != 1 ] && [ "$policy" != 2 ]; then
+		printf '%s' "${levels[0]}" > "$out"
+	else
+		printf '%s' "${levels[1 + (policy == 1)]}" > "$out"
+
+		# A current level that is not older stays
+		local cur_version cur_date new_version new_date
+		IFS=, read -r _ cur_version cur_date < <(tail -c +5 "$sbatlevel_var")
+		IFS=, read -r _ new_version new_date < "$out"
+		if [[ "$cur_version$cur_date$new_version$new_date" =~ ^[0-9]+$ ]] && \
+		   (( cur_version > new_version || (cur_version == new_version && cur_date >= new_date) )); then
+			return 1
+		fi
+	fi
+	! cmp -s "$out" <(tail -c +5 "$sbatlevel_var")
+}
+
+# PCR 7 then has the new SbatLevel: one more variation of the authority
+# component.  A policy request is gone after that boot, and so is the
+# variation
+pcrlock_next_sbatlevel()
+{
+	local shim="$1" dir=/var/lib/pcrlock.d/620-secureboot-authority.pcrlock.d
+	[ -e "$dir/generated.pcrlock" ] || return 0
+	next_sbatlevel "$shim" "$tmpdir/sbatlevel-next" || return 0
+
+	info "shim changes SbatLevel at the next boot: predicting it"
+	tail -c +5 "$sbatlevel_var" > "$tmpdir/sbatlevel-now"
+	sbatlevel_pcrlock "$tmpdir/sbatlevel-now" "$tmpdir/sbatlevel-now.pcrlock"
+	sbatlevel_pcrlock "$tmpdir/sbatlevel-next" "$tmpdir/sbatlevel-next.pcrlock"
+	# The banks can come in another order
+	jq --slurpfile now "$tmpdir/sbatlevel-now.pcrlock" --slurpfile next "$tmpdir/sbatlevel-next.pcrlock" \
+	   '($now[0].records[0].digests | sort_by(.hashAlg)) as $old
+	    | if any(.records[]; (.digests | sort_by(.hashAlg)) == $old) then . else error("no SbatLevel") end
+	    | .records |= map(if (.digests | sort_by(.hashAlg)) == $old then $next[0].records[0] else . end)' \
+	   "$dir/generated.pcrlock" > "$dir/sbatlevel.pcrlock" 2> /dev/null || {
+		warn "The current SbatLevel is not in the prediction: the boot with the new one will ask for the password"
+		rm "$dir/sbatlevel.pcrlock"
+	}
+	rm "$tmpdir"/sbatlevel-{now,next}{,.pcrlock}
 }
 
 pcrlock_cmdline_initrd()
@@ -6909,6 +6973,7 @@ generate_tpm2_predictions_pcrlock()
 		"${bootloader_path}"
 
 	[ -z "$shim_path" ] || ! mok_request_pending || pcrlock_mokmanager "${shim_path%/*}/MokManager.efi"
+	[ -z "$shim_path" ] || pcrlock_next_sbatlevel "$shim_path"
 
 	if is_sdboot; then
 		pcrlock_sdboot

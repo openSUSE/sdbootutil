@@ -2751,6 +2751,96 @@ t_vef_mokmanager()
 	return 0
 }
 
+# The efivarfs files of SbatLevel and SbatPolicy, and a shim with its
+# levels in the order of shim 16.1
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+sbatlevel_setup()
+{
+	esp_setup
+	sbatlevel_var="$workdir/SbatLevelRT" sbatpolicy_var="$workdir/SbatPolicy"
+	tmpdir="$workdir/tmp"
+	mkdir -p "$tmpdir"
+	original=$'sbat,1,2021030218\n'
+	previous=$'sbat,1,2024040900\nshim,4\ngrub.peimage,2\n'
+	latest=$'sbat,1,2025051000\nshim,4\ngrub,5\n'
+	printf 'code\0\x08\0\0\0%s\0%s\0code\0%s\0code' "$previous" "$latest" "$original" > "$workdir/shim"
+	secure_boot=
+	is_secure_boot() { [ -n "$secure_boot" ]; }
+}
+
+# The level in "$1" and the policy in "$2" (empty: none)
+sbatlevel_vars()
+{
+	printf '\x07\0\0\0%s' "$1" > "$sbatlevel_var"
+	rm -f "$sbatpolicy_var"
+	[ -z "$2" ] || echo -ne "\x07\0\0\0\x0$2" > "$sbatpolicy_var"
+}
+
+t_next_sbatlevel()
+{
+	sbatlevel_setup
+	local next="$workdir/next"
+	next_level()
+	{
+		secure_boot="$1"
+		sbatlevel_vars "$2" "$3"
+		rm -f "$next"
+		# The "." keeps the last newline
+		if next_sbatlevel "$workdir/shim" "$next"; then cat "$next"; echo -n .; else echo "stays"; fi
+	}
+
+	# Without Secure Boot: a reset at every boot, but for latest and automatic
+	is "no SB, latest set" "$original." "$(next_level "" "$latest" "")"
+	is "no SB, original" "stays" "$(next_level "" "$original" "")"
+	is "no SB, reset" "stays" "$(next_level "" "$original" 3)"
+	is "no SB, policy latest" "$latest." "$(next_level "" "$original" 1)"
+	is "no SB, policy automatic" "$previous." "$(next_level "" "$original" 2)"
+
+	# With Secure Boot: never older
+	is "SB, original" "$previous." "$(next_level 1 "$original" "")"
+	is "SB, previous" "stays" "$(next_level 1 "$previous" "")"
+	is "SB, latest" "stays" "$(next_level 1 "$latest" "")"
+	is "SB, policy latest" "$latest." "$(next_level 1 "$previous" 1)"
+	is "SB, reset is automatic" "$previous." "$(next_level 1 "$original" 3)"
+	return 0
+}
+
+t_pcrlock_next_sbatlevel()
+{
+	sbatlevel_setup
+	local dir=/var/lib/pcrlock.d/620-secureboot-authority.pcrlock.d out
+	mkdir -p "$dir"
+	# A record per level, and the banks of the log in another order
+	sbatlevel_pcrlock()
+	{
+		local level
+		level="$(head -1 "$1")"
+		echo "{\"records\": [{\"pcr\": 7, \"digests\": [{\"hashAlg\": \"sha1\", \"digest\": \"$level\"}, {\"hashAlg\": \"sha256\", \"digest\": \"$level\"}]}]}" > "$2"
+	}
+	secure_boot=1
+	sbatlevel_vars "$original" ""
+	echo '{"records": [{"pcr": 7, "digests": [{"hashAlg": "sha256", "digest": "db"}]},
+	                   {"pcr": 7, "digests": [{"hashAlg": "sha256", "digest": "sbat,1,2021030218"}, {"hashAlg": "sha1", "digest": "sbat,1,2021030218"}]}]}' \
+		> "$dir/generated.pcrlock"
+	pcrlock_next_sbatlevel "$workdir/shim" 2> /dev/null
+	is "the variation" "db sbat,1,2024040900" \
+	   "$(jq -r '[.records[] | .digests[0].digest] | join(" ")' "$dir/sbatlevel.pcrlock" 2> /dev/null)"
+
+	# The level stays: no variation
+	rm -f "$dir/sbatlevel.pcrlock"
+	sbatlevel_vars "$previous" ""
+	pcrlock_next_sbatlevel "$workdir/shim" 2> /dev/null
+	[ ! -e "$dir/sbatlevel.pcrlock" ] || fail "a variation for a level that stays"
+
+	# The current level is not in the component: no variation, a warning
+	sbatlevel_vars "$original" ""
+	echo '{"records": [{"pcr": 7, "digests": [{"hashAlg": "sha256", "digest": "db"}]}]}' > "$dir/generated.pcrlock"
+	out="$(pcrlock_next_sbatlevel "$workdir/shim" 2>&1)"
+	[ ! -e "$dir/sbatlevel.pcrlock" ] || fail "a variation without the current level"
+	says "warning" "$out" "not in the prediction"
+	return 0
+}
+
 ####### enroll: what goes into /etc/crypttab and into the TPM2 slot.
 ####### The real `enroll` runs on the loop device, with the TPM2, the
 ####### prediction and the initrds replaced by stubs that record
@@ -6554,6 +6644,8 @@ done <<-'EOF'
 	t_vef_new_file              verify_esp_files refuses a file that sdbootutil did not install
 	t_vef_force                 verify_esp_files accepts a change with --force
 	t_vef_mokmanager            a MOK request predicts MokManager, only the one sdbootutil installed
+	t_next_sbatlevel            next_sbatlevel follows the rules of shim for the SbatLevel of the next boot
+	t_pcrlock_next_sbatlevel    a new SbatLevel is a variation of the authority component
 	t_tr_device_password        get_device_password keeps the candidates out of the trace
 	t_tr_recovery_pin           recovery_pin_for_policy keeps RECOVERY_PIN out of the trace
 	t_tr_generated_pin          show_generated_recovery_pin prints and stores the PIN, untraced
