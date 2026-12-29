@@ -212,7 +212,8 @@ rpm -U "${{sel[@]}}" > /etc/integration-rpm.log 2>&1 ||
 	zypper -n --gpg-auto-import-keys in --no-recommends --allow-unsigned-rpm "${{sel[@]}}" \\
 		>> /etc/integration-rpm.log 2>&1 || {{
 	failed=rpm
-	! grep -q 'The requested URL returned error' /etc/integration-rpm.log || failed=packages
+	! grep -q -e 'The requested URL returned error' -e 'Failed to retrieve new repository metadata' \\
+		/etc/integration-rpm.log || failed=packages
 	cp /etc/integration-rpm.log "/etc/integration-$failed.failed"
 }}
 # A renamed subpackage leaves an old one of the image
