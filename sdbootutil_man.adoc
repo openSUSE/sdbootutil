@@ -153,6 +153,8 @@ Remove a way to open the encrypted devices, chosen with *--method*.
 *update-predictions*::
 Predict the TPM2 measurements of the next boot, and update the TPM2
 policy.  The kernel packages and the snapper plugin do this for you.
+A pending request of *mokutil* starts MokManager at the next boot,
+and the prediction has it.  After *mokutil* by hand, run it.
 
 *list-devices*::
 List the encrypted devices that sdbootutil manages.

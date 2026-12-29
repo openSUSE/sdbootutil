@@ -2722,6 +2722,35 @@ t_vef_force()
 	( verify_esp_files ) &> /dev/null || fail "the accepted change was refused later"
 }
 
+# A pending MOK request predicts MokManager, if sdbootutil installed it
+# shellcheck disable=SC2329  # called by the sourced library
+t_vef_mokmanager()
+{
+	esp_setup
+	local dir=/var/lib/pcrlock.d/640-boot-loader-efi-application.pcrlock.d
+	local mok="$workdir/esp/EFI/systemd/MokManager.efi" out
+	mkdir -p "$dir" "$workdir/usr" "${mok%/*}"
+	find_shim() { echo "$workdir/usr/shim.efi"; }
+	pcrlock_file() { echo '{"records": [{"pcr": 4, "x": "mok"}]}' > "$2"; }
+	echo "mok" > "$workdir/usr/MokManager.efi"
+	cp "$workdir/usr/MokManager.efi" "$mok"
+	: > "$esp_files"
+
+	# Not recorded, but the copy of the shim package: recorded now
+	echo '{"records": [{"pcr": 4, "x": "loader"}]}' > "$dir/generated.pcrlock"
+	pcrlock_mokmanager "$mok" 2> /dev/null
+	is "records of the packaged one" "mok loader" "$(jq -r '[.records[].x] | join(" ")' "$dir/mokmanager.pcrlock" 2> /dev/null)"
+	[ -n "$(esp_file_digest "$mok")" ] || fail "the packaged MokManager was not recorded"
+
+	# Changed in the ESP: no variation, a warning
+	rm -f "$dir/mokmanager.pcrlock"
+	echo "other" > "$mok"
+	out="$(pcrlock_mokmanager "$mok" 2>&1)"
+	[ ! -e "$dir/mokmanager.pcrlock" ] || fail "a changed MokManager was predicted"
+	says "warning" "$out" "not installed by sdbootutil"
+	return 0
+}
+
 ####### enroll: what goes into /etc/crypttab and into the TPM2 slot.
 ####### The real `enroll` runs on the loop device, with the TPM2, the
 ####### prediction and the initrds replaced by stubs that record
@@ -6524,6 +6553,7 @@ done <<-'EOF'
 	t_vef_modified              verify_esp_files refuses an entry changed outside sdbootutil
 	t_vef_new_file              verify_esp_files refuses a file that sdbootutil did not install
 	t_vef_force                 verify_esp_files accepts a change with --force
+	t_vef_mokmanager            a MOK request predicts MokManager, only the one sdbootutil installed
 	t_tr_device_password        get_device_password keeps the candidates out of the trace
 	t_tr_recovery_pin           recovery_pin_for_policy keeps RECOVERY_PIN out of the trace
 	t_tr_generated_pin          show_generated_recovery_pin prints and stores the PIN, untraced
