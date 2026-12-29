@@ -272,8 +272,12 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
                        check=True)
 
         os.makedirs(f"{w}/tpm")
-        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", f"dir={w}/tpm",
-                        "--ctrl", f"type=unixio,path={w}/tpm.sock", "--terminate", "--daemon"], check=True)
+        self.swtpm()
+
+    # --terminate: it ends with qemu
+    def swtpm(self):
+        subprocess.run(["swtpm", "socket", "--tpm2", "--tpmstate", f"dir={self.work}/tpm",
+                        "--ctrl", f"type=unixio,path={self.work}/tpm.sock", "--terminate", "--daemon"], check=True)
 
     def _listen(self, s):
         while True:
@@ -437,15 +441,39 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
             time.sleep(2)
         return self.prompts[prompts:]
 
-    def reboot(self):
+    def firmware_ran(self):
+        """OVMF wrote its log in the last boot: not a kexec."""
+        return os.path.getsize(f"{self.work}/ovmf.log") > self.boot_log
+
+    def reboot(self, verb="reboot"):
+        """systemctl VERB: reboot or kexec.  Returns the prompts typed."""
         with self.lock:
             self.messages.clear()
         self.boot_log = os.path.getsize(f"{self.work}/ovmf.log")
         self.oneshot = efivar(self, "LoaderEntryOneShot")
-        self.ssh("systemctl reboot", check=False)
-        self.wait_message("X_SYSTEMD_SHUTDOWN=reboot", 120)
+        self.ssh(f"systemctl {verb}", check=False)
+        self.wait_message(f"X_SYSTEMD_SHUTDOWN={verb}", 120)
         with self.lock:
             self.messages.clear()
+        return self.wait_boot()
+
+    def power_cycle(self, reset_nvram=False):
+        """Power off and on.  reset_nvram: the EFI variables of a new VM,
+        with the same Secure Boot keys.  Returns the prompts typed."""
+        self.oneshot = efivar(self, "LoaderEntryOneShot")
+        self.ssh("systemctl poweroff", check=False)
+        try:
+            self.qemu.wait(120)
+        except subprocess.TimeoutExpired:
+            raise Failure("the VM did not power off in 120 s")
+        if reset_nvram:
+            shutil.copy(next(f[1] for f in FIRMWARE[self.secure_boot] if f[0] == self.ovmf), f"{self.work}/vars.fd")
+        self.swtpm()
+        with self.lock:
+            self.messages.clear()
+        # start() writes a new ovmf.log
+        self.boot_log = 0
+        self.start()
         return self.wait_boot()
 
     def collect(self, dest):
@@ -572,8 +600,9 @@ def check_boot(vm, prompts, expect=()):
     plugin = vm.ssh(f"journalctl -o cat -t sdbootutil-snapper | grep -F '{PLUGIN_FAILED}' || :").stdout.strip()
     if plugin:
         errors.append(f"the snapper plugin: {plugin}")
-    # The booted entry: the one-shot of the reboot, else the default
-    selected = efivar(vm, "LoaderEntrySelected")
+    # The booted entry: the one-shot of the reboot, else the default.
+    # After a kexec, the variable is still the one of the boot before
+    selected = efivar(vm, "LoaderEntrySelected") if vm.firmware_ran() else ""
     want = vm.oneshot or vm.ssh("sdbootutil get-default", check=False).stdout.strip()
     if want.lower() == "@saved" or any(c in want for c in "*?["):
         want = vm.ssh("bootctl list --json=short | jq -r 'first(.[] | select(.isDefault)) | .id // empty'",
