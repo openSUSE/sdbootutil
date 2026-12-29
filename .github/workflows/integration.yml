@@ -55,6 +55,8 @@ jobs:
           - {scenario: rollback, image: tw-sdboot}
           - {scenario: bootloader_rollback, image: tw-sdboot}
           - {scenario: bootloader_rollback, image: tw-grub-bls}
+          - {scenario: mok, image: tw-sdboot}
+          - {scenario: mok, image: tw-grub-bls}
           - {scenario: pin, image: tw-sdboot}
           - {scenario: recovery, image: tw-sdboot}
           - {scenario: kernel, image: tw-sdboot, secure-boot: true}
