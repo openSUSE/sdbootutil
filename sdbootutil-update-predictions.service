@@ -1,6 +1,8 @@
 [Unit]
 Description=Update TPM predictions
 ConditionSecurity=tpm2
+# No event log after a kexec
+ConditionPathExists=/sys/kernel/security/tpm0/binary_bios_measurements
 # systemd-bless-boot renames the boot entry, and a run reads it
 After=systemd-bless-boot.service
 
