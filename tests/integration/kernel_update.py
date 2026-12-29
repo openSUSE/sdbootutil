@@ -28,6 +28,16 @@ def newer(vm, pkg, repo, have):
     return False
 
 
+def wait_purge(vm):
+    """Until purge-kernels.service, of this boot, is done."""
+    for _ in range(60):
+        # zypper holds a shutdown inhibitor while it runs
+        state = vm.ssh("systemctl show -P ActiveState purge-kernels.service").stdout.strip()
+        if state not in ("activating", "active"):
+            return
+        time.sleep(5)
+
+
 def run(vm):
     first_boot(vm)
     old = vm.ssh("uname -r").stdout.strip()
@@ -47,13 +57,14 @@ def run(vm):
 
     log(f"update the kernel, from {old}")
     zypper(vm, args)
-    # The kernel of Kernel:stable asks MOK for its certificate, and
-    # MokManager changes PCR 4
-    if "kernel-stable" in args:
-        vm.ssh("mokutil --revoke-import", check=False)
     armed = vm.ssh("test -e /boot/do_purge_kernels", check=False).returncode == 0
     log("reboot: the new kernel")
-    check_boot(vm, vm.reboot())
+    prompts = vm.reboot()
+    # The checks see a half done purge: the files of the kernel are gone
+    # before its entry
+    if armed:
+        wait_purge(vm)
+    check_boot(vm, prompts)
     new = vm.ssh("uname -r").stdout.strip()
     if new == old:
         raise Failure(f"{old} booted, not the new kernel")
@@ -64,17 +75,10 @@ def run(vm):
         vm.ssh("transactional-update -n run zypper -n purge-kernels > /root/purge.log 2>&1")
         log("reboot: the purge")
         check_boot(vm, vm.reboot())
-    elif not armed:
-        # A new package name: its first install does not arm the service
-        vm.ssh("zypper -n purge-kernels > /root/purge.log 2>&1")
-        check_state(vm)
     else:
-        for _ in range(60):
-            # zypper holds a shutdown inhibitor while it runs
-            state = vm.ssh("systemctl show -P ActiveState purge-kernels.service").stdout.strip()
-            if state not in ("activating", "active"):
-                break
-            time.sleep(5)
+        # A new package name: its first install does not arm the service
+        if not armed:
+            vm.ssh("zypper -n purge-kernels > /root/purge.log 2>&1")
         check_state(vm)
     if vm.ssh(f"test -e /usr/lib/modules/{old}/vmlinuz", check=False).returncode == 0:
         raise Failure(f"{old} is still installed")
