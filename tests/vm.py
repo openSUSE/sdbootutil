@@ -575,14 +575,14 @@ def check_boot(vm, prompts, expect=()):
     if vm.ssh("grep -q tpm2-measure-pcr=yes /etc/crypttab", check=False).returncode == 0 and \
        vm.ssh("grep -q leave-initrd /run/log/systemd/tpm2-measure.log", check=False).returncode != 0:
         errors.append("no leave-initrd in the PCR 15 log")
-    # The boot service can still be running
+    # The boot service can still be running: Type=exec is "active" then
     for _ in range(60):
         state = vm.ssh("systemctl show -P ActiveState sdbootutil-update-predictions.service").stdout.strip()
-        if state not in ("activating", "reloading"):
+        if state not in ("activating", "active", "reloading"):
             break
         time.sleep(5)
     result = vm.ssh("systemctl show -P Result sdbootutil-update-predictions.service").stdout.strip()
-    if state in ("activating", "reloading") or result not in ("success", ""):
+    if state in ("activating", "active", "reloading") or result not in ("success", ""):
         errors.append(f"sdbootutil-update-predictions.service: {state} {result}")
     failed = vm.ssh("systemctl --failed --no-legend --plain").stdout.strip()
     if failed:
