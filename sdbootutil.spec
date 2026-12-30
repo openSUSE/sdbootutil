@@ -272,7 +272,8 @@ install -d -m 755 %{buildroot}%{_prefix}/lib/%{name}/entries.d
 %check
 tests/unit || test $? = 77
 
-%transfiletriggerin -- %{_prefix}/lib/systemd/boot/efi %{_datadir}/grub2/%{_build_arch}-efi %{_datadir}/efi/%{_build_arch} %{_prefix}/lib/%{name}/entries.d
+# The package is noarch: %%{_build_arch} would be "noarch"
+%transfiletriggerin -- %{_prefix}/lib/systemd/boot/efi %{_datadir}/grub2/x86_64-efi %{_datadir}/grub2/arm64-efi %{_datadir}/grub2/riscv64-efi %{_datadir}/efi/x86_64 %{_datadir}/efi/aarch64 %{_datadir}/efi/riscv64 %{_prefix}/lib/%{name}/entries.d
 %sdbootutil_update_trigger
 
 # An extra entry is removed by the same `sdbootutil update` that adds
