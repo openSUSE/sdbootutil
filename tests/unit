@@ -6810,6 +6810,21 @@ t_restore_default_entry()
 	return 0
 }
 
+# The bash completion has a function for every option argument
+t_completion_functions()
+{
+	load
+	define_options
+	local fun
+	# shellcheck disable=SC2154  # set by the sourced library
+	for fun in "${options_with_arg[@]}"; do
+		case "$fun" in
+			""|_path|_file) ;;
+			*) grep -q "^$fun()" "$top/completions/bash_sdbootutil" || fail "no $fun in the bash completion" ;;
+		esac
+	done
+}
+
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_list_kernels_uki()
 {
@@ -7125,6 +7140,7 @@ done <<-'EOF'
 	t_is_bootable_uki           a UKI entry makes the snapshot bootable when its kernel is there
 	t_list_kernels_uki          list-kernels shows the kernels of the UKI entries as ok or stale
 	t_restore_default_entry     a lost default entry is set again for the default snapshot
+	t_completion_functions      the bash completion has a function for every option argument
 EOF
 
 echo
