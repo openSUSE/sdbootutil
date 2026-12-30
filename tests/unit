@@ -4693,6 +4693,98 @@ t_root_not_mounted()
 	return 0
 }
 
+# The defaults follow the boot loader, a VM and an encrypted root; the options win
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_config_defaults()
+{
+	load
+	local arg_pcr='' arg_rootfs='' arg_esp_free_space='' vm='' sdboot=1 crypt=''
+	is_installed() { :; }
+	systemd-detect-virt() { [ -n "$vm" ] && echo kvm; [ -n "$vm" ]; }
+	is_sdboot() { [ -n "$sdboot" ]; }
+	is_grub2_bls() { [ -z "$sdboot" ]; }
+	is_rootfs_crypt() { [ -n "$crypt" ]; }
+
+	set_default_config_values
+	is "systemd-boot" "0,2,4,7,9" "$FDE_SEAL_PCR_LIST"
+	is "ROOTFS" "uuid" "$ROOTFS"
+	is "ESP_FREE_SPACE" "10" "$ESP_FREE_SPACE"
+	vm=1 sdboot=''
+	set_default_config_values
+	is "grub2-bls in a VM" "4,7,8,9" "$FDE_SEAL_PCR_LIST"
+	crypt=1
+	set_default_config_values
+	is "encrypted root" "device" "$ROOTFS"
+	arg_pcr=7 arg_rootfs=label arg_esp_free_space=20
+	set_default_config_values
+	is "--pcr" "7" "$FDE_SEAL_PCR_LIST"
+	is "--rootfs" "label" "$ROOTFS"
+	is "--esp-free-space" "20" "$ESP_FREE_SPACE"
+	return 0
+}
+
+# The config is written once, and reads back the same values
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_config_create()
+{
+	load
+	[ ! -e /usr/etc/default ] || scratch_dir /usr/etc/default
+	scratch_dir /etc/default
+	scratch_dir /etc/sysconfig
+	local arg_pcr='' arg_rootfs='' arg_esp_free_space='' arg_devicetree_source=''
+	is_installed() { :; }
+	systemd-detect-virt() { false; }
+	is_sdboot() { :; }
+	is_rootfs_crypt() { false; }
+
+	is_config_file && fail "a config file before the test"
+	create_default_config_file
+	is_config_file || fail "no config file written"
+	FDE_SEAL_PCR_LIST='' ROOTFS='' ESP_FREE_SPACE=''
+	# shellcheck source=/dev/null
+	. /etc/default/sdbootutil
+	is "PCRs" "0,2,4,7,9" "$FDE_SEAL_PCR_LIST"
+	is "ROOTFS" "uuid" "$ROOTFS"
+	is "ESP_FREE_SPACE" "10" "$ESP_FREE_SPACE"
+	echo 'ESP_FREE_SPACE="30"' > /etc/default/sdbootutil
+	create_default_config_file
+	is "kept" 'ESP_FREE_SPACE="30"' "$(cat /etc/default/sdbootutil)"
+	return 0
+}
+
+# sdbootutil config wins over fde-tools, the options over both; an encrypted root forces "device"
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_config_load()
+{
+	load
+	[ ! -e /usr/etc/default ] || scratch_dir /usr/etc/default
+	scratch_dir /etc/default
+	scratch_dir /etc/sysconfig
+	local arg_pcr='' arg_rootfs='' arg_esp_free_space='' arg_devicetree_source='' crypt=''
+	is_installed() { :; }
+	systemd-detect-virt() { false; }
+	is_sdboot() { :; }
+	is_rootfs_crypt() { [ -n "$crypt" ]; }
+
+	printf '%s\n' 'FDE_SEAL_PCR_LIST=0,2,4,7,9' 'ESP_FREE_SPACE=15' > /etc/sysconfig/fde-tools
+	load_config_file
+	is "fde-tools alone" "15" "$ESP_FREE_SPACE"
+	printf '%s\n' 'FDE_SEAL_PCR_LIST="7,9"' 'ROOTFS="label"' > /etc/default/sdbootutil
+	load_config_file
+	is "sdbootutil wins" "7,9" "$FDE_SEAL_PCR_LIST"
+	is "fde-tools fills the rest" "15" "$ESP_FREE_SPACE"
+	is "ROOTFS" "label" "$ROOTFS"
+	crypt=1
+	load_config_file
+	is "encrypted root" "device" "$ROOTFS"
+	arg_pcr=4 arg_rootfs=partuuid arg_esp_free_space=25
+	load_config_file
+	is "--pcr" "4" "$FDE_SEAL_PCR_LIST"
+	is "--rootfs" "partuuid" "$ROOTFS"
+	is "--esp-free-space" "25" "$ESP_FREE_SPACE"
+	return 0
+}
+
 # /etc/default/sdbootutil does not change the variables of /etc/sysconfig/bootloader
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_config_bootloader_vars()
@@ -7204,6 +7296,9 @@ done <<-'EOF'
 	t_dps_addon_others          the UKIs of other systems that the addon of the root reaches
 	t_dps_addon_crypttab        the addon of the root is current while it has the crypttab of now
 	t_root_not_mounted          without a mount on /, no empty "root=" and no DPS
+	t_config_defaults           the default config follows the boot loader, a VM and an encrypted root; the options win
+	t_config_create             the config is written once, and reads back the same values
+	t_config_load               the sdbootutil config wins over fde-tools, the options over both
 	t_config_bootloader_vars    /etc/default/sdbootutil does not change the variables of /etc/sysconfig/bootloader, nor their origin in status
 	t_stage_initrd_uki          the initrd of a UKI has no crypttab nor command line of the disks
 	t_install_local_uki_kept    the UKI that reusable_uki finds is linked again, as a copy; a UKI keeps its inputs record

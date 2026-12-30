@@ -624,12 +624,12 @@ load_config_file()
 	local LOADER_TYPE="${LOADER_TYPE-}" SECURE_BOOT="${SECURE_BOOT-}"
 	local UPDATE_NVRAM="${UPDATE_NVRAM-}" UKI="${UKI-}"
 
-	# sdbootutil first, fde-tools as a fallback
-	for f in /usr/etc/default/sdbootutil \
-			 /etc/default/sdbootutil \
-			 /usr/etc/default/fde-tools \
+	# The last file wins: fde-tools is only a fallback for sdbootutil
+	for f in /usr/etc/default/fde-tools \
 			 /etc/default/fde-tools \
-			 /etc/sysconfig/fde-tools; do
+			 /etc/sysconfig/fde-tools \
+			 /usr/etc/default/sdbootutil \
+			 /etc/default/sdbootutil; do
 		[ ! -e "$f" ] || {
 			# shellcheck disable=SC1090
 			. "$f"
@@ -10055,11 +10055,11 @@ status_service()
 # last assignment wins, except for the variables of
 # /etc/sysconfig/bootloader, which come only from there
 status_config_files=(/etc/sysconfig/bootloader
-		     /usr/etc/default/sdbootutil
-		     /etc/default/sdbootutil
 		     /usr/etc/default/fde-tools
 		     /etc/default/fde-tools
-		     /etc/sysconfig/fde-tools)
+		     /etc/sysconfig/fde-tools
+		     /usr/etc/default/sdbootutil
+		     /etc/default/sdbootutil)
 
 # The last file that assigns the name, or nothing.  grep, not source:
 # status must not run their code
