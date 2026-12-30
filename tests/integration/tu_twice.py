@@ -45,8 +45,25 @@ def run(vm):
         raise Failure(f"an entry for {longterm} in snapshot {last}, that has not the kernel")
     check_state(vm)
 
+    # A failed run left the marker.  Wait for the run of transaction 3
+    log("transaction 4: fails, the pending predictions stay")
+    vm.ssh("for i in $(seq 60); do systemctl -q is-active sdbootutil-update-predictions.timer"
+           " sdbootutil-update-predictions.service || break; sleep 5; done")
+    vm.ssh("touch /run/sdbootutil/update-predictions")
+    since = vm.ssh("date +%s").stdout.strip()
+    if vm.ssh("transactional-update -n run false > /root/t-u.log 2>&1", check=False).returncode == 0:
+        raise Failure("transactional-update run false did not fail")
+    if snapshot(vm) != last:
+        raise Failure(f"the default snapshot is not {last} after the failed transaction")
+
     log(f"reboot: snapshot {last}")
     check_boot(vm, vm.reboot())
+    # The boot before.  Any line counts: the journal can stop at shutdown
+    if not vm.ssh(f"journalctl -b -1 --since @{since} -o cat"
+                  " _SYSTEMD_UNIT=sdbootutil-update-predictions.service"
+                  " + _SYSTEMD_UNIT=sdbootutil-update-predictions-shutdown.service | head -1",
+                  check=False).stdout.strip():
+        raise Failure("no unit updated the predictions after the failed transaction")
     if not booted(vm, last):
         raise Failure(f"the root is not snapshot {last}")
 

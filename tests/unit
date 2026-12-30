@@ -3773,13 +3773,12 @@ t_tukit_plugin()
 	run_plugin finalize-pre "$snap" 9 || fail "a system without sdbootutil failed finalize-pre"
 	is "not installed" "/snap/usr/bin/sdbootutil is-installed </dev/null" "$(cat "$d/calls")"
 
-	# abort-post: the flags go, and a pending prediction is stopped
+	# abort-post: the flags go, the predictions stay
 	mkdir -p "$flags"
-	echo "sdbootutil-update-predictions.timer" > "$d/active"
+	printf '%s\n' sdbootutil-update-predictions.timer sdbootutil-update-predictions-shutdown.service > "$d/active"
 	run_plugin abort-post 9
 	[ ! -e "$flags" ] || fail "abort-post left the flags"
-	says "abort-post" "$(cat "$d/calls")" "systemctl stop sdbootutil-update-predictions.timer"
-	[[ "$(cat "$d/calls")" != *"stop sdbootutil-update-predictions-shutdown"* ]] || fail "an inactive service was stopped"
+	is "abort-post" "" "$(cat "$d/calls")"
 	return 0
 }
 
