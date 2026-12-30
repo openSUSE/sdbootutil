@@ -225,6 +225,7 @@ helpandquit()
 		  --entry-keys		Comma separated list of keys
 		  --no-variables	Do not update UEFI variables
 		  --no-reuse-initrd	Always regenerate initrd
+		  --no-random-seed	Do not update the random seed in the ESP
 		  --sync		Synchronize (update, downgrade) the bootloader
 		  --portable		Handle bootloader on portable devices
 		                        (also --removable possible)
@@ -359,6 +360,9 @@ helpandquit()
 		needs-update
 		           Check whether the bootloader or the shim in ESP needs
 		           updating
+
+		is-installed
+		           Exit with 0 if sdbootutil installed the bootloader
 
 		update
 		           Update the bootloader and the shim in the ESP if a
