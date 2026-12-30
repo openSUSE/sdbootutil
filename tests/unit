@@ -7017,6 +7017,30 @@ t_restore_default_entry()
 	return 0
 }
 
+# A hostonly initrd gets the dracut module with a PCR 15 anchor, or with
+# FIDO2 devices, which its generator makes ask one at a time
+# shellcheck disable=SC2034  # read by module-setup.sh
+t_module_setup_check()
+{
+	[ -e /etc/crypttab ] || skip "/etc/crypttab is needed as a mount point"
+	[ -n "$as_root" ] || skip "needs root for the bind mount"
+	: > "$workdir/crypttab"
+	mountpoint -q /etc/crypttab || mount --bind "$workdir/crypttab" /etc/crypttab
+	# shellcheck source=/dev/null
+	. "$top/module-setup.sh"
+	local hostonly=''
+	check || fail "refused without hostonly"
+	hostonly=1
+	check; is "empty crypttab" 255 "$?"
+	echo "cr_root /dev/a none tpm2-device=auto" > /etc/crypttab
+	check; is "TPM2 only" 255 "$?"
+	echo "cr_root /dev/a none tpm2-device=auto,tpm2-measure-pcr=yes" > /etc/crypttab
+	check || fail "refused with an anchor"
+	echo "cr_root /dev/a none fido2-device=auto" > /etc/crypttab
+	check || fail "refused with FIDO2"
+	return 0
+}
+
 # The bash completion has a function for every option argument
 t_completion_functions()
 {
@@ -7379,6 +7403,7 @@ done <<-'EOF'
 	t_is_bootable_uki           a UKI entry makes the snapshot bootable when its kernel is there
 	t_list_kernels_uki          list-kernels shows the kernels of the UKI entries as ok or stale
 	t_restore_default_entry     a lost default entry is set again for the default snapshot
+	t_module_setup_check        a hostonly initrd gets the dracut module only with FIDO2 or a PCR 15 anchor
 	t_completion_functions      the bash completion has a function for every option argument
 	t_documented                every option and command is in the help, the man page and the parser
 EOF
