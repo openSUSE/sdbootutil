@@ -969,6 +969,68 @@ t_entry_snapshot_id()
 	return 0
 }
 
+# The entry token comes from the file, the machine-id, IMAGE_ID or ID, or --entry-token
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_entry_token()
+{
+	load
+	[ -d /.snapshots ] || skip "/.snapshots is needed as a mount point"
+	[ -d /etc/kernel ] || skip "/etc/kernel is needed as a mount point"
+	scratch_dir /.snapshots
+	scratch_dir /etc/kernel
+	local have_snapshots=1 subvol_prefix=@ arg_entry_token='' entry_token out s=/.snapshots/5/snapshot
+	is_transactional() { false; }
+	mkdir -p "$s/etc" "$s/usr/lib"
+	echo "abc123" > "$s/etc/machine-id"
+	printf 'ID=opensuse-tumbleweed\nIMAGE_ID=tw-image\n' > "$s/usr/lib/os-release"
+
+	settle_entry_token 5
+	is "machine-id" "abc123" "$entry_token"
+	echo "uninitialized" > "$s/etc/machine-id"
+	(settle_entry_token 5; echo "$entry_token" > "$workdir/token")
+	is "IMAGE_ID" "tw-image" "$(cat "$workdir/token")"
+	echo "the-token" > /etc/kernel/entry-token
+	settle_entry_token 5
+	is "file" "the-token" "$entry_token"
+
+	arg_entry_token=os-id
+	settle_entry_token 5
+	is "os-id" "opensuse-tumbleweed" "$entry_token"
+	arg_entry_token=os-image
+	settle_entry_token 5
+	is "os-image" "tw-image" "$entry_token"
+	arg_entry_token=literal:mine
+	settle_entry_token 5
+	is "literal" "mine" "$entry_token"
+	arg_entry_token=machine-id
+	out="$( (settle_entry_token 5) 2>&1)" && fail "machine-id without one"
+	says "no machine-id" "$out" "Couldn't determine machine-id"
+	arg_entry_token=other
+	out="$( (settle_entry_token 5) 2>&1)" && fail "an unknown kind"
+	says "unknown kind" "$out" "Unexpected parameter"
+	return 0
+}
+
+# Without the lock, a second run waits until the first one ends
+# shellcheck disable=SC2034  # set by the sourced library
+t_take_lock()
+{
+	load
+	[ -d /run/sdbootutil ] || mkdir -p /run/sdbootutil 2> /dev/null || skip "/run/sdbootutil is needed as a mount point"
+	scratch_dir /run/sdbootutil
+	local verbose=1 lock_fd start out
+	(exec 9> /run/sdbootutil/lock; flock 9; sleep 2) &
+	sleep 0.5
+	start=$SECONDS
+	out="$(take_lock 2>&1)"
+	says "waits" "$out" "Waiting for another sdbootutil"
+	[ $((SECONDS - start)) -ge 1 ] || fail "it did not wait"
+	wait
+	out="$(take_lock 2>&1)"
+	is "free lock" "" "$out"
+	return 0
+}
+
 # After `transactional-update apply`, /usr is the last snapshot mounted over it
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_applied_snapshot()
@@ -6994,6 +7056,8 @@ done <<-'EOF'
 	t_measure_anchor_devices    the anchor is the one of the boot, also with --devices
 	t_top_entry_bootctl_fails   get_top_entry_id installs nothing when bootctl fails
 	t_entry_snapshot_id         entry_snapshot finds the entry without .conf or with a boot counter
+	t_entry_token               the entry token comes from the file, the machine-id, IMAGE_ID or --entry-token
+	t_take_lock                 a second run waits for the lock of the first one
 	t_applied_snapshot          detect_applied_snapshot takes the last snapshot mounted over /usr
 	t_assert_snapshot           a command without a snapshot refuses the mix that apply leaves
 	t_update_entry_conf         update_entry_conf writes the options once, as they are
