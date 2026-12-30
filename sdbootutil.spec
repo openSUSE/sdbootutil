@@ -100,6 +100,7 @@ Supplements:    ((grub2-x86_64-efi-bls and shim) unless (grub2-x86_64-efi or gru
 Supplements:    ((systemd-boot and shim) unless (grub2-x86_64-efi or grub2-arm64-efi or grub2-riscv64-efi))
 # Removes the dropped kernel-install plugin from installed systems
 Obsoletes:      %{name}-kernel-install < %{version}-%{release}
+Conflicts:      fde-tools
 BuildArch:      noarch
 ExclusiveArch:  aarch64 %{arm} riscv64 x86_64
 %{?systemd_requires}
