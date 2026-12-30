@@ -541,13 +541,13 @@ t_escrow_tpm2_recovery_records()
 	return 0
 }
 
-# The request has the devices, the SRK and the PCR 7 events up to the separator, and needs Secure Boot
+# The request has the devices, the SRK and the PCR 7 events up to the separator, and needs Secure Boot and the sha256 bank
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_tpm2_recovery_request()
 {
 	load
-	local tmpdir="$workdir/tmp" arg_output="$workdir/request.json" out sb=1
-	mkdir -p "$tmpdir"
+	local tmpdir="$workdir/tmp" arg_output="$workdir/request.json" out sb=1 tpm_sysfs="$workdir/sysfs"
+	mkdir -p "$tmpdir" "$tpm_sysfs/pcr-sha256"
 	rm -f "$arg_output"
 	is_secure_boot() { [ -n "$sb" ]; }
 	have_tpm2() { :; }
@@ -573,6 +573,10 @@ t_tpm2_recovery_request()
 	is "the EK with a certificate" "ek-public" "$(jq -r '."ek-public"' "$arg_output" | base64 -d)"
 	is "its certificate" "ek-cert" "$(jq -r '."ek-certificate"' "$arg_output" | base64 -d)"
 	is "firmware part" "aa:01 bb:00" "$(jq -r '[."pcr7-firmware"[] | "\(.digest):\(.data)"] | join(" ")' "$arg_output")"
+	rmdir "$tpm_sysfs/pcr-sha256"
+	out="$(tpm2_recovery_request 2>&1)" && fail "a request without the sha256 bank"
+	says "no sha256 bank" "$out" "no sha256 bank"
+	mkdir "$tpm_sysfs/pcr-sha256"
 	sb=
 	out="$(tpm2_recovery_request 2>&1)" && fail "a request without Secure Boot"
 	says "no Secure Boot" "$out" "needs Secure Boot"
@@ -2911,6 +2915,9 @@ enroll_setup()
 	: > "$workdir/log"
 	: > "$workdir/args"
 	have_tpm2() { :; }
+	tpm_sysfs="$workdir/sysfs"
+	rm -rf "$tpm_sysfs"
+	mkdir -p "$tpm_sysfs/pcr-sha256"
 	have_pcrlock() { :; }
 	in_lockout() { false; }
 	measure_anchor() { echo "$anchor"; }
@@ -3130,6 +3137,18 @@ t_enroll_password_first()
 	env_current_pw="wrong-password"
 	run_enroll < /dev/null && fail "enroll succeeded"
 	says "refused" "$(cat "$workdir/out")" "Cannot unlock $dev"
+	is "steps" "" "$(paste -sd ' ' "$workdir/log")"
+	is "crypttab" "x-initrd.attach" "$(crypttab_opts)"
+}
+
+# A TPM2 without the sha256 bank stops enroll before any change
+t_enroll_no_sha256()
+{
+	enroll_setup
+	rmdir "$tpm_sysfs/pcr-sha256"
+	mkdir -p "$tpm_sysfs/pcr-sha1"
+	run_enroll < /dev/null && fail "enroll succeeded"
+	says "refused" "$(cat "$workdir/out")" "no sha256 bank"
 	is "steps" "" "$(paste -sd ' ' "$workdir/log")"
 	is "crypttab" "x-initrd.attach" "$(crypttab_opts)"
 }
@@ -6898,7 +6917,7 @@ done <<-'EOF'
 	t_etr_escrow_fails          a TPM2 recovery slot that cannot be escrowed is removed again
 	t_tpm2_recovery_pcr7        the PCR 7 record has the authority events, the OS separator and MOK, only with Secure Boot
 	t_escrow_tpm2_recovery_records  the PCR 7 record, and the PCR 11 key of local UKIs, are escrowed when they change
-	t_tpm2_recovery_request     the request has the devices, the SRK and the PCR 7 firmware part, and needs Secure Boot
+	t_tpm2_recovery_request     the request has the devices, the SRK and the PCR 7 firmware part, and needs Secure Boot and the sha256 bank
 	t_tpm2_recovery_restore     the restore adds marked tokens to the recovery slot only, and asks MOK for the missing certificates
 	t_finish_tpm2_recovery      the recovery token is no pcr-oracle slot and can be removed; the finish cleans up
 	t_status_escrow             status_escrow reports the escrow and warns about what is missing
@@ -6931,6 +6950,7 @@ done <<-'EOF'
 	t_enroll_uki_not_yet        enroll: the slots are for UKIs only when the UKIs can boot now (key, MOK)
 	t_enroll_fails              enroll: a failure puts /etc/crypttab and the initrds back
 	t_enroll_password_first     enroll: a wrong password stops it before the policy is made
+	t_enroll_no_sha256          enroll: a TPM2 without the sha256 bank stops it before any change
 	t_enroll_fails_uki          enroll: a failed switch to the UKIs writes the entries of the old mode again
 	t_enroll_uki_next_snapshot  enroll: the UKIs wait in the snapshot that boots next
 	t_enroll_other_snapshot     enroll: another snapshot only with the UKIs

@@ -8904,6 +8904,7 @@ tpm2_recovery_request()
 {
 	is_secure_boot || err "The request needs Secure Boot: turn it on in the firmware first"
 	have_tpm2 || err "No TPM2 found"
+	[ -d "$tpm_sysfs/pcr-sha256" ] || err "The TPM2 has no sha256 bank: turn it on in the firmware"
 	[ -n "$arg_output" ] || [ -x "$escrow_hook" ] || err "No escrow hook: write the request with --output FILE"
 
 	local devices srk ek_alg ek_index ek_cert="" cel request="$tmpdir/request.json" receipt
@@ -9109,6 +9110,8 @@ enroll()
 		"tpm2"|"tpm2+pin"|"tpm2+fido2"|"tpm2+pin+fido2")
 			tpm2=1
 			have_tpm2 || err "No TPM2 found"
+			# The PCR 15 binding and the escrow use sha256
+			[ -d "$tpm_sysfs/pcr-sha256" ] || err "The TPM2 has no sha256 bank: turn it on in the firmware"
 			have_pcrlock || err "No systemd-pcrlock found"
 			if [[ "$arg_method" == *fido2 ]]; then
 				knows_tpm2_fido2 || err "This systemd does not know the TPM2+FIDO2 slots: systemd 263 is needed"
