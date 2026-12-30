@@ -37,14 +37,18 @@ _find_entry_ids()
 _arch_name()
 {
 	declare -ga result
-	result=("${!arch_image_map[@]}")
+	result=("${!arch_names[@]}")
 }
 
 _image_name()
 {
+	local entry names
 	declare -ga result
 	result=()
-	result=("${!arch_image_map[@]}")
+	for entry in "${arch_names[@]}"; do
+		read -r -a names <<< "$entry"
+		[ -z "${names[2]}" ] || result+=("${names[2]}")
+	done
 }
 
 _method()
