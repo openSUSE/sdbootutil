@@ -6116,6 +6116,36 @@ t_show_entry_uki()
 	return 0
 }
 
+# When the firmware does not hash PE images for shim, the event log has the
+# plain hash of the boot loader
+t_shim_plain_hash()
+{
+	load
+	local shim_plain_hash="$workdir/state/plain" loader="$workdir/loader.efi" plain t_shim=0
+	declare -A eventlog
+	echo loader > "$loader"
+	plain="$(sha256sum < "$loader")"
+	plain="${plain%% *}"
+	is_shim_installed() { return "$t_shim"; }
+	parse_eventlog() { :; }
+	pcrlock() { echo '{"records":[{"pcr":4,"digests":[{"hashAlg":"sha256","digest":"pe"}]}]}'; }
+	lock_after() { detect_shim_image_lock "$loader" 2> /dev/null; echo "${shim_image_lock[*]}"; }
+
+	eventlog=([pe]=1)
+	is "the PE hash in the log" "lock-pe" "$(lock_after)"
+	eventlog=(["$plain"]=1)
+	is "the plain hash in the log" "lock-raw --pcr=4" "$(lock_after)"
+	eventlog=([other]=1)
+	is "a boot loader newer than the log" "lock-raw --pcr=4" "$(lock_after)"
+	t_shim=1
+	is "no shim" "lock-pe" "$(lock_after)"
+	t_shim=0
+	eventlog=([pe]=1)
+	is "the PE hash is back" "lock-pe" "$(lock_after)"
+	eventlog=([other]=1)
+	is "no marker is left" "lock-pe" "$(lock_after)"
+}
+
 # A cached variation is written even when its component directory is gone, and another systemd misses the cache
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_pcrlock_file_cache()
@@ -7545,6 +7575,7 @@ done <<-'EOF'
 	t_foreign_tpm2_slots        foreign_tpm2_slots takes only the TPM2 slots sealed under the SRK of another TPM2
 	t_set_default_unknown       set_default_entry takes only the entries in the ESP
 	t_pcr_lists                 remove_pcr and policy_missing_pcrs, policy_extra_pcrs on comma lists of PCRs
+	t_shim_plain_hash           PCR 4 uses the plain hashes when the firmware does not hash PE images for shim
 	t_pcrlock_file_cache        a cached variation is written also when its directory is gone; another systemd misses it
 	t_list_devices_none         list-devices without encrypted devices lists nothing and succeeds
 	t_status_policy_rules       status leaves PCRs out of the policy by the rules of the prediction
