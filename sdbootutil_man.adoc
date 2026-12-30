@@ -294,6 +294,7 @@ An old certificate is not work for it: *remove-mok* enables it again.
 
 *status*::
 Show what the system boots and whether the TPM2 will open the disks.
+It also says if the TPM2 and the FIDO2 key can be enrolled, and why not.
 It only reads and never prints a secret, so you can add its output to
 a bug report.  With *--full*, show every detail.
 
