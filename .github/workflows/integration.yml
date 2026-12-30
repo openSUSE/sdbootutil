@@ -83,6 +83,9 @@ jobs:
           - {scenario: jeos, image: tw-sdboot}
           - {scenario: jeos, image: tw-grub-bls}
           - {scenario: escrow, image: tw-sdboot}
+          - {scenario: kmp, image: tw-sdboot}
+          - {scenario: kmp, image: tw-grub-bls}
+          - {scenario: lockout, image: tw-sdboot}
           - {scenario: uki, image: tw-sdboot, uki: local}
           - {scenario: cmdline, image: tw-sdboot, uki: local}
     steps:

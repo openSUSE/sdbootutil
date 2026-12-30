@@ -368,7 +368,7 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
             "-device", "isa-debugcon,iobase=0x402,chardev=dbg",
             # Outgoing only, for zypper.  ssh goes over vsock
             "-nic", "user,model=virtio-net-pci", "-display", "none",
-        ] + (["-device", "qemu-xhci", "-device", f"canokey,file={w}/canokey"] if self.fido2 else []),
+        ] + (["-device", "qemu-xhci", "-device", f"canokey,id=canokey,file={w}/canokey"] if self.fido2 else []),
             stdout=open(f"{w}/qemu.log", "w"), stderr=subprocess.STDOUT)
         self.started = time.monotonic()
         threading.Thread(target=self._console, daemon=True).start()
