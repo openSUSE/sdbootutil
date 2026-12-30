@@ -56,6 +56,12 @@ _method()
 	done
 }
 
+_rootfs()
+{
+	declare -ga result
+	result=(uuid partuuid label partlabel device)
+}
+
 _devices()
 {
 	declare -ga result
