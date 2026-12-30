@@ -159,13 +159,14 @@ class Infra(Failure):
 
 
 class VM:
-    def __init__(self, image, rpms=None, secure_boot=False, xbootldr=False, uki=None, fido2=False):
+    def __init__(self, image, rpms=None, secure_boot=False, xbootldr=False, uki=None, fido2=False, pcr_banks=None):
         self.image = image
         self.rpms = rpms
         self.secure_boot = secure_boot
         self.xbootldr = xbootldr
         self.uki = uki
         self.fido2 = fido2
+        self.pcr_banks = pcr_banks
         # False: the UKI packages are there, a scenario selects them later
         self.uki_first_boot = True
         # For a scenario: packages and shell for combustion, and files
@@ -272,6 +273,9 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
                        check=True)
 
         os.makedirs(f"{w}/tpm")
+        if self.pcr_banks:
+            subprocess.run(["swtpm_setup", "--tpm2", "--tpmstate", f"{w}/tpm", "--pcr-banks", self.pcr_banks],
+                           check=True, capture_output=True)
         self.swtpm()
 
     # --terminate: it ends with qemu
