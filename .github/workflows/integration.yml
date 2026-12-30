@@ -66,6 +66,8 @@ jobs:
           - {scenario: kernel_update, image: microos-sdboot}
           - {scenario: cmdline, image: tw-sdboot}
           - {scenario: cmdline, image: tw-grub-bls}
+          - {scenario: measured_os, image: tw-sdboot}
+          - {scenario: measured_os, image: tw-grub-bls}
           - {scenario: transaction, image: microos-sdboot}
           - {scenario: transaction, image: microos-grub-bls}
           - {scenario: tu_rollback, image: microos-sdboot}
