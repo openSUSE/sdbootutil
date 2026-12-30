@@ -6811,12 +6811,29 @@ next_boot_uki()
 	uki_selected && jq -e 'if any(.[]; .isDefault) then any(.[]; .isDefault and .uki) else any(.[]; .uki) end' "$entryfile" > /dev/null
 }
 
-# Whether the next boot is of another kind than this one: a UKI boot
-# (measured-os), or a kernel and an initrd
+# Whether the next boot is measured-os.  Like systemd (efi_measured_os),
+# systemd.tpm2_measured_os= in the command line of the default entry
+# (with its addons) comes first, then a UKI boot.  Without a default,
+# the first entry
+next_boot_measured_os()
+{
+	local opts opt value=""
+	read -r -a opts < <(jq -r 'first((.[] | select(.isDefault)), .[]) | .cmdline // .options // ""' "$entryfile") || :
+	for opt in "${opts[@]}"; do
+		[[ "$opt" != systemd.tpm2_measured_os=* ]] || value="${opt#*=}"
+	done
+	case "${value,,}" in
+		1|yes|y|true|t|on) return 0 ;;
+		0|no|n|false|f|off) return 1 ;;
+	esac
+	next_boot_uki
+}
+
+# Whether the next boot is measured-os and this one not, or the reverse
 boot_kind_changes()
 {
 	local next="" this=""
-	if next_boot_uki; then
+	if next_boot_measured_os; then
 		next=1
 	fi
 	if systemd-analyze condition 'ConditionSecurity=measured-os' &> /dev/null; then
@@ -6825,10 +6842,10 @@ boot_kind_changes()
 	[ "$next" != "$this" ]
 }
 
-# On UKI boots (measured-os), systemd measures "os-separator" into PCRs
-# 0-7, 9 and 12-14 before the devices unlock.  When the next boot is of
-# the other kind, the component gets an extra empty variation, so the
-# policy accepts both boots
+# On measured-os boots (UKIs, or systemd.tpm2_measured_os=yes), systemd
+# measures "os-separator" into PCRs 0-7, 9 and 12-14 before the devices
+# unlock.  When the next boot is of the other kind, the component gets
+# an extra empty variation, so the policy accepts both boots
 os_separator_variations()
 {
 	local dir=/var/lib/pcrlock.d/750-os-separator.pcrlock.d
@@ -6839,7 +6856,7 @@ os_separator_variations()
 	rm -rf "$dir"
 	[ ! -e "$mask" ] || [ -s "$mask" ] || rm -f "$mask"
 	boot_kind_changes || return 0
-	info "The next boot is of another kind than this one (a UKI or not), predicting it with and without the os-separator"
+	info "The next boot is measured-os and this one not, or the reverse: predicting it with and without the os-separator"
 	mkdir -p "$dir"
 	# The name sorts after the others, see systemd#36436
 	echo '{"records": []}' > "$dir/zz-none.pcrlock"
