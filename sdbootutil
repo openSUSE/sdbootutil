@@ -50,7 +50,18 @@ if [ "$1" != "_print_bash_completion_data" ] && [ -f "$DEBUG_LOG" ] && { chmod 0
 fi
 
 nl=$'\n'
-shimdir="/usr/share/efi/$(uname -m)"
+# The EFI arch (bootctl, --arch) names the others: uname and the shim
+# directory, grub2, and the kernel image (none: it needs --image)
+declare -gA arch_names=(
+	[x64]="x86_64 x86_64 vmlinuz"
+	[ia32]="i686 i386"
+	[aa64]="aarch64 arm64 Image"
+	[arm]="armv7l arm"
+	[riscv64]="riscv64 riscv64 Image"
+	[loongarch64]="loongarch64 loongarch64"
+)
+# Set from the arch
+shimdir=
 arg_esp_path="$SYSTEMD_ESP_PATH"
 arg_entry_token=
 arg_arch=
@@ -4355,25 +4366,9 @@ find_grub2_bls()
 	local prefix=""
 	[ -z "$have_snapshots" ] || prefix="/.snapshots/${1-$root_snapshot}/snapshot"
 
-	local grub2_arch
-	grub2_arch="$(uname -m)"
-	case "$grub2_arch" in
-		i[3456]86) grub2_arch=i386 ;;
-		x86_64) grub2_arch=x86_64 ;;
-		amd64) grub2_arch=x86_64 ;;
-		sparc) grub2_arch=sparc64 ;;
-		mipsel|mips64el) grub2_arch=mipsel ;;
-		mips|mips64) grub2_arch=mips ;;
-		arm*) grub2_arch=arm ;;
-		aarch64*) grub2_arch=arm64 ;;
-		loongarch64) grub2_arch=loongarch64 ;;
-		riscv32*) grub2_arch=riscv32 ;;
-		riscv64*) grub2_arch=riscv64 ;;
-	esac
-
 	# Not the old grub.efi: it has the BLS patches, but lost the config file
 	# and bli.mod
-	echo "$prefix/usr/share/grub2/${grub2_arch}-efi/grubbls.efi"
+	echo "$prefix/usr/share/grub2/$(arch_name 1)-efi/grubbls.efi"
 }
 
 find_bootloader()
@@ -10472,6 +10467,14 @@ eval_bootctl()
 {
 	# shellcheck disable=SC2016
 	eval "$(bootctl 2> /dev/null | sed -ne 's/Firmware Arch: *\(\w\+\)/firmware_arch="\1"/p;s/ *token: *\(\w\+\)/entry_token="\1"/p')"
+	# bootctl shows no arch when not booted with EFI, as in an image build
+	if [ -z "$firmware_arch" ]; then
+		local arch machine
+		machine="$(uname -m)"
+		for arch in "${!arch_names[@]}"; do
+			[ "${arch_names[$arch]%% *}" != "$machine" ] || firmware_arch="$arch"
+		done
+	fi
 	# Without an ESP bootctl fails.  The main code decides if that is an
 	# error, and then shows the message
 	esp_root="$(bootctl --print-esp-path 2> "$tmpdir/bootctl.err")" || esp_root=
@@ -10491,20 +10494,18 @@ bootloader_name()
 	fi
 }
 
+# Prints name N of the arch_names of firmware_arch
+arch_name()
+{
+	local names
+	read -r -a names <<< "${arch_names[$firmware_arch]}"
+	echo "${names[$1]}"
+}
+
 set_image_name() {
 	[ -z "$image" ] || return 0
-
-	declare -gA arch_image_map=(
-		[x64]="vmlinuz"
-		[aa64]="Image"
-		[riscv64]="Image"
-	)
-
-	if [ -n "${arch_image_map[$firmware_arch]}" ]; then
-		image="${arch_image_map[$firmware_arch]}"
-	else
-		err "Unsupported architecture $firmware_arch"
-	fi
+	image="$(arch_name 2)"
+	[ -n "$image" ] || err "Unsupported architecture $firmware_arch"
 }
 
 define_commands() {
@@ -10621,6 +10622,8 @@ take_lock()
 ####### main #######
 
 if [ "$1" = "_print_bash_completion_data" ]; then
+	declare -p arch_names
+	declare -f arch_name
 	declare -f set_image_name
 	declare -f eval_bootctl
 	declare -f define_commands
@@ -10790,6 +10793,7 @@ fi
 	err "Can't determine root subvolume${root_subvol_err:+: $root_subvol_err}"
 [ -n "$firmware_arch" ] || err "Can't determine firmware arch"
 set_image_name
+shimdir="/usr/share/efi/$(arch_name 0)"
 
 mountpoint -q "$esp_root" || warn "$esp_root is not a valid mountpoint"
 

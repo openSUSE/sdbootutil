@@ -942,6 +942,80 @@ t_measure_anchor_devices()
 	return 0
 }
 
+# The arch and the token come from bootctl; the ESP is empty when bootctl fails
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_eval_bootctl()
+{
+	load
+	local tmpdir="$workdir/tmp" firmware_arch='' entry_token='' esp_root=x boot_root=x
+	mkdir -p "$tmpdir"
+	bootctl()
+	{
+		case "$1" in
+			"") printf 'System:\n Firmware Arch: aa64\n\nBoot Loader Entries:\n        token: opensuse-tumbleweed\n' ;;
+			*) echo "Couldn't find EFI system partition" >&2; return 1 ;;
+		esac
+	}
+	eval_bootctl
+	is "arch" "aa64" "$firmware_arch"
+	is "token" "opensuse-tumbleweed" "$entry_token"
+	is "no ESP" "" "$esp_root"
+	is "no boot" "" "$boot_root"
+	says "the error is kept" "$(cat "$tmpdir/bootctl.err")" "Couldn't find EFI system partition"
+	# Not booted with EFI: no arch from bootctl
+	bootctl() { printf 'System:\nNot booted with EFI\n'; }
+	uname() { echo aarch64; }
+	firmware_arch=''
+	eval_bootctl
+	is "arch from uname" "aa64" "$firmware_arch"
+	uname() { echo s390x; }
+	firmware_arch=''
+	eval_bootctl
+	is "unknown arch" "" "$firmware_arch"
+	return 0
+}
+
+# The kernel file name follows the arch, unless --image gave one
+# shellcheck disable=SC2034  # read by the sourced library
+t_set_image_name()
+{
+	load
+	local image='' firmware_arch=x64 out
+	set_image_name
+	is "x64" "vmlinuz" "$image"
+	image='' firmware_arch=aa64
+	set_image_name
+	is "aa64" "Image" "$image"
+	image='' firmware_arch=riscv64
+	set_image_name
+	is "riscv64" "Image" "$image"
+	image=zImage firmware_arch=aa64
+	set_image_name
+	is "--image" "zImage" "$image"
+	image='' firmware_arch=ia32
+	out="$( (set_image_name) 2>&1)" && fail "ia32 accepted"
+	says "unsupported" "$out" "Unsupported architecture ia32"
+	return 0
+}
+
+# systemd-boot follows the arch, and the signed one of its own package comes first
+# shellcheck disable=SC2034  # read by the sourced library
+t_find_sdboot_arch()
+{
+	load
+	[ -d /.snapshots ] || skip "/.snapshots is needed as a mount point"
+	scratch_dir /.snapshots
+	local have_snapshots=1 root_snapshot=5 firmware_arch=aa64 s=/.snapshots/5/snapshot
+	mkdir -p "$s/usr/lib/systemd/boot/efi" "$s/usr/lib/systemd-boot"
+	touch "$s/usr/lib/systemd/boot/efi/systemd-bootaa64.efi" "$s/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
+	is "aa64" "$s/usr/lib/systemd/boot/efi/systemd-bootaa64.efi" "$(find_sdboot 5)"
+	touch "$s/usr/lib/systemd-boot/systemd-bootaa64.efi"
+	is "signed" "$s/usr/lib/systemd-boot/systemd-bootaa64.efi" "$(find_sdboot 5)"
+	firmware_arch=x64
+	is "x64" "$s/usr/lib/systemd/boot/efi/systemd-bootx64.efi" "$(find_sdboot 5)"
+	return 0
+}
+
 # `get_top_entry_id` does not install every kernel when bootctl fails
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_top_entry_bootctl_fails()
@@ -1671,20 +1745,23 @@ t_entry_complete()
 	return 0
 }
 
-# The grub2-bls binary for each architecture, in the snapshot
+# The grub2-bls binary and the shim directory follow the EFI arch, not uname
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_find_grub2_bls()
 {
 	load
-	uname() { echo "$t_arch"; }
-	local t_arch v have_snapshots="" root_snapshot=7
-	for v in x86_64:x86_64 amd64:x86_64 i386:i386 i686:i386 aarch64:arm64 \
-		 armv7l:arm riscv64:riscv64 loongarch64:loongarch64; do
-		t_arch="${v%:*}"
-		is "$t_arch" "/usr/share/grub2/${v#*:}-efi/grubbls.efi" "$(find_grub2_bls)"
+	uname() { echo x86_64; }
+	local firmware_arch v have_snapshots="" root_snapshot=7
+	for v in x64:x86_64 ia32:i386 aa64:arm64 arm:arm riscv64:riscv64 loongarch64:loongarch64; do
+		firmware_arch="${v%:*}"
+		is "$firmware_arch" "/usr/share/grub2/${v#*:}-efi/grubbls.efi" "$(find_grub2_bls)"
+	done
+	for v in x64:x86_64 ia32:i686 aa64:aarch64 arm:armv7l riscv64:riscv64; do
+		firmware_arch="${v%:*}"
+		is "shim $firmware_arch" "${v#*:}" "$(arch_name 0)"
 	done
 
-	t_arch=x86_64 have_snapshots=1
+	firmware_arch=x64 have_snapshots=1
 	is "root snapshot" /.snapshots/7/snapshot/usr/share/grub2/x86_64-efi/grubbls.efi "$(find_grub2_bls)"
 	is "other snapshot" /.snapshots/3/snapshot/usr/share/grub2/x86_64-efi/grubbls.efi "$(find_grub2_bls 3)"
 }
@@ -7170,6 +7247,9 @@ done <<-'EOF'
 	t_can_unlock_bound          a TPM2 slot bound to PCR 15 in the initrd is not used to unlock
 	t_top_entry_install         get_top_entry_id prints only the id, also after installing the kernels
 	t_measure_anchor_devices    the anchor is the one of the boot, also with --devices
+	t_eval_bootctl              the arch and the token come from bootctl, the arch from uname without EFI
+	t_set_image_name            the kernel file name follows the arch, unless --image gave one
+	t_find_sdboot_arch          systemd-boot follows the arch, the signed one first
 	t_top_entry_bootctl_fails   get_top_entry_id installs nothing when bootctl fails
 	t_entry_snapshot_id         entry_snapshot finds the entry without .conf or with a boot counter
 	t_entry_token               the entry token comes from the file, the machine-id, IMAGE_ID or --entry-token
@@ -7216,7 +7296,7 @@ done <<-'EOF'
 	t_sdboot_get_default        systemd-boot: the default entry comes from the EFI variables, loader.conf, then bootctl
 	t_sdboot_timeout            systemd-boot: the timeout goes to the EFI variable or loader.conf, and reads back
 	t_entry_complete            entry_is_complete wants every file, an initrd and the kernel just installed
-	t_find_grub2_bls            find_grub2_bls maps the architecture to the GRUB2 one, in the snapshot
+	t_find_grub2_bls            grub2-bls and the shim directory follow the EFI arch, not uname
 	t_bootloader_version        bootloader_version reads the version embedded in the boot loader
 	t_grub2_bls_install         install_bootloader puts grubbls.efi in the ESP, alone or behind shim, without loader.conf
 	t_grub2_bls_needs_update    bootloader_needs_update compares the grub2-bls versions with the time, and the binaries
