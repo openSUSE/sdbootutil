@@ -3742,6 +3742,53 @@ t_tukit_plugin()
 	return 0
 }
 
+# Runs the "sh -c" of the line "$1" of the prediction service, with the
+# paths in "$d" and the environment "${@:2}"
+run_service_cmd()
+{
+	local cmd
+	cmd="$(sed ':a;/\\$/{N;s/\\\n//;ba}' "$top/sdbootutil-update-predictions.service" | \
+		sed -n "s#^$1=/usr/bin/sh -c '\(.*\)'\$#\1#p" | \
+		sed "s#/tmp/#$d/tmp/#g; s#/var/lib/pcrlock.d#$d/pcrlock.d#g; s#/run/sdbootutil#$d/run#g")"
+	[ -n "$cmd" ] || die "no $1 in the prediction service"
+	env INVOCATION_ID=i "${@:2}" sh -c "$cmd"
+}
+
+# The components of a failed run come back, and the shutdown service retries
+t_prediction_service_restore()
+{
+	local d out result
+	d="$(mktemp -d -p "$workdir")"
+	mkdir -p "$d/run"
+
+	for result in exit-code success exec-condition; do
+		rm -rf "${d:?}/pcrlock.d" "$d/run/update-predictions"
+		mkdir -p "$d/pcrlock.d/old.pcrlock.d"
+		run_service_cmd ExecStartPre
+		rm -r "$d/pcrlock.d/old.pcrlock.d"
+		mkdir "$d/pcrlock.d/new.pcrlock.d"
+		out="$(run_service_cmd ExecStopPost SERVICE_RESULT="$result" EXIT_STATUS=1)"
+		if [ "$result" = exit-code ]; then
+			is "$result, components" old.pcrlock.d "$(ls "$d/pcrlock.d")"
+			[ -e "$d/run/update-predictions" ] || fail "$result: no marker for the shutdown service"
+			says "$result, output" "$out" "Restoring backup"
+		else
+			is "$result, components" new.pcrlock.d "$(ls "$d/pcrlock.d")"
+			[ ! -e "$d/run/update-predictions" ] || fail "$result: a marker for the shutdown service"
+		fi
+		[ ! -e "$d/tmp/i" ] || fail "$result: the backup is kept"
+	done
+
+	# Without components there is no backup, and nothing is removed
+	rm -rf "${d:?}/pcrlock.d"
+	run_service_cmd ExecStartPre
+	mkdir -p "$d/pcrlock.d/new.pcrlock.d"
+	out="$(run_service_cmd ExecStopPost SERVICE_RESULT=exit-code EXIT_STATUS=1)"
+	is "no backup, components" new.pcrlock.d "$(ls "$d/pcrlock.d")"
+	says "no backup, output" "$out" "No backup found"
+	[ -e "$d/run/update-predictions" ] || fail "no backup: no marker for the shutdown service"
+}
+
 # wipe_enrollment_key of the jeos-firstboot module, on the LUKS2 header
 # in "$luks_header"
 # shellcheck disable=SC2329  # called by the function under test
@@ -6500,6 +6547,56 @@ t_pcrlock_unlockable()
 	done
 }
 
+# A policy of fwupd reaches the ESP, and the return of its components asks for ours
+# shellcheck disable=SC2034  # read by the sourced library
+t_sync_pcrlock_policy()
+{
+	load
+	scratch_dir /var/lib/systemd
+	scratch_dir /var/lib/pcrlock.d
+	mkdir -p /run/sdbootutil
+	scratch_dir /run/sdbootutil
+	local esp_root="$workdir/esp" esp_dst=/EFI/opensuse boot_root="$workdir/esp" entry_token=t verbose=1 update_predictions=
+	local esp="$workdir/esp/EFI/opensuse/pcrlock.json" cred="$workdir/esp/loader/credentials/pcrlock.t.cred"
+	local component c out
+	mkdir -p "${esp%/*}" "${cred%/*}"
+	# shellcheck disable=SC2154  # set by the sourced library
+	for component in "${pcrlock_unlockable[@]}"; do
+		mkdir -p "/var/lib/pcrlock.d/$component.pcrlock.d"
+		touch "/var/lib/pcrlock.d/$component.pcrlock.d/generated.pcrlock"
+		c="$component"
+	done
+
+	# Not a policy of ours: nothing
+	echo ours > /var/lib/systemd/pcrlock.json
+	sync_pcrlock_policy
+	[ ! -e "$esp" ] || fail "no ESP policy: one was published"
+
+	# The same policy: nothing changes
+	echo ours > "$esp"
+	touch "$cred"
+	out="$(sync_pcrlock_policy 2>&1)"
+	is "same, output" "" "$out"
+	[ -e "$cred" ] || fail "same: the credential was removed"
+	[ ! -e /run/sdbootutil/pcrlock-unlocked ] || fail "same: components are unlocked"
+
+	# fwupd unlocked a component and made a new policy
+	rm "/var/lib/pcrlock.d/$c.pcrlock.d/generated.pcrlock"
+	echo fwupd > /var/lib/systemd/pcrlock.json
+	out="$(sync_pcrlock_policy 2>&1)"
+	is "fwupd, ESP" fwupd "$(cat "$esp")"
+	[ ! -e "$cred" ] || fail "fwupd: the old credential is kept"
+	is "fwupd, unlocked" "$c" "$(cat /run/sdbootutil/pcrlock-unlocked)"
+	says "fwupd, output" "$out" "without $c until the next boot"
+	is "fwupd, update" "" "$update_predictions"
+
+	# The component is back: a full policy of ours is needed
+	touch "/var/lib/pcrlock.d/$c.pcrlock.d/generated.pcrlock"
+	sync_pcrlock_policy
+	is "back, update" 1 "$update_predictions"
+	[ ! -e /run/sdbootutil/pcrlock-unlocked ] || fail "back: the list of unlocked components is kept"
+}
+
 # The EFI boot entries of hana02 (bsc#1294596), ESP 67a96c82.  Boot0002 is
 # stale, 0003 firmware, 0004 shim fallback, 0005 inactive
 hana02_efibootmgr()
@@ -6882,6 +6979,7 @@ done <<-'EOF'
 	t_snapper_plugin            the snapper plugin adds and removes the entries, and never fails snapper
 	t_snapper_plugin_set_default set-default-snapshot-post uses the sdbootutil of the snapshot on MicroOS
 	t_tukit_plugin              the tukit plugin moves the initrd flags, and fails the transaction on error
+	t_prediction_service_restore the prediction service puts the components back only after a failed run
 	t_jeos_wipe_enrollment_key  jeos-firstboot wipes the enrollment key only when another slot opens the device
 	t_shift                     shift_component and restore_shifts keep the current boot only when it differs
 	t_shift_limit               restore_shifts makes room for the current boot in a full component
@@ -6978,6 +7076,7 @@ done <<-'EOF'
 	t_stage_initrd_twice        stage_initrd stages the initrd of the package for every kernel
 	t_pending_initrds_size      pending_initrds_size counts the initrd behind a link, not one in the ESP
 	t_pcrlock_unlockable        pcrlock_unlockable names every category that systemd-pcrlock removes via varlink
+	t_sync_pcrlock_policy       a policy of fwupd reaches the ESP, and its components back ask for a policy of ours
 	t_efi_boot_entry_id         the boot entry is found by its device path, not by its label
 	t_esp_root_drive_partno_dseq the partition, PARTUUID and table type of the ESP
 	t_snapper_title             a snapshot title has no char that bootctl link refuses
