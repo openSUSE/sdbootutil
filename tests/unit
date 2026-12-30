@@ -969,6 +969,41 @@ t_entry_snapshot_id()
 	return 0
 }
 
+# After `transactional-update apply`, /usr is the last snapshot mounted over it
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_applied_snapshot()
+{
+	load
+	local have_snapshots=1 subvol_prefix=@ running_snapshot=5 usr
+	findmnt() { echo "$usr"; }
+	usr="/@/.snapshots/5/snapshot"
+	is "not applied" "" "$(detect_applied_snapshot)"
+	usr="$(printf '/@/.snapshots/6/snapshot\n/@/.snapshots/7/snapshot')"
+	is "applied twice" "7" "$(detect_applied_snapshot)"
+	usr="/@"
+	is "not a snapshot" "" "$(detect_applied_snapshot)"
+	have_snapshots=''
+	is "no snapshots" "" "$(detect_applied_snapshot)"
+	return 0
+}
+
+# Without a snapshot, a command refuses the mix that `apply` leaves
+# shellcheck disable=SC2034  # read by the sourced library
+t_assert_snapshot()
+{
+	load
+	local running_snapshot=5 applied_snapshot='' arg_default_snapshot='' out
+	(assert_snapshot "") || fail "refused without apply"
+	applied_snapshot=7
+	out="$( (assert_snapshot "") 2>&1)" && fail "the mix is accepted"
+	says "the mix" "$out" "mix of snapshot 5"
+	says "the way out" "$out" "--default-snapshot"
+	(assert_snapshot 7) || fail "refused with a snapshot"
+	arg_default_snapshot=1
+	(assert_snapshot "") || fail "refused with --default-snapshot"
+	return 0
+}
+
 # `update_entry_conf` writes one options line, also with "&", "|" or several old lines
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_update_entry_conf()
@@ -6959,6 +6994,8 @@ done <<-'EOF'
 	t_measure_anchor_devices    the anchor is the one of the boot, also with --devices
 	t_top_entry_bootctl_fails   get_top_entry_id installs nothing when bootctl fails
 	t_entry_snapshot_id         entry_snapshot finds the entry without .conf or with a boot counter
+	t_applied_snapshot          detect_applied_snapshot takes the last snapshot mounted over /usr
+	t_assert_snapshot           a command without a snapshot refuses the mix that apply leaves
 	t_update_entry_conf         update_entry_conf writes the options once, as they are
 	t_update_entry_uki          update_entry rebuilds the addon of a UKI, not of another kind
 	t_rewrite_old_entry_versions the old "N@" versions of this system become "N_", once

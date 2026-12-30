@@ -71,6 +71,8 @@ jobs:
           - {scenario: tu_rollback, image: microos-sdboot}
           - {scenario: tu_rollback, image: microos-grub-bls}
           - {scenario: tu_twice, image: microos-sdboot}
+          - {scenario: tu_apply, image: microos-sdboot}
+          - {scenario: tu_apply, image: microos-grub-bls}
           - {scenario: kexec, image: tw-sdboot}
           - {scenario: kexec, image: microos-sdboot}
           - {scenario: snapper, image: tw-sdboot}
