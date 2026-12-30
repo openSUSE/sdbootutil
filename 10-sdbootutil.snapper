@@ -38,7 +38,9 @@ sdbootutil_bin()
 # The predictions are slow, so a transient timer runs the service later.
 # The marker /run/sdbootutil/update-predictions means a run is pending.
 # A transient shutdown service runs them at reboot if the marker is
-# still set.  The two never run at once: the last policy written wins
+# still set.  The two never run at once: the last policy written wins.
+# Both use the running sdbootutil, not the snapshot's: it matches the
+# running systemd-pcrlock
 
 has_tpm2_unlock()
 {
