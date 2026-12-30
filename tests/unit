@@ -3093,6 +3093,8 @@ enroll_setup()
 	rm -rf "$tpm_sysfs"
 	mkdir -p "$tpm_sysfs/pcr-sha256"
 	have_pcrlock() { :; }
+	# The support check never opens the TPM2
+	pcrlock() { [ "$1" != is-supported ] || echo yes; }
 	in_lockout() { false; }
 	measure_anchor() { echo "$anchor"; }
 	uki_keys() { :; }
@@ -3630,25 +3632,29 @@ t_have_slot()
 	return 0
 }
 
-# `fido2_has_pin` reads the PIN column also when the product name has spaces
+# `fido2_has_pin` and `fido2_unsupported` read the columns also when the product name has spaces
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_fido2_has_pin()
 {
 	load
-	local pin t_systemd
+	local pin compat="+" t_systemd
 	systemd-cryptenroll()
 	{
-		[ "${SYSTEMD_UTF8:-}" = 0 ] || return 1
+		[ "$t_systemd" != none ] || return 0
+		[ "${SYSTEMD_UTF8:-}" = 0 ] || { echo "a table with UTF-8 marks"; return 0; }
 		case "$t_systemd" in
 		260)
 			echo "PATH         MANUFACTURER PRODUCT               COMPATIBLE RK CLIENTPIN UP UV ALWAYSUV"
-			echo "/dev/hidraw1 Yubico       YubiKey OTP+FIDO+CCID +          +  $pin         +  -  -" ;;
+			echo "/dev/hidraw1 Yubico       YubiKey OTP+FIDO+CCID $compat          +  $pin         +  -  -" ;;
 		258)
 			echo "PATH         MANUFACTURER PRODUCT               COMPATIBLE RK CLIENTPIN UP UV"
-			echo "/dev/hidraw1 Yubico       YubiKey OTP+FIDO+CCID +          +  $pin         +  -" ;;
+			echo "/dev/hidraw1 Yubico       YubiKey OTP+FIDO+CCID $compat          +  $pin         +  -" ;;
 		257)
 			echo "PATH         MANUFACTURER PRODUCT               COMPATIBLE"
-			echo "/dev/hidraw1 Yubico       YubiKey OTP+FIDO+CCID +" ;;
+			echo "/dev/hidraw1 Yubico       YubiKey OTP+FIDO+CCID $compat" ;;
+		256)
+			echo "PATH         MANUFACTURER PRODUCT"
+			echo "/dev/hidraw1 Yubico       YubiKey OTP+FIDO+CCID" ;;
 		esac
 		echo "Legend: RK        -> Resident key"
 	}
@@ -3660,7 +3666,49 @@ t_fido2_has_pin()
 	done
 	t_systemd=257
 	fido2_has_pin && fail "v257: a key was taken for a key with a PIN"
+	for t_systemd in 260 258 257; do
+		compat="+"
+		is "v$t_systemd: compatible" "" "$(fido2_unsupported)"
+		compat="-"
+		is "v$t_systemd: no hmac-secret" "the FIDO2 key has no hmac-secret" "$(fido2_unsupported)"
+	done
+	t_systemd=256
+	is "v256 lists only the compatible keys" "" "$(fido2_unsupported)"
+	t_systemd=none
+	is "no key" "no FIDO2 key found" "$(fido2_unsupported)"
 	return 0
+}
+
+# `tpm2_unsupported` names each feature that pcrlock is-supported misses, and the sha256 bank
+# shellcheck disable=SC2034,SC2329  # read and called by the sourced library
+t_tpm2_unsupported()
+{
+	load
+	local tpm_sysfs="$workdir/sysfs" tpm=1 verb=1 t_out=yes t_rc=0
+	rm -rf "$tpm_sysfs"
+	mkdir -p "$tpm_sysfs/pcr-sha256"
+	have_tpm2() { [ -n "$tpm" ]; }
+	pcrlock()
+	{
+		case "$1" in
+			--help) [ -z "$verb" ] || echo "  is-supported                Tests if TPM2 supports necessary features" ;;
+			is-supported) echo "$t_out"; return "$t_rc" ;;
+			*) return 1 ;;
+		esac
+	}
+	is "supported" "" "$(tpm2_unsupported)"
+	t_out=obsolete t_rc=32
+	is "no PolicyAuthorizeNV" "no PolicyAuthorizeNV (TPM 2.0 revision 1.38)" "$(tpm2_unsupported)"
+	t_out=partial t_rc=$((1 | 16))
+	is "two missing" "the firmware does not report it, the tpm2-tss libraries are missing" "$(tpm2_unsupported)"
+	t_out='' t_rc=1
+	is "cannot open" "systemd-pcrlock cannot open it" "$(tpm2_unsupported)"
+	t_out=obsolete t_rc=32 verb=
+	is "systemd before 258" "" "$(tpm2_unsupported)"
+	rmdir "$tpm_sysfs/pcr-sha256"
+	is "no sha256 bank" "no sha256 bank (turn it on in the firmware)" "$(tpm2_unsupported)"
+	tpm=
+	is "no TPM2" "no TPM2 found" "$(tpm2_unsupported)"
 }
 
 # The FIDO2 PIN reaches systemd-cryptenroll in %user:fido2-pin, only for the run
@@ -7410,7 +7458,8 @@ done <<-'EOF'
 	t_p15_slot_value            pcr15_slot_value binds the anchor to zero, the rest in or after the initrd
 	t_p15_binding               tpm2_slot_binding and unbound_tpm2_keyslots classify the TPM2 slots
 	t_have_slot                 have_slot matches the whole slot type
-	t_fido2_has_pin             fido2_has_pin reads the PIN column of the FIDO2 keys, in the tables of v257 to v260
+	t_fido2_has_pin             fido2_has_pin and fido2_unsupported read the columns of the FIDO2 keys, in the tables of v256 to v260
+	t_tpm2_unsupported          tpm2_unsupported names each feature that pcrlock is-supported misses, and the sha256 bank
 	t_fido2_pin                 the FIDO2 PIN reaches systemd-cryptenroll only for the run
 	t_tpm2_fido2_support        knows_tpm2_fido2, tpm2_slot_kinds and entries_without_tpm2_fido2 check the systemd version
 	t_unattended_tpm2_fido2     slot_is_unattended refuses a TPM2+FIDO2 slot

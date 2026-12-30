@@ -7796,24 +7796,69 @@ have_fido2()
 	[ -n "$(systemd-cryptenroll --fido2-device=list 2> /dev/null)" ]
 }
 
-# Whether a FIDO2 key has a PIN.  There is only a table, no JSON.  The
-# CLIENTPIN column is counted from the right (product names have spaces).
-# SYSTEMD_UTF8=0 prints "+" or "-" there, in any locale.  systemd v258
-# and v259 have no ALWAYSUV column.  Before v258 there is no CLIENTPIN
-# column, and the key counts as having no PIN
-fido2_has_pin()
+# Why the TPM2 cannot be enrolled, or nothing
+tpm2_unsupported()
+{
+	have_tpm2 || { echo "no TPM2 found"; return 0; }
+	local rc=0 out bit reasons=()
+	local -A features=(
+		[1]="the firmware does not report it"
+		[2]="no kernel driver"
+		[4]="systemd is built without TPM2"
+		[8]="the kernel has no TPM support"
+		[16]="the tpm2-tss libraries are missing"
+		[32]="no PolicyAuthorizeNV (TPM 2.0 revision 1.38)"
+		[64]="no SHA-256"
+	)
+	# From systemd 258: a bit of the status for each missing feature.  It
+	# prints nothing, and exits 1, when it cannot open the TPM2
+	if pcrlock --help 2> /dev/null | grep -qw is-supported; then
+		out="$(pcrlock is-supported 2> /dev/null)" || rc=$?
+		if [ -z "$out" ]; then
+			reasons+=("systemd-pcrlock cannot open it")
+		else
+			for bit in 1 2 4 8 16 32 64; do
+				[ $((rc & bit)) = 0 ] || reasons+=("${features[$bit]}")
+			done
+		fi
+	fi
+	# The PCR 15 binding and the escrow read this bank
+	[ -d "$tpm_sysfs/pcr-sha256" ] || reasons+=("no sha256 bank (turn it on in the firmware)")
+	[ "${#reasons[@]}" = 0 ] || status_join "${reasons[@]}"
+}
+
+# Whether a listed FIDO2 key has "+" in the column $1.  There is only a
+# table, no JSON.  The columns are counted from the right: product names
+# have spaces.  SYSTEMD_UTF8=0 prints "+" or "-", in any locale.  Old
+# systemd lacks columns (COMPATIBLE is from v257, CLIENTPIN v258,
+# ALWAYSUV v260): then the answer is $2
+fido2_column()
 {
 	local cols i n=0
 	while read -r -a cols; do
 		if [ "${cols[0]:-}" = PATH ]; then
 			for i in "${!cols[@]}"; do
-				[ "${cols[i]}" != CLIENTPIN ] || n=$((${#cols[@]} - i))
+				[ "${cols[i]}" != "$1" ] || n=$((${#cols[@]} - i))
 			done
-		elif [[ "${cols[0]:-}" == /dev/* ]] && [ "$n" -gt 0 ] && [ "${cols[-n]}" = "+" ]; then
+			[ "$n" -gt 0 ] || { [ "$2" = yes ]; return; }
+		elif [[ "${cols[0]:-}" == /dev/* ]] && [ "${cols[-n]}" = "+" ]; then
 			return 0
 		fi
 	done < <(SYSTEMD_UTF8=0 systemd-cryptenroll --fido2-device=list 2> /dev/null)
 	return 1
+}
+
+fido2_has_pin()
+{
+	fido2_column CLIENTPIN no
+}
+
+# Why the FIDO2 key cannot be enrolled, or nothing.  systemd lists the
+# keys without hmac-secret too
+fido2_unsupported()
+{
+	have_fido2 || { echo "no FIDO2 key found"; return 0; }
+	fido2_column COMPATIBLE yes || echo "the FIDO2 key has no hmac-secret"
 }
 
 # The PIN of the FIDO2 key, from --ask-fido2-pin, FIDO2_PIN or the
@@ -8902,8 +8947,9 @@ tpm2_ek()
 tpm2_recovery_request()
 {
 	is_secure_boot || err "The request needs Secure Boot: turn it on in the firmware first"
-	have_tpm2 || err "No TPM2 found"
-	[ -d "$tpm_sysfs/pcr-sha256" ] || err "The TPM2 has no sha256 bank: turn it on in the firmware"
+	local reason
+	reason="$(tpm2_unsupported)"
+	[ -z "$reason" ] || err "Cannot use the TPM2: $reason"
 	[ -n "$arg_output" ] || [ -x "$escrow_hook" ] || err "No escrow hook: write the request with --output FILE"
 
 	local devices srk ek_alg ek_index ek_cert="" cel request="$tmpdir/request.json" receipt
@@ -9104,17 +9150,17 @@ enroll()
 	cp -p /etc/crypttab "$tmpdir/crypttab"
 	restore_crypttab=1
 
-	local tpm2=""
+	local tpm2="" reason
 	case "$arg_method" in
 		"tpm2"|"tpm2+pin"|"tpm2+fido2"|"tpm2+pin+fido2")
 			tpm2=1
-			have_tpm2 || err "No TPM2 found"
-			# The PCR 15 binding and the escrow use sha256
-			[ -d "$tpm_sysfs/pcr-sha256" ] || err "The TPM2 has no sha256 bank: turn it on in the firmware"
 			have_pcrlock || err "No systemd-pcrlock found"
+			reason="$(tpm2_unsupported)"
+			[ -z "$reason" ] || err "Cannot enroll the TPM2: $reason"
 			if [[ "$arg_method" == *fido2 ]]; then
 				knows_tpm2_fido2 || err "This systemd does not know the TPM2+FIDO2 slots: systemd 263 is needed"
-				have_fido2 || err "No FIDO2 key found"
+				reason="$(fido2_unsupported)"
+				[ -z "$reason" ] || err "Cannot enroll the FIDO2 key: $reason"
 				# With tpm2+pin+fido2, PIN is also the PIN of the key
 				[ "$arg_method" != "tpm2+fido2" ] || require_fido2_pin
 			fi
@@ -9144,7 +9190,8 @@ enroll()
 			;;
 
 		"fido2")
-			have_fido2 || err "No FIDO2 key found"
+			reason="$(fido2_unsupported)"
+			[ -z "$reason" ] || err "Cannot enroll the FIDO2 key: $reason"
 			require_fido2_pin
 			for dev in "${tracked_devices[@]}"; do
 				add_crypttab_option "$dev" 'fido2-device=auto'
@@ -10389,12 +10436,24 @@ status_system()
 		fi
 	fi
 	# The lockout explains an enrolled device that stays closed
+	local reason
 	if ! have_tpm2; then
 		status_row "TPM2" "no"
+	elif reason="$(tpm2_unsupported)" && [ -n "$reason" ]; then
+		status_row "TPM2" "UNSUPPORTED: $reason"
 	elif in_lockout 2> /dev/null; then
 		status_row "TPM2" "yes (IN LOCKOUT)"
 	else
 		status_row "TPM2" "yes"
+	fi
+	if ! have_fido2; then
+		status_row "FIDO2" "no"
+	elif reason="$(fido2_unsupported)" && [ -n "$reason" ]; then
+		status_row "FIDO2" "UNSUPPORTED: $reason"
+	elif fido2_has_pin; then
+		status_row "FIDO2" "yes, with a PIN"
+	else
+		status_row "FIDO2" "yes"
 	fi
 }
 
