@@ -41,17 +41,6 @@ finalize_post()
     rm -rf "$(flags_dir "$1")"
 }
 
-abort_post()
-{
-    rm -rf "$(flags_dir "$1")"
-
-    systemctl --quiet is-active sdbootutil-update-predictions.timer \
-	    && systemctl stop sdbootutil-update-predictions.timer || :
-
-    systemctl --quiet is-active sdbootutil-update-predictions-shutdown.service \
-	    && systemctl stop sdbootutil-update-predictions-shutdown.service || :
-}
-
 h()
 {
     echo "Available commands:"
@@ -66,7 +55,7 @@ commands['execute-post']=move_regenerate_flags
 commands['finalize-pre']=finalize_pre
 # "finalize-post <id> discarded" too: snapper delete removes its entries
 commands['finalize-post']=finalize_post
-commands['abort-post']=abort_post
+commands['abort-post']=finalize_post
 commands['help']=h
 
 cmd="$1"
