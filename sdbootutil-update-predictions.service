@@ -37,7 +37,6 @@ ExecStopPost=/usr/bin/sh -c '\
         [ ! -d /run/sdbootutil ] || touch /run/sdbootutil/update-predictions; \
     fi; \
     rm -rf "/tmp/$INVOCATION_ID"'
-ImportCredential=sdbootutil-update-predictions.*
 # A reboot must not stop a run halfway.  One run can take a minute on a
 # slow VM, and the loop can run more than once
 KillSignal=SIGCONT
