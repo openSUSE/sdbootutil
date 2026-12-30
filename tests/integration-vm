@@ -31,6 +31,7 @@ parser.add_argument("--hold", action="store_true", help="on a failure, leave the
 parser.add_argument("--secure-boot", action="store_true", help="OVMF with Secure Boot and the keys of Microsoft")
 parser.add_argument("--xbootldr", action="store_true", help="kernels and entries on an XBOOTLDR partition")
 parser.add_argument("--fido2", action="store_true", help="a FIDO2 key (qemu canokey), for the fido2 scenarios")
+parser.add_argument("--pcr-banks", help="the active PCR banks of the TPM (swtpm_setup), like sha1")
 parser.add_argument("--uki", choices=("yes", "local"), help="UKI entries, with the packages of OBS (for the uki scenario)")
 args = parser.parse_args()
 if args.build:
@@ -54,9 +55,10 @@ scenario = importlib.import_module(args.scenario)
 def attempt(rpms):
     """Run the scenario once.  Returns "pass", "fail" or "infra", and the VM."""
     vm = vmlib.VM(image, rpms=rpms, secure_boot=args.secure_boot, xbootldr=args.xbootldr, uki=args.uki,
-                  fido2=args.fido2)
+                  fido2=args.fido2, pcr_banks=args.pcr_banks)
     extra = "".join(f" with {n}" for n, on in (("Secure Boot", args.secure_boot), ("XBOOTLDR", args.xbootldr),
-                                                (f'UKI="{args.uki}"', args.uki), ("FIDO2", args.fido2)) if on)
+                                                (f'UKI="{args.uki}"', args.uki), ("FIDO2", args.fido2),
+                                                (f"PCR banks {args.pcr_banks}", args.pcr_banks)) if on)
     vmlib.log(f"{args.scenario} on {args.image}{extra}, in {vm.work}")
     result = "fail"
     try:
