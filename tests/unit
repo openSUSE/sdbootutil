@@ -7157,6 +7157,51 @@ t_documented()
 	done
 }
 
+# The rpm trigger watches the grub2 and shim directories of every arch
+# shellcheck disable=SC2034,SC2154  # read and set by the sourced library
+t_spec_trigger_paths()
+{
+	load
+	local trigger firmware_arch
+	trigger="$(grep '^%transfiletriggerin' "$top/sdbootutil.spec") "
+	trigger="${trigger//%\{_datadir\}//usr/share}"
+	for firmware_arch in "${!arch_names[@]}"; do
+		[ -n "$(arch_name 2)" ] || continue
+		says "grub2 $firmware_arch" "$trigger" " /usr/share/grub2/$(arch_name 1)-efi "
+		says "shim $firmware_arch" "$trigger" " /usr/share/efi/$(arch_name 0) "
+	done
+}
+
+# The rpm trigger runs `sdbootutil update` only on an EFI system with a BLS boot loader
+t_spec_trigger_body()
+{
+	local body calls="$workdir/calls"
+	body="$(sed -n '/^%global sdbootutil_update_trigger()/,/^%{nil}/p' "$top/sdbootutil.spec" | \
+		sed '1d;$d;s/[[:space:]]*\\$//;s/%{name}-%{version}-%{release}/sdbootutil/')"
+	body="${body//\/sys\/firmware\/efi\/efivars/$workdir/efivars}"
+	body="${body//\/run\/sdbootutil\/update-predictions/$workdir/marker}"
+	body="${body//\/etc\/sysconfig\/bootloader/$workdir/bootloader}"
+	mkdir -p "$workdir/bin" "$workdir/efivars"
+	printf '#!/bin/sh\necho "$*" >> "%s"\n' "$calls" > "$workdir/bin/sdbootutil"
+	chmod +x "$workdir/bin/sdbootutil"
+	trigger() { rm -f "$calls"; env "$@" PATH="$workdir/bin:$PATH" bash -c "$body" < /dev/null; cat "$calls" 2> /dev/null; }
+
+	is "no config" "update" "$(trigger)"
+	touch "$workdir/marker"
+	is "marker" "update --disable-predictions" "$(trigger)"
+	rm "$workdir/marker"
+	is "installer" "" "$(trigger YAST_IS_RUNNING=instsys)"
+	is "transaction" "" "$(trigger TRANSACTIONAL_UPDATE=true)"
+	echo 'LOADER_TYPE="grub2"' > "$workdir/bootloader"
+	is "grub2" "" "$(trigger)"
+	echo 'LOADER_TYPE="grub2-bls"' > "$workdir/bootloader"
+	is "grub2-bls" "update" "$(trigger)"
+	echo 'LOADER_TYPE="systemd-boot"' > "$workdir/bootloader"
+	is "systemd-boot" "update" "$(trigger)"
+	rmdir "$workdir/efivars"
+	is "no EFI" "" "$(trigger)"
+}
+
 # shellcheck disable=SC2034,SC2329  # read and called by the sourced library
 t_list_kernels_uki()
 {
@@ -7486,6 +7531,8 @@ done <<-'EOF'
 	t_module_setup_check        a hostonly initrd gets the dracut module only with FIDO2 or a PCR 15 anchor
 	t_completion_functions      the bash completion has a function for every option argument
 	t_documented                every option and command is in the help, the man page and the parser
+	t_spec_trigger_paths        the rpm trigger watches the grub2 and shim directories of every arch
+	t_spec_trigger_body         the rpm trigger runs sdbootutil update only on an EFI system with a BLS boot loader
 EOF
 
 echo
