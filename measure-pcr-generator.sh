@@ -58,8 +58,8 @@ if [ -n "$anchor" ]; then
 	done < /etc/crypttab
 fi
 
-# FIDO2 devices ask one at a time, as they can share a key.  They also
-# wait for the anchor
+# FIDO2 devices ask one at a time: the next one takes the cached PIN, so
+# the PIN is asked once.  They also wait for the anchor
 after="$anchor"
 while read -r name _ _ opts || [ -n "$name" ]; do
 	[ -n "$name" ] || continue
