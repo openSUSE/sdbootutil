@@ -51,6 +51,12 @@ exec > >(exec tee -a /dev/tty0) 2>&1
 var="$(part $((ROOT_PART + 1)))"
 home="$(part $((ROOT_PART + 2)))"
 mkfs.btrfs "$var"
+# The new /var gets the content of the old one, a subvolume of the image
+umount_var=
+mountpoint -q /var || { mount /var && umount_var=1; }
+mkdir -p /mnt
+mount "$var" /mnt && cp -a /var/. /mnt/ && umount /mnt
+[ -z "$umount_var" ] || umount /var
 sed -i '\,/var,d' /etc/fstab
 echo "$(blkid -o export "$var" | grep ^UUID=) /var btrfs defaults 0 0" >> /etc/fstab
 mkfs.btrfs "$home"
