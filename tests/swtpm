@@ -167,17 +167,21 @@ boot_scenario()
 				echo "7 authority SbatLevel-605dab50-e046-4300-abb6-3dd810dd8b23 $workdir/sbatlevel"
 			fi
 		fi
-		echo "4 pe $(boot_loader)"
+		# shim measures what it starts with the sha256 of the file when the
+		# firmware cannot hash a PE image (t_pcr4_plain)
+		local hash=pe lock=-
+		[ ! -e "$workdir/shim-plain" ] || hash=plain lock=plain
+		echo "4 $hash $(boot_loader)"
 		# systemd-stub measures the sections of a UKI into PCR 11
 		image="$(sed -n 's/^uki \+//p' "$entry")"
 		if [ -n "$image" ]; then
-			echo "- lock lock-uki $esp$image"
+			echo "$lock lock lock-uki $esp$image"
 		else
 			image="$(sed -n 's/^linux \+//p' "$entry")"
-			echo "4 pe $esp$image"
+			echo "4 $hash $esp$image"
 		fi
 		while read -r extra; do
-			echo "4 pe $esp$extra"
+			echo "4 $hash $esp$extra"
 		done < <(SYSTEMD_ESP_PATH="$esp" bootctl list --json=short 2> /dev/null |
 			jq -r --arg p "$entry" 'first(.[] | select(.path == $p)) | .addons[]? | .globalAddon // .localAddon')
 	} > "$workdir/boot.scenario"
@@ -293,7 +297,7 @@ reset()
 	# Not the DPS names ("root", "swap"): those are the volumes of the machine
 	echo "cr_swtpm $loop none tpm2-device=auto" > /etc/crypttab
 	: > "$workdir/userspace.log"
-	rm -f "$workdir/db-authority"
+	rm -f "$workdir/db-authority" "$workdir/shim-plain"
 }
 
 # A reboot: the swtpm keeps the NV index and the SRK, its PCRs start again
@@ -395,6 +399,25 @@ t_update()
 	sdb --force update-predictions || fail "update-predictions --force failed: $(tail -n 5 "$workdir/out")"
 	reboot_tpm
 	unseals || fail "the TPM2 does not open the device with the new boot loader: $(tail -n 2 "$workdir/attach")"
+}
+
+# shim measures the sha256 of the files: PCR 4 stays, also for a boot loader not in the log (github issue 588)
+t_pcr4_plain()
+{
+	[ -e "$workdir/esp.orig/EFI/systemd/shim.efi" ] || { case_skipped="no shim in the ESP"; return; }
+	reset
+	: > "$workdir/shim-plain"
+	start_tpm
+	PW=linux RECOVERY_PIN=1234 sdb enroll --method tpm2 --devices "$loop" || \
+		{ fail "enroll failed: $(tail -n 5 "$workdir/out")"; return; }
+	unseals || fail "the TPM2 does not open the device after the enrollment: $(tail -n 2 "$workdir/attach")"
+	new_boot_loader
+	sdb --force update-predictions || fail "update-predictions --force failed: $(tail -n 5 "$workdir/out")"
+	reboot_tpm
+	unseals || fail "the TPM2 does not open the device with the new boot loader: $(tail -n 2 "$workdir/attach")"
+	rm "$workdir/shim-plain"
+	reboot_tpm
+	! unseals || fail "the TPM2 opens the device with the Authenticode hashes, which were not predicted"
 }
 
 # An unpredicted boot loader update locks; only the recovery PIN recovers (github issue 250)
@@ -636,7 +659,7 @@ t_tpm2_fido2()
 }
 
 setup
-[ "$#" -gt 0 ] || set -- t_enroll t_update t_deadlock t_pcr15 t_uki t_tpm_swap t_tpm2_recovery t_tpm2_fido2
+[ "$#" -gt 0 ] || set -- t_enroll t_update t_pcr4_plain t_deadlock t_pcr15 t_uki t_tpm_swap t_tpm2_recovery t_tpm2_fido2
 for case in "$@"; do
 	case_failed=0 case_skipped=
 	cases=$((cases + 1))

@@ -5477,10 +5477,12 @@ parse_eventlog()
 	[ "${#eventlog[@]}" -eq 0 ] || return 0
 
 	# Only the event log: "log" also matches every component, slow with
-	# many variations
-	while read -r line; do
-		eventlog["$line"]=1
-	done < <(pcrlock cel --json=short | jq -r '.[].digests[]? | select(.hashAlg == "sha256") | .digest' | sort -u)
+	# many variations.  The keys are "DIGEST" and "PCR:DIGEST"
+	local pcr digest
+	while read -r pcr digest; do
+		eventlog["$digest"]=1
+		eventlog["$pcr:$digest"]=1
+	done < <(pcrlock cel --json=short | jq -r '.[] | .pcr as $pcr | .digests[]? | select(.hashAlg == "sha256") | "\($pcr) \(.digest)"' | sort -u)
 }
 
 find_matching_variation()
@@ -5526,38 +5528,81 @@ shift_component()
 	rm -f /var/lib/pcrlock.d/"$component".pcrlock.d/*.pcrlock
 }
 
-# shim asks the firmware for the Authenticode hash of what it starts.  When
-# the firmware refuses, shim measures the plain hash of the file (see
-# tpm_log_event_raw in its tpm.c).  The marker keeps what the last boot did,
-# as the boot loader in the ESP can be newer than the one in the event log
-shim_plain_hash=/var/lib/sdbootutil/shim-plain-hash
-shim_image_lock=(lock-pe)
+# shim measures every image that it starts.  It asks the firmware for the
+# Authenticode hash, and if the firmware fails, it measures the sha256 of
+# the file (shim 571bfc9).  Why some firmware fails is not known
+# "plain" or "pe" for the images not in the event log, empty without shim
+shim_hash=
 
-# Set how to predict the images that shim measures: the boot loader ($1),
-# MokManager and the kernels.  Not the UKIs: lock-uki has no plain hash
-detect_shim_image_lock()
+# Returns 0 if PCR 4 of the event log has the sha256 of the file $1, 1 if
+# it has its Authenticode hash, 2 if it has neither
+pcr4_hash_kind()
 {
-	local bootloader="${1:?}" plain pe
-
-	shim_image_lock=(lock-pe)
-	is_shim_installed || return 0
-	[ -f "$bootloader" ] || return 0
+	local file="${1:?}" digest
 
 	parse_eventlog
-	plain="$(sha256sum < "$bootloader")"
-	plain="${plain%% *}"
-	if [ "${eventlog["$plain"]+_}" ]; then
-		mkdir -p "${shim_plain_hash%/*}"
-		: > "$shim_plain_hash"
-	elif [ -e "$shim_plain_hash" ]; then
-		pe="$(pcrlock lock-pe "$bootloader" | jq -r '.records[].digests[] | select(.hashAlg == "sha256") | .digest')"
-		[ -z "$pe" ] || [ -z "${eventlog["$pe"]+_}" ] || rm -f "$shim_plain_hash"
-	fi
+	file_digest "$file" digest
+	[ -z "${eventlog["4:$digest"]+_}" ] || return 0
+	pcrlock_file lock-pe "$tmpdir/pcr4-hash-kind.pcrlock" "$file" || return 2
+	digest="$(jq -r '.records[0].digests[] | select(.hashAlg == "sha256") | .digest' "$tmpdir/pcr4-hash-kind.pcrlock")"
+	rm -f "$tmpdir/pcr4-hash-kind.pcrlock"
+	[ -z "${eventlog["4:$digest"]+_}" ] || return 1
+	return 2
+}
 
-	[ ! -e "$shim_plain_hash" ] || {
-		info "The firmware does not hash PE images for shim, predicting PCR 4 with the plain hashes"
-		shim_image_lock=(lock-raw --pcr=4)
+# Sets shim_hash from the first of the images $@ that the boot measured,
+# else to "pe"
+detect_shim_hash()
+{
+	local file kind
+
+	shim_hash=
+	is_shim_installed || return 0
+	shim_hash=pe
+	for file in "$@"; do
+		[ -f "$file" ] || continue
+		kind=0
+		pcr4_hash_kind "$file" || kind=$?
+		case "$kind" in
+			0) shim_hash=plain; break ;;
+			1) break ;;
+		esac
+	done
+
+	[ "$shim_hash" = plain ] || return 0
+	info "shim measures the sha256 of the files, not their Authenticode hash: PCR 4 is predicted with it"
+}
+
+# pcrlock_file VERB OUT FILE, for an image that shim starts (VERB is
+# lock-pe or lock-uki).  Each image gets the hash that the boot measured
+pcrlock_shim_image()
+{
+	local verb="${1:?}" out="${2:?}" file="${3:?}" kind=0 plain=
+
+	if [ -n "$shim_hash" ]; then
+		pcr4_hash_kind "$file" || kind=$?
+		case "$kind" in
+			0) plain=1 ;;
+			2) [ "$shim_hash" = pe ] || plain=1 ;;
+		esac
+	fi
+	[ -n "$plain" ] || {
+		pcrlock_file "$verb" "$out" "$file"
+		return
 	}
+
+	pcrlock_file lock-raw "$tmpdir/shim-image-raw.pcrlock" "$file" --pcr=4
+	if [ "$verb" = lock-uki ]; then
+		# The sections in PCR 11 stay
+		pcrlock_file lock-uki "$tmpdir/shim-image-uki.pcrlock" "$file"
+		mkdir -p "${out%/*}"
+		jq --slurp '.[0].records[0] as $raw | .[1] | .records |= map(if .pcr == 4 then $raw else . end)' \
+		   "$tmpdir/shim-image-raw.pcrlock" "$tmpdir/shim-image-uki.pcrlock" > "$out"
+		rm "$tmpdir/shim-image-raw.pcrlock" "$tmpdir/shim-image-uki.pcrlock"
+	else
+		mkdir -p "${out%/*}"
+		mv "$tmpdir/shim-image-raw.pcrlock" "$out"
+	fi
 }
 
 # The most variations per component, to stay inside the PolicyOR limit
@@ -5971,9 +6016,9 @@ pcrlock_sdboot()
 		# Same file as before, so restore_shifts finds the current boot
 		if [ "$kind" = "linux" ]; then
 			track_esp_file "${boot_root}${images[0]}"
-			pcrlock_file "${shim_image_lock[0]}" \
+			pcrlock_shim_image lock-pe \
 				"/var/lib/pcrlock.d/650-kernel-efi-application.pcrlock.d/linux-$n.pcrlock" \
-				"${boot_root}${images[0]}" "${shim_image_lock[@]:1}"
+				"${boot_root}${images[0]}"
 			continue
 		fi
 		# The addons are plain PE images: no PCR 11 sections
@@ -5982,7 +6027,7 @@ pcrlock_sdboot()
 			verb=lock-pe
 			[ "$i" -gt 0 ] || verb=lock-uki
 			track_esp_file "${boot_root}${images[$i]}"
-			pcrlock_file "$verb" "$tmpdir/image-$i.pcrlock" "${boot_root}${images[$i]}"
+			pcrlock_shim_image "$verb" "$tmpdir/image-$i.pcrlock" "${boot_root}${images[$i]}"
 			locks+=("$tmpdir/image-$i.pcrlock")
 		done
 		mkdir -p /var/lib/pcrlock.d/650-kernel-efi-application.pcrlock.d
@@ -6157,9 +6202,9 @@ pcrlock_grub2_bls()
 				continue
 			}
 			track_esp_file "${esp_root}/$linux"
-			pcrlock_file "${shim_image_lock[0]}" \
+			pcrlock_shim_image lock-pe \
 				"/var/lib/pcrlock.d/650-kernel-efi-application.pcrlock.d/linux-$n.pcrlock" \
-				"${esp_root}/$linux" "${shim_image_lock[@]:1}"
+				"${esp_root}/$linux"
 		done < <(jq --raw-output 'map(.linux) | .[]' "$entryfile")
 	fi
 
@@ -6930,7 +6975,7 @@ pcrlock_mokmanager()
 
 	info "A MOK request waits: predicting MokManager before the boot loader"
 	track_esp_file "$mokmanager"
-	pcrlock_file "${shim_image_lock[0]}" "$tmpdir/mokmanager.pcrlock" "$mokmanager" "${shim_image_lock[@]:1}"
+	pcrlock_shim_image lock-pe "$tmpdir/mokmanager.pcrlock" "$mokmanager"
 	jq --slurp '{"records": [.[].records[]]}' "$tmpdir/mokmanager.pcrlock" "$dir/generated.pcrlock" \
 	   > "$dir/mokmanager.pcrlock"
 	rm "$tmpdir/mokmanager.pcrlock"
@@ -7040,10 +7085,15 @@ generate_tpm2_predictions_pcrlock()
 
 	shift_component 640-boot-loader-efi-application
 	track_esp_file "${bootloader_path}"
-	detect_shim_image_lock "${bootloader_path}"
-	pcrlock \
-		"${shim_image_lock[@]}" \
-		--pcrlock=/var/lib/pcrlock.d/640-boot-loader-efi-application.pcrlock.d/generated.pcrlock \
+	# What shim measures is told by the boot loader or by the image that
+	# booted.  All the entries: the ones for the prediction can leave it out
+	local shim_images=("$bootloader_path") images_root="$boot_root"
+	is_sdboot || images_root="$esp_root"
+	mapfile -t -O 1 shim_images < <(bootctl_entries list --json=short |
+		jq -r --arg root "$images_root" 'sort_by(.isSelected | not) | .[] | $root + (.uki // .linux // empty)')
+	detect_shim_hash "${shim_images[@]}"
+	pcrlock_shim_image lock-pe \
+		/var/lib/pcrlock.d/640-boot-loader-efi-application.pcrlock.d/generated.pcrlock \
 		"${bootloader_path}"
 
 	[ -z "$shim_path" ] || ! mok_request_pending || pcrlock_mokmanager "${shim_path%/*}/MokManager.efi"

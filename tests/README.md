@@ -184,6 +184,7 @@ case.
 # tests/swtpm
 ok   t_enroll
 ok   t_update
+ok   t_pcr4_plain
 ok   t_deadlock
 ok   t_pcr15
 ok   t_uki
@@ -191,7 +192,7 @@ ok   t_tpm_swap
 ok   t_tpm2_recovery
 skip t_tpm2_fido2: no FIDO2 key
 
-8 cases, 0 failed, 1 skipped
+9 cases, 0 failed, 1 skipped
 ```
 
 `tests/swtpm-vm` runs it in a throwaway VM, with no test system at
@@ -206,6 +207,11 @@ a vTPM of libvirt does.
 - `t_update`: a new boot loader is predicted before the reboot, and the
   next boot opens the device. A file that sdbootutil did not install
   is refused first (github issue 465).
+- `t_pcr4_plain`: github issue 588. shim measures the sha256 of the
+  boot loader and the kernel, not their Authenticode hash. PCR 4 stays
+  in the policy, also for a new boot loader that is not in the log.
+  A boot with the Authenticode hashes does not open the device. It is
+  skipped when the ESP has no shim.
 - `t_deadlock`: github issue 250. After a boot that was not predicted,
   `update-predictions` without the recovery PIN fails, and says why.
   With the PIN it works.
