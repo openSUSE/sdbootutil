@@ -466,15 +466,18 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
         return os.path.getsize(f"{self.work}/ovmf.log") > self.boot_log
 
     def reboot(self, verb="reboot"):
-        """systemctl VERB: reboot or kexec.  Returns the prompts typed."""
+        """systemctl VERB: reboot, kexec or soft-reboot.  Returns the
+        prompts typed."""
         with self.lock:
             self.messages.clear()
         self.boot_log = os.path.getsize(f"{self.work}/ovmf.log")
         self.oneshot = efivar(self, "LoaderEntryOneShot")
         self.ssh(f"systemctl {verb}", check=False)
-        self.wait_message(f"X_SYSTEMD_SHUTDOWN={verb}", 120)
-        with self.lock:
-            self.messages.clear()
+        # A soft-reboot does not run systemd-shutdown, that sends it
+        if verb != "soft-reboot":
+            self.wait_message(f"X_SYSTEMD_SHUTDOWN={verb}", 120)
+            with self.lock:
+                self.messages.clear()
         return self.wait_boot()
 
     def power_cycle(self, reset_nvram=False):

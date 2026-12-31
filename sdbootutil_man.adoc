@@ -234,7 +234,9 @@ that value.  The boot changes PCR 15 in steps:
 
 After the initrd, the TPM2 cannot open the root and the devices of the
 initrd.  Without a measured boot, the devices opened after the initrd
-also open on the running system.  Another root gives another PCR 15.
+also open on the running system.  *systemctl soft-reboot* closes these
+devices.  It does not run the initrd.  On a measured boot, they ask for
+their password then.  Another root gives another PCR 15.
 With it, the slots stay closed.
 
 Updates of the kernel, the boot loader or the firmware do not change
@@ -966,6 +968,8 @@ of their slots (see *During the boot only (PCR 15)*).  Usual reasons:
   initrd.  sdbootutil keeps an older slot for these entries.
 * After *kexec*, or after a resume from hibernation.  This is on
   purpose.
+* After *systemctl soft-reboot* of a measured boot.  Only the devices
+  opened after the initrd ask.  The next boot opens them again.
 
 The "PCR 15" row of *sdbootutil status* shows what this boot measured.
 Each device shows how its slot is bound.

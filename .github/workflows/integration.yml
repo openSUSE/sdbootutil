@@ -71,6 +71,8 @@ jobs:
           - {scenario: measured_os, image: tw-sdboot, uki: local}
           - {scenario: more_disks, image: tw-sdboot}
           - {scenario: more_disks, image: tw-sdboot, uki: local}
+          - {scenario: soft_reboot, image: tw-sdboot}
+          - {scenario: soft_reboot, image: tw-sdboot, uki: local}
           - {scenario: transaction, image: microos-sdboot}
           - {scenario: transaction, image: microos-grub-bls}
           - {scenario: tu_rollback, image: microos-sdboot}
