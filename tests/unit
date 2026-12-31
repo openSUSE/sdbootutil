@@ -6708,6 +6708,17 @@ t_enroll_tpm2_pending()
 	enroll_pending_uki=""; : > "$workdir/enroll"
 	enroll_tpm2 /dev/b pin 2> /dev/null
 	is "one slot" "1" "$(wc -l < "$workdir/enroll")"
+
+	# Before the anchor is measured, one slot not signed, that unseals for the update after the boot
+	pcr15_slot_value() { [ "$1" = /dev/a ] && echo "v-$1"; }
+	enroll_pending_uki=local; : > "$workdir/enroll"
+	enroll_tpm2 /dev/b pin > /dev/null 2>&1
+	is "not measured, MOK waits" "--wipe-slot=tpm2 --tpm2-device=auto --tpm2-public-key= --tpm2-pcrlock=/var/lib/systemd/pcrlock.json /dev/b" \
+		"$(cat "$workdir/enroll")"
+	UKI=local enroll_pending_uki=""; : > "$workdir/enroll"
+	enroll_tpm2 /dev/b pin > /dev/null 2>&1
+	is "not measured, UKIs" "--wipe-slot=tpm2 --tpm2-device=auto --tpm2-public-key= --tpm2-pcrlock=/var/lib/systemd/pcrlock.json /dev/b" \
+		"$(cat "$workdir/enroll")"
 	return 0
 }
 
