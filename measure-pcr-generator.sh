@@ -36,6 +36,26 @@ while read -r name _ _ opts || [ -n "$name" ]; do
 	[ -n "$anchor" ] || anchor="$name"
 done < /etc/crypttab
 
+# With DPS the root has no line.  systemd-gpt-auto-generator opens it as
+# "root", and measures it when the OS is measured: a UKI, or
+# systemd.tpm2_measured_os=yes (efi_measured_os)
+if [ -z "$anchor" ]; then
+	read -r -a cmdline < /proc/cmdline || :
+	dps=1 measured=""
+	for opt in "${cmdline[@]}"; do
+		case "$opt" in
+			root=gpt-auto) dps=1 ;;
+			root=*) dps="" ;;
+			systemd.tpm2_measured_os) measured=1 ;;
+			systemd.tpm2_measured_os=*) measured="${opt#*=}" ;;
+		esac
+	done
+	[ -n "$measured" ] || [ ! -e /sys/firmware/efi/efivars/StubPcrKernelImage-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f ] || measured=1
+	case "$measured" in
+		1|y|yes|true|on) [ -z "$dps" ] || anchor=root ;;
+	esac
+fi
+
 # Without an anchor no slot uses PCR 15, so it stays free
 if [ -n "$anchor" ]; then
 	mkdir -p "$1/initrd.target.wants"

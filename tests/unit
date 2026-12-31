@@ -3191,7 +3191,7 @@ t_enroll_uki_switch()
 	says "PCR 15" "$(cat "$workdir/args")" "--tpm2-pcrs=15:sha256=$pcr15_b"
 }
 
-# With UKIs, a device opened after the initrd has only the pcrlock policy
+# With UKIs, a device opened after the initrd has no signed policy, and PCR 15 after the initrd
 t_enroll_uki_late()
 {
 	enroll_setup
@@ -3201,7 +3201,7 @@ t_enroll_uki_late()
 	# The entries are checked, as the UKIs must carry the PCR 11 key
 	is "steps" "install:local initrd predict" "$(paste -sd ' ' "$workdir/log")"
 	says "no signed policy" "$(cat "$workdir/args")" "--tpm2-public-key="
-	says_not "PCR 15" "$(cat "$workdir/args")" "--tpm2-pcrs=15"
+	says "PCR 15" "$(cat "$workdir/args")" "--tpm2-pcrs=15:sha256=$pcr15_c"
 }
 
 
@@ -3827,8 +3827,8 @@ t_generator_fido2_order()
 	local d
 	d="$(mktemp -d -p "$workdir")"
 	local gen="$d/gen" out="$d/out"
-	mkdir -p "$d/etc" "$out"
-	sed "s|/etc/|$d/etc/|g" "$top/measure-pcr-generator.sh" > "$gen"
+	mkdir -p "$d/etc" "$d/proc" "$out"
+	sed "s|/etc/|$d/etc/|g; s|/proc/|$d/proc/|g; s|/sys/|$d/sys/|g" "$top/measure-pcr-generator.sh" > "$gen"
 	touch "$d/etc/initrd-release"
 	printf '%s\n' "data UUID=1 none tpm2-device=auto,fido2-device=auto" \
 		"root UUID=2 none tpm2-device=auto,tpm2-measure-pcr=yes,fido2-device=auto" \
@@ -3841,18 +3841,35 @@ t_generator_fido2_order()
 	[ -L "$out/initrd.target.wants/measure-pcr-boundary.service" ] || fail "the end of the initrd is not measured"
 }
 
-# measure-pcr-generator measures the end of the initrd only with an anchor
+# measure-pcr-generator measures the end of the initrd only with an anchor, maybe the DPS root
 t_generator_boundary_needs_anchor()
 {
 	local d
 	d="$(mktemp -d -p "$workdir")"
-	local gen="$d/gen" out="$d/out"
-	mkdir -p "$d/etc" "$out"
-	sed "s|/etc/|$d/etc/|g" "$top/measure-pcr-generator.sh" > "$gen"
+	local gen="$d/gen" out="$d/out" stub="$d/sys/firmware/efi/efivars/StubPcrKernelImage-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+	mkdir -p "$d/etc" "$d/proc" "${stub%/*}" "$out"
+	sed "s|/etc/|$d/etc/|g; s|/proc/|$d/proc/|g; s|/sys/|$d/sys/|g" "$top/measure-pcr-generator.sh" > "$gen"
 	touch "$d/etc/initrd-release"
-	printf '%s\n' "root UUID=2 none tpm2-device=auto,fido2-device=auto" "home UUID=3 none fido2-device=auto" > "$d/etc/crypttab"
+	printf '%s\n' "data UUID=2 none tpm2-device=auto" "home UUID=3 none fido2-device=auto" > "$d/etc/crypttab"
+	echo "root=UUID=1 quiet" > "$d/proc/cmdline"
 	bash "$gen" "$out" || fail "the generator failed"
 	[ ! -e "$out/initrd.target.wants/measure-pcr-boundary.service" ] || fail "the end of the initrd is measured without an anchor"
+
+	# Without root=, the discovery opens the root and measures it on a measured boot
+	local c
+	for c in "quiet:" "quiet systemd.tpm2_measured_os=yes:root" "root=gpt-auto systemd.tpm2_measured_os:root" \
+		"quiet systemd.tpm2_measured_os=0 stub:" "quiet stub:root" "root=UUID=1 stub:"; do
+		rm -rf "$out" "$stub" && mkdir "$out"
+		echo "${c%:*}" > "$d/proc/cmdline"
+		[[ "$c" != *stub* ]] || touch "$stub"
+		bash "$gen" "$out" || fail "the generator failed"
+		if [ -n "${c#*:}" ]; then
+			[ -L "$out/initrd.target.wants/measure-pcr-boundary.service" ] || fail "$c: the end of the initrd is not measured"
+			is "$c: data" "After=systemd-cryptsetup@root.service" "$(grep '^After=' "$out/systemd-cryptsetup@data.service.d/measure-pcr.conf")"
+		else
+			[ ! -e "$out/initrd.target.wants/measure-pcr-boundary.service" ] || fail "$c: the end of the initrd is measured"
+		fi
+	done
 }
 
 # sdbootutil-pcrlock-generator makes a late TPM2 device wait for /var, unless /var is late too
@@ -3866,10 +3883,14 @@ t_generator_late_tpm2()
 	touch "$d/dev/mapper/root" "$d/dev/disk/by-uuid/r"
 	printf '%s\n' "root UUID=1 none tpm2-device=auto" "data UUID=2 none nofail,tpm2-device=auto" \
 		"home UUID=3 none fido2-device=auto" > "$d/etc/crypttab"
-	printf '%s\n' "UUID=r / btrfs defaults 0 0" "UUID=r /var btrfs subvol=@/var 0 0" > "$d/etc/fstab"
+	printf '%s\n' "UUID=r / btrfs defaults 0 0" "UUID=r /var btrfs subvol=@/var 0 0" \
+		"UUID=r /srv/a-b btrfs subvol=@/srv,x-systemd.pcrfs 0 0" "#UUID=r /opt btrfs x-systemd.pcrfs 0 0" > "$d/etc/fstab"
 	bash "$gen" "$out" || fail "the generator failed"
 	local c="$out/systemd-cryptsetup@"
 	is "data" "RequiresMountsFor=/var/lib/systemd/pcrlock.json" "$(grep '^Req' "${c}data.service.d/pcrlock-policy.conf")"
+	# It opens before PCR 15 moves on after the initrd
+	is "data, before" "Before=systemd-pcrmachine.service systemd-pcrfs-root.service systemd-pcrfs@var.service systemd-pcrfs@srv-a\\x2db.service" \
+		"$(grep '^Before' "${c}data.service.d/pcrlock-policy.conf")"
 	[ ! -e "${c}root.service.d" ] || fail "the open device waits for /var"
 	[ ! -e "${c}home.service.d" ] || fail "the FIDO2 device waits for /var"
 	rm -rf "$out" && mkdir "$out"
@@ -4238,10 +4259,17 @@ swap UUID=2 none tpm2-device=auto"
 	# shellcheck disable=SC2034  # read by the sourced library
 	ct_default="swap UUID=2 none tpm2-device=auto" initrd_crypttab_read=
 	addons_crypttab() { [ "$*" != /c.addon.efi ] || echo "$ct_default"; }
+	entries_bind_pcr15 root && fail "a generator without the DPS anchor was accepted"
+	generator='After=systemd-cryptsetup@$anchor.service anchor=root'
 	entries_bind_pcr15 root || fail "a DPS root with another device was refused"
+	entries_bind_pcr15 cr_root && fail "a DPS root not named root was accepted"
 	# shellcheck disable=SC2034  # read by the sourced library
 	ct_default="swap UUID=2 none tpm2-device=auto,tpm2-measure-pcr=yes" initrd_crypttab_read=
 	entries_bind_pcr15 root && fail "a DPS root where another device measures was accepted"
+	# shellcheck disable=SC2034  # read by the sourced library
+	ct_default="" initrd_crypttab_read=
+	addons_crypttab() { :; }
+	entries_bind_pcr15 root || fail "a DPS root alone was refused"
 	return 0
 }
 
@@ -4276,18 +4304,11 @@ t_p15_status()
 	says "this boot" "$out" "measured in this boot, also the end of the initrd"
 
 	pcr15_log "15:volume-key:$VK"
-	systemd-analyze() { return 1; }
 	out="$(status_pcr15)"
 	says "no boundary" "$out" "the end of the initrd was NOT"
 	status_pcr15 > /dev/null
 	says "warning text" "${status_warnings[*]}" "the initrd has no measure-pcr-boundary.service"
 	status_warnings=()
-
-	# A UKI boot ends the initrd with PCR 11
-	systemd-analyze() { return 0; }
-	status_pcr15 > /dev/null
-	says "uki boot" "$(status_pcr15)" "PCR 11 marks the end of the initrd"
-	is "uki boot, no warning" "" "${status_warnings[*]}"
 
 	pcr15_log "11:phase:$LEAVE"
 	out="$(status_pcr15)"
@@ -6546,7 +6567,8 @@ t_rebind_uki()
 
 	UKI=local; : > "$workdir/enroll"
 	rebind_tpm2_slots
-	is "UKI" "--tpm2-device=auto --tpm2-public-key=/key --tpm2-public-key-pcrs=11 --tpm2-public-key-policyref=initrd --tpm2-pcrlock=/var/lib/systemd/pcrlock.json --tpm2-pcrs=15:sha256=v-/dev/b --unlock-tpm2-device=auto /dev/b" \
+	is "UKI" "--tpm2-device=auto --tpm2-public-key=/key --tpm2-public-key-pcrs=11 --tpm2-public-key-policyref=initrd --tpm2-pcrlock=/var/lib/systemd/pcrlock.json --tpm2-pcrs=15:sha256=v-/dev/b --unlock-tpm2-device=auto /dev/b
+--tpm2-device=auto --tpm2-public-key= --tpm2-pcrlock=/var/lib/systemd/pcrlock.json --tpm2-pcrs=15:sha256=v-/dev/c --unlock-tpm2-device=auto /dev/c" \
 		"$(cat "$workdir/enroll")"
 
 	UKI=""; : > "$workdir/enroll"
@@ -6554,16 +6576,13 @@ t_rebind_uki()
 	is "kernel and initrd" "/dev/b /dev/c" "$(sed 's/.* //' "$workdir/enroll" | paste -sd ' ')"
 	says "no signed policy" "$(cat "$workdir/enroll")" "--tpm2-public-key= --tpm2-pcrlock"
 
-	# A late device with the UKIs keeps its slot that is not bound
+	# A late device with the UKIs loses its old slot too
 	tpm2_slot_binding() { echo bound+plain; }
 	entries_bind_pcr15() { :; }
 	unbound_tpm2_keyslots() { echo 9; }
 	UKI=local; : > "$workdir/enroll"
 	rebind_tpm2_slots 2> /dev/null
-	is "UKI, old slots" "/dev/a /dev/b" "$(sed "s/.* //" "$workdir/enroll" | paste -sd " ")"
-	UKI=""; : > "$workdir/enroll"
-	rebind_tpm2_slots 2> /dev/null
-	is "kernel and initrd, old slots" "/dev/a /dev/b /dev/c" "$(sed "s/.* //" "$workdir/enroll" | paste -sd " ")"
+	is "UKI, old slots" "/dev/a /dev/b /dev/c" "$(sed "s/.* //" "$workdir/enroll" | paste -sd " ")"
 	return 0
 }
 
@@ -6593,8 +6612,7 @@ t_enroll_tpm2_pending()
 --tpm2-device=auto --tpm2-public-key=/key-local --tpm2-public-key-pcrs=11 --tpm2-public-key-policyref=initrd --tpm2-pcrs=15:sha256=v-/dev/a --tpm2-pcrlock=/var/lib/systemd/pcrlock.json /dev/a
 --wipe-slot=tpm2 --tpm2-device=auto --tpm2-public-key= --tpm2-pcrs=15:sha256=v-/dev/b --tpm2-pcrlock=/var/lib/systemd/pcrlock.json /dev/b
 --tpm2-device=auto --tpm2-public-key=/key-local --tpm2-public-key-pcrs=11 --tpm2-public-key-policyref=initrd --tpm2-pcrs=15:sha256=v-/dev/b --tpm2-pcrlock=/var/lib/systemd/pcrlock.json /dev/b
---wipe-slot=tpm2 --tpm2-device=auto --tpm2-public-key= --tpm2-pcrs=15:sha256=v-/dev/c --tpm2-pcrlock=/var/lib/systemd/pcrlock.json /dev/c
---tpm2-device=auto --tpm2-public-key= --tpm2-pcrlock=/var/lib/systemd/pcrlock.json /dev/c" "$(cat "$workdir/enroll")"
+--wipe-slot=tpm2 --tpm2-device=auto --tpm2-public-key= --tpm2-pcrs=15:sha256=v-/dev/c --tpm2-pcrlock=/var/lib/systemd/pcrlock.json /dev/c" "$(cat "$workdir/enroll")"
 	is "mode restored" "" "$UKI"
 
 	enroll_pending_uki=""; : > "$workdir/enroll"
@@ -6656,9 +6674,6 @@ t_drop_type1_slots()
 	pcr15_setup
 	local UKI measured=1 header_a header_c
 	detect_tracked_devices() { tracked_devices=(/dev/a /dev/c); }
-	measure_anchor() { echo /dev/a; }
-	read_initrd_crypttab() { :; }
-	in_initrd_crypttab() { return 1; }
 	systemd-analyze() { [ -n "$measured" ]; }
 	luks_header() { if [ "$1" = /dev/a ]; then echo "$header_a"; else echo "$header_c"; fi; }
 	systemd-cryptenroll() { echo "$*" >> "$workdir/enroll"; }
@@ -6671,10 +6686,10 @@ t_drop_type1_slots()
 	header_c='{"tokens": {"0": {"type": "systemd-tpm2", "tpm2_pcrlock": true, "tpm2-pcrs": [15], "keyslots": ["1"]},
 			      "1": {"type": "systemd-tpm2", "tpm2_pcrlock": true, "tpm2-pcrs": [], "keyslots": ["4"]}}}'
 
+	# /dev/c has no signed slot: a late device, or an older enrollment
 	UKI=local; : > "$workdir/enroll"
 	drop_type1_tpm2_slots 2> /dev/null
-	is "UKI boot" "--wipe-slot=1 /dev/a
---wipe-slot=1 /dev/c" "$(cat "$workdir/enroll")"
+	is "UKI boot" "--wipe-slot=1 /dev/a" "$(cat "$workdir/enroll")"
 
 	# No UKI could be made: the default has the kernel and the initrd
 	echo '[{"id": "t-commit_5.5.7.3.5-1-default.conf", "uki": "/t/u.efi"},
@@ -7376,7 +7391,7 @@ done <<-'EOF'
 	t_enroll_after_initrd       enroll: a device out of the initrd is bound to PCR 15 after the initrd
 	t_enroll_no_measure         enroll: --no-measure-pcr binds no slot to PCR 15
 	t_enroll_uki_switch         enroll: a switch to the UKIs rewrites the entries before reading the initrd
-	t_enroll_uki_late           enroll: with the UKIs, a device out of the initrd gets a pcrlock slot only
+	t_enroll_uki_late           enroll: with the UKIs, a device out of the initrd gets no signed policy
 	t_enroll_uki_not_yet        enroll: the slots are for UKIs only when the UKIs can boot now (key, MOK)
 	t_enroll_fails              enroll: a failure puts /etc/crypttab and the initrds back
 	t_enroll_password_first     enroll: a wrong password stops it before the policy is made
@@ -7481,8 +7496,8 @@ done <<-'EOF'
 	t_unattended_tpm2_fido2     slot_is_unattended refuses a TPM2+FIDO2 slot
 	t_enrolled_tpm2_method      enrolled_tpm2_method names the TPM2 methods, also with FIDO2
 	t_generator_fido2_order     measure-pcr-generator orders the FIDO2 devices after the anchor
-	t_generator_boundary_needs_anchor the end of the initrd is measured only when a device measures
-	t_generator_late_tpm2       sdbootutil-pcrlock-generator makes a late TPM2 device wait for /var
+	t_generator_boundary_needs_anchor the end of the initrd is measured only when a device measures, maybe the DPS root
+	t_generator_late_tpm2       sdbootutil-pcrlock-generator makes a late TPM2 device wait for /var, and open before PCR 15 moves on
 	t_snapper_plugin            the snapper plugin adds and removes the entries, and never fails snapper
 	t_snapper_plugin_set_default set-default-snapshot-post uses the sdbootutil of the snapshot on MicroOS
 	t_tukit_plugin              the tukit plugin moves the initrd flags, and fails the transaction on error
