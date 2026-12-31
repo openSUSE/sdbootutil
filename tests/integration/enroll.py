@@ -11,12 +11,12 @@ import time
 from vm import TOP, PASSWORD, Failure, check_boot, check_rpms, log
 
 
-def fde_tpm2(method="tpm2 1"):
-    """The example, with METHOD as the credential of the TPM2 method
+def fde_tpm2(method="tpm2 1", example="fde-tpm2"):
+    """The EXAMPLE, with METHOD as the credential of the TPM2 method
     ("NAME VALUE")"""
     root_hash = subprocess.run(["openssl", "passwd", "-6", PASSWORD], capture_output=True, text=True,
                                check=True).stdout.strip()
-    script = open(f"{TOP}/examples/combustion/fde-tpm2").read()
+    script = open(f"{TOP}/examples/combustion/{example}").read()
     return script.replace("SECRET_PASSWORD", PASSWORD).replace("SECRET_HASH", root_hash) \
         .replace("store sdbootutil-enroll.tpm2 1", f"store sdbootutil-enroll.{method}")
 
