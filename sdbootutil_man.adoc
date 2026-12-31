@@ -969,7 +969,11 @@ of their slots (see *During the boot only (PCR 15)*).  Usual reasons:
 * After *kexec*, or after a resume from hibernation.  This is on
   purpose.
 * After *systemctl soft-reboot* of a measured boot.  Only the devices
-  opened after the initrd ask.  The next boot opens them again.
+  opened after the initrd ask.  The next boot opens them again.  To
+  keep a device open, add *x-initrd.attach* to its options in
+  _/etc/crypttab_, run *sdbootutil mkinitrd*, then *sdbootutil enroll
+  --method tpm2 --devices* _DEVICE_ again.  The initrd opens it then,
+  and waits for it.  A removable disk also needs *nofail*.
 
 The "PCR 15" row of *sdbootutil status* shows what this boot measured.
 Each device shows how its slot is bound.
