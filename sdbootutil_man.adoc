@@ -591,7 +591,8 @@ _/etc/crypttab_::
 The encrypted devices.  A device with the option *x-sdbootutil.ignore*
 is left alone.  A TPM2 device opened after the initrd waits for _/var_,
 which has the TPM2 policy.  It does not wait when _/var_ is on a device
-opened that late too.
+opened that late too.  It opens before the machine ID and the file
+systems are measured into PCR 15.
 
 _/etc/kernel/cmdline_::
 The kernel command line of the boot entries.  If it is missing,

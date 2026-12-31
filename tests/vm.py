@@ -76,6 +76,16 @@ XBOOTLDR
 )" || exit 1
 """
 
+# A LUKS2 disk with the password of the root.  No x-initrd.attach: it
+# opens after the initrd.  sdbootutil-enroll enrolls it with the root
+DATA_DISK = r"""# TEST ONLY: a data disk, opened after the initrd
+data=
+for d in /sys/block/vd*; do [ "$(cat "$d/serial" 2> /dev/null)" != data ] || data="/dev/${d##*/}"; done
+[ -n "$data" ] || exit 1
+printf '%s' "$PASSWORD" | cryptsetup luksFormat -q --pbkdf pbkdf2 --pbkdf-force-iterations 1000 "$data" - || exit 1
+echo "data UUID=$(cryptsetup luksUUID "$data") none" >> /etc/crypttab
+"""
+
 # zypp sends every download to the geoip mirror, even a very slow one.
 # Without it, download.opensuse.org picks a mirror for each file, and a
 # transfer slower than 100 KB/s for 60 s fails
@@ -169,6 +179,8 @@ class VM:
         self.pcr_banks = pcr_banks
         # False: the UKI packages are there, a scenario selects them later
         self.uki_first_boot = True
+        # For a scenario: a LUKS2 disk that opens after the initrd
+        self.data_disk = False
         # For a scenario: packages and shell for combustion, and files
         # next to its script
         self.packages = []
@@ -196,7 +208,7 @@ class VM:
     def combustion(self, script, version):
         script = script.replace("# combustion: prepare", "# combustion: prepare network", 1)
         lines = script.rstrip("\n").split("\n")
-        block = (XBOOTLDR if self.xbootldr else "") + ZYPP + f"""# TEST ONLY: the package under test, ssh over vsock, the serial console
+        block = (XBOOTLDR if self.xbootldr else "") + (DATA_DISK if self.data_disk else "") + ZYPP + f"""# TEST ONLY: the package under test, ssh over vsock, the serial console
 # The built subpackages that the image has
 sel=()
 for f in rpms/*.rpm; do
@@ -247,6 +259,8 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
                         "-F", "qcow2", f"{w}/disk.qcow2"], check=True)
         if self.xbootldr:
             subprocess.run(["qemu-img", "resize", "-q", f"{w}/disk.qcow2", "+1G"], check=True)
+        if self.data_disk:
+            subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", f"{w}/data.qcow2", "64M"], check=True)
         self.ovmf, vars_, self.smm = next(f for f in FIRMWARE[self.secure_boot] if os.path.exists(f[1]))
         shutil.copy(vars_, f"{w}/vars.fd")
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f"{w}/id"], check=True)
@@ -372,7 +386,9 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
             "-device", "isa-debugcon,iobase=0x402,chardev=dbg",
             # Outgoing only, for zypper.  ssh goes over vsock
             "-nic", "user,model=virtio-net-pci", "-display", "none",
-        ] + (["-device", "qemu-xhci", "-device", f"canokey,id=canokey,file={w}/canokey"] if self.fido2 else []),
+        ] + (["-device", "qemu-xhci", "-device", f"canokey,id=canokey,file={w}/canokey"] if self.fido2 else [])
+          + (["-drive", f"if=none,id=data,format=qcow2,file={w}/data.qcow2",
+              "-device", "virtio-blk-pci,drive=data,serial=data"] if self.data_disk else []),
             stdout=open(f"{w}/qemu.log", "w"), stderr=subprocess.STDOUT)
         self.started = time.monotonic()
         threading.Thread(target=self._console, daemon=True).start()
@@ -571,10 +587,12 @@ def check_boot(vm, prompts, expect=()):
     errors = []
     if len(prompts) != len(expect) or not all(e in p for e, p in zip(expect, prompts)):
         errors.append(f"prompts on the console: {prompts}, expected {list(expect)}")
-    devices = vm.ssh("awk '!/^#/ && NF {print $1}' /etc/crypttab").stdout.split()
-    unlocks = vm.ssh("journalctl -b -o cat | grep -cE '(TPM2|FIDO2) token unlocks|Asking FIDO2 token for authentication' || :").stdout.strip()
-    if not expect and int(unlocks or 0) < len(devices):
-        errors.append(f"a token opened {unlocks} of {len(devices)} devices")
+    # Without a prompt, an open device was opened by a token.  Not the
+    # journal: a device that opens while it flushes loses its lines
+    closed = vm.ssh("awk '!/^#/ && NF {print $1}' /etc/crypttab"
+                    " | while read -r n; do [ -e \"/dev/mapper/$n\" ] || echo \"$n\"; done").stdout.split()
+    if not expect and closed:
+        errors.append(f"not open: {' '.join(closed)}")
     # measure-pcr-boundary.service extends PCR 15 at the switch root
     if vm.ssh("grep -q tpm2-measure-pcr=yes /etc/crypttab", check=False).returncode == 0 and \
        vm.ssh("grep -q leave-initrd /run/log/systemd/tpm2-measure.log", check=False).returncode != 0:

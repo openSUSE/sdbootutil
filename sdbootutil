@@ -7547,12 +7547,10 @@ pcr15_slot_value()
 	esac
 }
 
-# Whether the slot of "$1" has no PCR 15, with the anchor "$2": with the
-# UKIs, a device that the initrd does not open.  On UKI boots the machine
-# ID and the file systems go into PCR 15 after the initrd, in no fixed
-# order with these devices.  The pcrlock policy still pins the boot.
-# Needs read_initrd_crypttab first
-pcr15_unbound_device()
+# Whether "$1", with the anchor "$2", is a device that the initrd does
+# not open, with the UKIs.  Its slot has no signed PCR 11 policy, which
+# is signed for enter-initrd.  Needs read_initrd_crypttab first
+uki_late_device()
 {
 	uki_selected && [ "$(device_stage "${1:?}" "${2:-}")" = late ]
 }
@@ -7567,7 +7565,7 @@ uki_public_key_args()
 	local -n upka_args="$1"
 	local key
 	upka_args=(--tpm2-public-key=)
-	uki_selected && ! pcr15_unbound_device "$2" "${3:-}" || return 0
+	uki_selected && ! uki_late_device "$2" "${3:-}" || return 0
 	key="$(uki_pcr_public_key)" || return 1
 	# shellcheck disable=SC2034  # nameref
 	upka_args=(--tpm2-public-key="$key" --tpm2-public-key-pcrs=11 --tpm2-public-key-policyref=initrd)
@@ -7640,8 +7638,12 @@ entries_bind_pcr15()
 		names=""
 		[ -z "$crypttab" ] || names="$(crypttab_names <<<"$crypttab")"
 		[ "$names" = "$expected" ] || return 1
-		# Only the anchor measures.  With DPS the anchor has no crypttab line:
-		# the partition discovery opens and measures it
+		# With DPS the anchor has no crypttab line: the partition discovery
+		# opens and measures it as "root", and the generator knows it
+		grep -qxF "$anchor" <<<"$names" || \
+			{ [ "$anchor" = root ] && grep -qsF 'anchor=root' "$dir/usr/lib/systemd/system-generators/measure-pcr-generator"; } || \
+			return 1
+		# Only the anchor measures
 		[ -n "$crypttab" ] || continue
 		while read -r name _ _ opts; do
 			[[ "$name" != \#* ]] || continue
@@ -7687,7 +7689,6 @@ rebind_tpm2_slots()
 		[ "${bindings["$dev"]}" = "plain" ] || continue
 		# Only when a slot needs it: this runs after every prediction update
 		[ "$dev" = "$anchor" ] || read_initrd_crypttab
-		! pcr15_unbound_device "$dev" "$anchor" || continue
 		value="$(pcr15_slot_value "$dev" "$anchor")" || continue
 		# The same kind of slot that `enroll_tpm2` makes
 		uki_public_key_args public_key_args "$dev" "$anchor" || {
@@ -7707,11 +7708,7 @@ rebind_tpm2_slots()
 
 	# The old slots are removed once nothing that boots needs them
 	for dev in "${tracked_devices[@]}"; do
-		[ "${bindings["$dev"]}" = "bound+plain" ] || continue
-		# With the UKIs, the slot of a device opened after the initrd is
-		# not bound (see `pcr15_unbound_device`).  It is not an old slot
-		[ "$dev" = "$anchor" ] || read_initrd_crypttab
-		pcr15_unbound_device "$dev" "$anchor" || replaced+=("$dev")
+		[ "${bindings["$dev"]}" != "bound+plain" ] || replaced+=("$dev")
 	done
 	[ "${#replaced[@]}" -gt 0 ] || return 0
 	entries_bind_pcr15 "$(crypttab_field "$anchor" name)" || return 0
@@ -7735,16 +7732,13 @@ drop_type1_tpm2_slots()
 	next_boot_uki && systemd-analyze condition 'ConditionSecurity=measured-os' &> /dev/null || return 0
 	detect_tracked_devices || return 0
 
-	local anchor dev uki slots
-	anchor="$(measure_anchor)" || anchor=""
-	read_initrd_crypttab
+	# The signed slot is the one that `enroll_tpm2` makes for the UKIs.  A
+	# late device has only one slot, not signed
+	local dev slots
 	for dev in "${tracked_devices[@]}"; do
-		# The slot that `enroll_tpm2` makes for the UKIs
-		uki=signed
-		! pcr15_unbound_device "$dev" "$anchor" || uki='(bound | not)'
 		slots="$(luks_header "$dev" | jq -r "$jq_tpm2_token_defs"'
-			[.tokens[] | select(pcrlock)] | select(any('"$uki"'))
-			| [.[] | select('"$uki"' | not) | .keyslots[]] | join(",")')" || continue
+			[.tokens[] | select(pcrlock)] | select(any(signed))
+			| [.[] | select(signed | not) | .keyslots[]] | join(",")')" || continue
 		[ -n "$slots" ] || continue
 		info "Removing the TPM2 slots $slots of $dev, made for the kernel and the initrd"
 		# Removing a slot does not need to open the device
@@ -8384,9 +8378,12 @@ enroll_tpm2()
 	[ -z "$enroll_pending_uki" ] || modes+=("$enroll_pending_uki")
 	for mode in "${modes[@]}"; do
 		UKI="$mode"
-		[ "${#wipe[@]}" -gt 0 ] || info "Enrolling one more TPM2 slot, for the UKIs: $dev"
-		local pcr_oracle_key public_key_args args=("${extra_args[@]}") late=
-		! pcr15_unbound_device "$dev" "$enroll_anchor" || late=1
+		if [ "${#wipe[@]}" -eq 0 ]; then
+			# A late device gets the same slot in both modes
+			! uki_late_device "$dev" "$enroll_anchor" || continue
+			info "Enrolling one more TPM2 slot, for the UKIs: $dev"
+		fi
+		local pcr_oracle_key public_key_args args=("${extra_args[@]}")
 		uki_public_key_args public_key_args "$dev" "$enroll_anchor" || {
 			# When transactional-update installs the UKI package, the UKIs are
 			# only in the next snapshot
@@ -8401,9 +8398,7 @@ enroll_tpm2()
 			warn "Ignoring $pcr_oracle_key for the enrollment. Remove it, and the private key, if pcr-oracle is not used anymore"
 
 		local value
-		if [ -n "$enroll_anchor" ] && [ -n "$late" ]; then
-			info "The TPM2 slot of $dev is not bound to PCR 15: with the UKIs it opens after the initrd"
-		elif [ -n "$enroll_anchor" ]; then
+		if [ -n "$enroll_anchor" ]; then
 			if value="$(pcr15_slot_value "$dev" "$enroll_anchor")"; then
 				args+=("--tpm2-pcrs=15:sha256=$value")
 			else
@@ -9622,14 +9617,7 @@ status_device()
 		read_initrd_crypttab
 		[ "$(device_stage "$dev" "$anchor")" != late ] || bound="opens it after the initrd, also on the running system"
 	fi
-	# See `pcr15_unbound_device`.  While MOK waits, the slot for the kernel
-	# and the initrd is there too (see `drop_type1_tpm2_slots`)
-	if { [ "$binding" = "plain" ] || [ "$binding" = "bound+plain" ]; } && uki_selected && [ -n "$anchor" ]; then
-		read_initrd_crypttab
-		! pcr15_unbound_device "$dev" "$anchor" || binding=late
-	fi
 	case "$binding" in
-		late) where="opens it after the initrd, also on the running system (a late device with the UKIs)" ;;
 		bound) where="$bound" ;;
 		bound+plain) where="$bound, but an older slot still opens it on the running system" ;;
 		plain|pin) where="opens it ALSO on the running system" ;;
@@ -9941,10 +9929,6 @@ status_pcr15()
 		status_row "PCR 15" "NOTHING was measured in this boot"
 	elif [ -n "$(pcr15_events "$log" phase)" ]; then
 		status_row "PCR 15" "measured in this boot, also the end of the initrd"
-	elif systemd-analyze condition 'ConditionSecurity=measured-uki' &> /dev/null; then
-		# The slots of the UKIs end with PCR 11, and the late devices
-		# have no PCR 15 (see pcr15_unbound_device)
-		status_row "PCR 15" "the anchor was measured in this boot; PCR 11 marks the end of the initrd"
 	else
 		status_row "PCR 15" "the anchor was measured in this boot; the end of the initrd was NOT"
 		status_warning "The end of the initrd was NOT measured in this boot, the initrd has no measure-pcr-boundary.service"

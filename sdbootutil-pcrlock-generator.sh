@@ -33,6 +33,17 @@ var_ready()
 # A closed TPM2 device waits for /var, where the pcrlock policy is.
 # Not when /var is late too: it could be on that device
 var_ready || exit 0
+
+# With measured-os, the machine ID and some file systems go into PCR 15
+# after the initrd.  The slots expect PCR 15 of the end of the initrd, so
+# the devices open first.  DPS measures the root and /var
+before="systemd-pcrmachine.service systemd-pcrfs-root.service systemd-pcrfs@var.service"
+while read -r src mnt _ opts _; do
+	[[ "$src" = \#* ]] && continue
+	[[ "$mnt" != /var && "$mnt" != / && "$opts" == *"x-systemd.pcrfs"* ]] || continue
+	before+=" systemd-pcrfs@$(systemd-escape -p "$mnt").service"
+done < /etc/fstab
+
 while read -r name _ _ opts || [ -n "$name" ]; do
 	[ -n "$name" ] || continue
 	[[ "$name" = \#* ]] && continue
@@ -45,5 +56,6 @@ while read -r name _ _ opts || [ -n "$name" ]; do
 
 	[Unit]
 	RequiresMountsFor=/var/lib/systemd/pcrlock.json
+	Before=$before
 	EOT
 done < /etc/crypttab
