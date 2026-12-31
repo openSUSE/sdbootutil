@@ -26,10 +26,15 @@
 #   PCR authority NAME-GUID [FILE]  the same, as the authority of an image
 #                                   (shim measures SbatLevel this way)
 #   PCR pe FILE                     a boot application (lock-pe)
+#   PCR plain FILE                  a boot application with the sha256 of
+#                                   the file, as shim measures it when the
+#                                   firmware cannot hash a PE image
 #   - lock VERB FILE                every record of `systemd-pcrlock VERB
 #                                   FILE`, each in its own PCR (for
 #                                   example lock-uki: the UKI, the
 #                                   sections in PCR 11)
+#   plain lock VERB FILE            the same, with the sha256 of FILE in
+#                                   PCR 4
 #   PCR initrd FILE                 the initrd that the kernel measures
 #   PCR cmdline TEXT                the command line that the kernel
 #                                   measures
@@ -186,10 +191,12 @@ while IFS= read -r line || [ -n "$line" ]; do
 		lock)
 			# shellcheck disable=SC2086  # VERB and FILE
 			set -- $args
+			column="$pcr"
 			while read -r pcr digest; do
 				if [ "$pcr" -eq 4 ]; then
 					image_load_event "$2" > "$tmp/data"
 					type="$EV_EFI_BOOT_SERVICES_APPLICATION"
+					[ "$column" != plain ] || read -r digest _ < <(sha256sum "$2")
 				else
 					tagged 0 "$1" > "$tmp/data"
 					type="$EV_EVENT_TAG"
@@ -202,6 +209,10 @@ while IFS= read -r line || [ -n "$line" ]; do
 		pe)
 			image_load_event "$args" > "$tmp/data"
 			type="$EV_EFI_BOOT_SERVICES_APPLICATION" digest="$(pcrlock_digest lock-pe "$args")" ;;
+		plain)
+			image_load_event "$args" > "$tmp/data"
+			read -r digest _ < <(sha256sum "$args")
+			type="$EV_EFI_BOOT_SERVICES_APPLICATION" ;;
 		initrd)
 			tagged "$LINUX_TAG_INITRD" "Linux initrd" > "$tmp/data"
 			type="$EV_EVENT_TAG" digest="$(pcrlock_digest lock-kernel-initrd "$args")" ;;

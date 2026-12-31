@@ -6137,34 +6137,94 @@ t_show_entry_uki()
 	return 0
 }
 
-# When the firmware does not hash PE images for shim, the event log has the
-# plain hash of the boot loader
-t_shim_plain_hash()
+# A fake systemd-pcrlock: the event log is "PCR DIGEST" lines in t_cel.  A
+# digest names the verb and the file, and lock-uki adds a PCR 11 record
+shim_hash_setup()
 {
 	load
-	local shim_plain_hash="$workdir/state/plain" loader="$workdir/loader.efi" plain t_shim=0
-	declare -A eventlog
-	echo loader > "$loader"
-	plain="$(sha256sum < "$loader")"
-	plain="${plain%% *}"
-	is_shim_installed() { return "$t_shim"; }
-	parse_eventlog() { :; }
-	pcrlock() { echo '{"records":[{"pcr":4,"digests":[{"hashAlg":"sha256","digest":"pe"}]}]}'; }
-	lock_after() { detect_shim_image_lock "$loader" 2> /dev/null; echo "${shim_image_lock[*]}"; }
-
-	eventlog=([pe]=1)
-	is "the PE hash in the log" "lock-pe" "$(lock_after)"
-	eventlog=(["$plain"]=1)
-	is "the plain hash in the log" "lock-raw --pcr=4" "$(lock_after)"
-	eventlog=([other]=1)
-	is "a boot loader newer than the log" "lock-raw --pcr=4" "$(lock_after)"
-	t_shim=1
-	is "no shim" "lock-pe" "$(lock_after)"
+	local a t_plain
+	tmpdir="$workdir/tmp"
+	pcrlock_cache="$workdir/shim-hash-cache"
+	t_cel=
 	t_shim=0
-	eventlog=([pe]=1)
-	is "the PE hash is back" "lock-pe" "$(lock_after)"
-	eventlog=([other]=1)
-	is "no marker is left" "lock-pe" "$(lock_after)"
+	is_shim_installed() { return "$t_shim"; }
+	pcrlock()
+	{
+		[ "$1" != --version ] || { echo "systemd 262"; return; }
+		[ "$1" != cel ] || {
+			jq -R -s 'split("\n") | map(select(length > 0) | split(" ")
+				  | {pcr: (.[0] | tonumber), digests: [{hashAlg: "sha256", digest: .[1]}]})' <<< "$t_cel"
+			return
+		}
+		local a t_out t_file t_name t_records
+		for a; do
+			[[ "$a" != --pcrlock=* ]] || t_out="${a#--pcrlock=}"
+			t_file="$a"
+		done
+		t_name="${t_file##*/}"
+		t_records='{"pcr":4,"digests":[{"hashAlg":"sha256","digest":"'"${1#lock-}-$t_name"'"}]}'
+		[ "$1" != lock-uki ] || t_records+=',{"pcr":11,"digests":[{"hashAlg":"sha256","digest":"section-'"$t_name"'"}]}'
+		echo '{"records":['"$t_records"']}' > "$t_out"
+	}
+	for a in loader kernel uki; do
+		echo "$a" > "$workdir/$a.efi"
+		read -r t_plain _ < <(sha256sum "$workdir/$a.efi")
+		declare -g "t_plain_$a=$t_plain"
+	done
+}
+
+# shellcheck disable=SC2034,SC2154,SC2329  # read and called by the sourced library
+t_detect_shim_hash()
+{
+	shim_hash_setup
+	local strict_vars="tmpdir pcrlock_cache t_cel t_shim"
+	# The exit trap of the library removes tmpdir
+	t_detect() { mkdir -p "$tmpdir"; detect_shim_hash "$@" 2> /dev/null; echo "$shim_hash"; }
+
+	t_cel="4 pe-loader.efi"
+	is "PE hash of the boot loader" pe "$(strict t_detect "$workdir/loader.efi" "$workdir/kernel.efi")"
+	t_cel="4 $t_plain_loader"
+	is "plain hash of the boot loader" plain "$(strict t_detect "$workdir/loader.efi" "$workdir/kernel.efi")"
+	t_cel="9 $t_plain_loader"
+	is "plain hash only in PCR 9" pe "$(strict t_detect "$workdir/loader.efi")"
+	t_cel="4 $t_plain_kernel"
+	is "new boot loader, plain hash of the kernel" plain "$(strict t_detect "$workdir/loader.efi" "$workdir/missing.efi" "$workdir/kernel.efi")"
+	t_cel="4 pe-loader.efi"$'\n'"4 $t_plain_kernel"
+	is "the first image in the log decides" pe "$(strict t_detect "$workdir/loader.efi" "$workdir/kernel.efi")"
+	t_cel="4 other"
+	is "no image in the log" pe "$(strict t_detect "$workdir/loader.efi" "$workdir/kernel.efi")"
+	t_shim=1
+	t_cel="4 $t_plain_loader"
+	is "no shim" "" "$(strict t_detect "$workdir/loader.efi")"
+	return 0
+}
+
+# shellcheck disable=SC2034,SC2154,SC2329  # read and called by the sourced library
+t_pcrlock_shim_image()
+{
+	shim_hash_setup
+	local strict_vars="workdir tmpdir pcrlock_cache t_cel t_shim shim_hash"
+	t_lock()
+	{
+		mkdir -p "$tmpdir"
+		pcrlock_shim_image "$1" "$workdir/shim-image/image.pcrlock" "$workdir/$2.efi" || return
+		jq -r '[.records[] | "\(.pcr):\(.digests[0].digest)"] | join(" ")' "$workdir/shim-image/image.pcrlock"
+	}
+
+	shim_hash=
+	t_cel="4 $t_plain_kernel"
+	is "no shim" "4:pe-kernel.efi" "$(strict t_lock lock-pe kernel)"
+	shim_hash=pe
+	is "plain hash in the log" "4:raw-kernel.efi" "$(strict t_lock lock-pe kernel)"
+	is "new image" "4:pe-loader.efi" "$(strict t_lock lock-pe loader)"
+	shim_hash=plain
+	is "new image, plain default" "4:raw-loader.efi" "$(strict t_lock lock-pe loader)"
+	t_cel="4 pe-kernel.efi"
+	is "PE hash in the log" "4:pe-kernel.efi" "$(strict t_lock lock-pe kernel)"
+	is "UKI, plain default" "4:raw-uki.efi 11:section-uki.efi" "$(strict t_lock lock-uki uki)"
+	shim_hash=pe
+	is "UKI, PE default" "4:uki-uki.efi 11:section-uki.efi" "$(strict t_lock lock-uki uki)"
+	return 0
 }
 
 # A cached variation is written even when its component directory is gone, and another systemd misses the cache
@@ -7590,7 +7650,8 @@ done <<-'EOF'
 	t_foreign_tpm2_slots        foreign_tpm2_slots takes only the TPM2 slots sealed under the SRK of another TPM2
 	t_set_default_unknown       set_default_entry takes only the entries in the ESP
 	t_pcr_lists                 remove_pcr and policy_missing_pcrs, policy_extra_pcrs on comma lists of PCRs
-	t_shim_plain_hash           PCR 4 uses the plain hashes when the firmware does not hash PE images for shim
+	t_detect_shim_hash          the first image of this boot in PCR 4 tells if shim measures sha256 or Authenticode hashes
+	t_pcrlock_shim_image        an image started by shim gets the hash of the event log, else the default
 	t_pcrlock_file_cache        a cached variation is written also when its directory is gone; another systemd misses it
 	t_list_devices_none         list-devices without encrypted devices lists nothing and succeeds
 	t_status_policy_rules       status leaves PCRs out of the policy by the rules of the prediction
