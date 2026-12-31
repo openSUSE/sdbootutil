@@ -41,7 +41,8 @@ yourself to do the enrollment or to diagnose issues with FDE.
   without a password.
 - **Opens the disks only during boot.**  The TPM2 slots are bound to
   PCR 15, which changes when the system leaves the initrd.  After that
-  point the TPM2 cannot open the disks again.
+  point the TPM2 cannot open the root and the other disks of the
+  initrd.  See "During the boot only (PCR 15)" in sdbootutil(8).
 - **Works with firmware updates.**  fwupd can tell `systemd-pcrlock`
   to ignore the firmware measurements before an update, and sdbootutil
   publishes that policy and measures the firmware again after the

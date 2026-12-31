@@ -216,6 +216,32 @@ Secure Boot, and a TPM2 slot.
 A TPM2 method replaces the slots of the other TPM2 methods.  It does
 not touch the TPM2 recovery slot.
 
+=== During the boot only (PCR 15)
+
+A TPM2 slot opens its device only during the boot.  Each slot keeps a
+fixed value of PCR 15.  The TPM2 opens the slot only when PCR 15 has
+that value.  The boot changes PCR 15 in steps:
+
+* The root opens first.  PCR 15 is still zero then.  This device is the
+  *anchor*: it has *tpm2-measure-pcr=yes* in _/etc/crypttab_.
+* The volume key of the root goes into PCR 15.
+* The other devices that the initrd opens come next.
+* At the end of the initrd, *leave-initrd* goes into PCR 15.
+* The devices opened after the initrd come last.
+* On a measured boot, the machine ID and the file systems then go into
+  PCR 15.  A boot of the UKIs is measured.  A boot with
+  *systemd.tpm2_measured_os=yes* is measured too.
+
+After the initrd, the TPM2 cannot open the root and the devices of the
+initrd.  Without a measured boot, the devices opened after the initrd
+also open on the running system.  Another root gives another PCR 15.
+With it, the slots stay closed.
+
+Updates of the kernel, the boot loader or the firmware do not change
+these values.  When PCR 15 does not match, the TPM2 does not open the
+slot.  The boot then asks for the password of that device.
+*--no-measure-pcr* turns this off.
+
 == Secure Boot commands
 
 These commands are for the key that signs the UKIs and their addons
@@ -925,6 +951,32 @@ At every boot, *sdbootutil-update-predictions.service* updates the
 predictions from the measurements of that boot.  If the status still
 shows a PCR that does not match, sdbootutil cannot replace the policy
 by itself: use the recovery PIN, as explained below.
+
+=== A disk asks for the password after a change of the disks
+
+Sometimes only some devices ask for the password, and *status* shows
+that the PCRs of the policy match.  Then PCR 15 did not have the value
+of their slots (see *During the boot only (PCR 15)*).  Usual reasons:
+
+* The root has a new volume key.  It was encrypted again, or it is on
+  a new disk.  Every device after the root asks.
+* The option *x-initrd.attach* of a device changed in
+  _/etc/crypttab_.  The device opens at another step now.
+* The boot entry is old.  Its initrd does not measure the end of the
+  initrd.  sdbootutil keeps an older slot for these entries.
+* After *kexec*, or after a resume from hibernation.  This is on
+  purpose.
+
+The "PCR 15" row of *sdbootutil status* shows what this boot measured.
+Each device shows how its slot is bound.
+
+To fix it, type the password at the boot.  Then enroll the TPM2 again.
+The root is measured also when the password opens it.  So this boot
+gives the new values:
+
+----
+sdbootutil enroll --method tpm2
+----
 
 === Update the policy with the recovery PIN
 
