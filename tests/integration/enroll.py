@@ -48,6 +48,7 @@ def first_boot(vm, script=None):
     vm.wait_boot()
     check_rpms(vm)
     wait_enroll(vm)
+    vm.ready = time.monotonic()
 
 
 def run(vm):

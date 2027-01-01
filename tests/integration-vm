@@ -11,9 +11,11 @@
 
 import argparse
 import importlib
+import json
 import os
 import subprocess
 import sys
+import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -40,6 +42,9 @@ if args.build:
 if not args.scenario:
     parser.error("a scenario is needed")
 
+# JOB_START: the start of the CI job, before the packages and the image
+started = time.monotonic()
+setup = time.time() - float(os.environ.get("JOB_START", time.time()))
 image = args.image
 if image in vmlib.IMAGES:
     image = f"/var/tmp/integration-images/{args.image}.qcow2"
@@ -61,6 +66,7 @@ def attempt(rpms):
                                                 (f"PCR banks {args.pcr_banks}", args.pcr_banks)) if on)
     vmlib.log(f"{args.scenario} on {args.image}{extra}, in {vm.work}")
     result = "fail"
+    start = time.monotonic()
     try:
         scenario.run(vm)
         result = "pass"
@@ -88,6 +94,13 @@ def attempt(rpms):
             vm.stop()
         if result == "pass" and not args.keep:
             vm.remove()
+        # For tests/timing-summary.  The total counts the attempts before
+        if args.artifacts:
+            os.makedirs(args.artifacts, exist_ok=True)
+            with open(f"{args.artifacts}/timing.json", "w") as f:
+                json.dump({"result": result, "total": time.monotonic() - started,
+                           "setup": setup,
+                           "first_boot": vm.ready and vm.ready - start, "boots": vm.boots}, f)
     return result, vm
 
 
