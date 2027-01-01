@@ -189,6 +189,8 @@ class VM:
         # The one-shot entry of the last reboot
         self.oneshot = ""
         self.avc = 0
+        # What the console types at a prompt
+        self.password = PASSWORD
         self.work = tempfile.mkdtemp(prefix="integration.", dir="/var/tmp")
         self.cid = 3 + os.getpid() % 100000 * 10
         self.messages = []
@@ -340,7 +342,7 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
                 with self.lock:
                     self.prompts.append(prompt)
                 log(f"console: '{prompt}', typing it")
-                self.serial.sendall(PASSWORD.encode() + b"\r")
+                self.serial.sendall(self.password.encode() + b"\r")
                 tail = b""
 
     def _debugcon(self):

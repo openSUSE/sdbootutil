@@ -71,6 +71,7 @@ jobs:
           - {scenario: tpm2_clear, image: tw-sdboot, uki: local}
           - {scenario: secure_boot_off, image: tw-sdboot, secure-boot: true}
           - {scenario: secure_boot_off, image: tw-grub-bls, secure-boot: true}
+          - {scenario: methods_change, image: tw-sdboot}
           - {scenario: cmdline, image: tw-sdboot}
           - {scenario: cmdline, image: tw-grub-bls}
           - {scenario: measured_os, image: tw-sdboot}
