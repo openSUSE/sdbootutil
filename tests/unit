@@ -6527,13 +6527,13 @@ t_predictions_other_tpm()
 	return 0
 }
 
-# The chroot of a snapshot stacks no nested mount on the host, and keeps a host mount made meanwhile (issues 597, 459)
+# The chroot of a snapshot makes only slave binds, stacks no nested mount on the host, and keeps a host mount made meanwhile (issues 597, 459)
 # shellcheck disable=SC2034  # read by the sourced library
 t_mount_chroot_nested()
 {
 	load
 	command -v mkfs.ext4 > /dev/null || skip "mkfs.ext4 is not installed"
-	local snap="$workdir/snap" a="$workdir/a" tmpdir="$workdir/tmp" i
+	local snap="$workdir/snap" a="$workdir/a" tmpdir="$workdir/tmp" i m shared=()
 	truncate -s 16M "$workdir/a.img" "$workdir/b.img"
 	mkfs.ext4 -q "$workdir/a.img"
 	mkfs.ext4 -q "$workdir/b.img"
@@ -6542,10 +6542,12 @@ t_mount_chroot_nested()
 	mkdir "$a/b"
 	mount -o loop "$workdir/b.img" "$a/b"
 	# Shared, as systemd makes them.  The suite runs in a private namespace
-	mount --make-shared "$a"
-	mount --make-shared "$a/b"
+	for m in "$a" "$a/b" /proc /dev /sys /tmp; do
+		mountpoint -q "$m" && mount --make-shared "$m" && shared+=("$m")
+	done
 	for i in 1 2; do
 		mount_chroot "$snap"
+		is "shared binds, run $i" "" "$(findmnt -rno PROPAGATION,TARGET | awk -v s="$snap" '$1 ~ /shared/ && index($2, s) == 1')"
 		mkdir -p "$a/b/new"
 		mount -t tmpfs new "$a/b/new"
 		umount_chroot "$snap"
@@ -6554,6 +6556,9 @@ t_mount_chroot_nested()
 	done
 	is "copies on the host" 1 "$(findmnt -rno TARGET | grep -cx "$a/b")"
 	is "left under the snapshot" 0 "$(findmnt -rno TARGET | grep -c "^$snap/")"
+	for m in "${shared[@]}"; do
+		mount --make-private "$m"
+	done
 	umount "$a/b" "$a"
 }
 
@@ -7721,7 +7726,7 @@ done <<-'EOF'
 	t_list_devices_none         list-devices without encrypted devices lists nothing and succeeds
 	t_status_policy_rules       status leaves PCRs out of the policy by the rules of the prediction
 	t_predictions_other_tpm     generate_tpm2_predictions_pcrlock does not update a policy of another TPM2
-	t_mount_chroot_nested       the chroot of a snapshot stacks no nested mount on the host, and keeps a host mount made meanwhile
+	t_mount_chroot_nested       the chroot of a snapshot makes only slave binds, stacks no nested mount on the host, and keeps a host mount made meanwhile
 	t_snapshot_ids_for_prediction the snapshots of the prediction, in order and without repeats
 	t_pcrlock_policy_pcrs       pcrlock_policy_pcrs leaves out PCR 11 with the UKIs, and PCR 15 also when a device measures
 	t_pcr15_measured            pcr15_measured finds a device that measures, not a comment
