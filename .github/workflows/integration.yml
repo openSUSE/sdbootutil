@@ -31,91 +31,56 @@ jobs:
 
   scenario:
     name: >-
-      ${{ matrix.scenario }} (${{ matrix.image }},
-      ${{ matrix.uki == 'local' && 'uki-self-signed' || matrix.uki == 'yes' && 'uki-obs-signed' || 'kernel+initrd' }},
-      ${{ matrix.secure-boot && 'secure-boot' || 'no-secure-boot' }}${{ matrix.xbootldr && ', xbootldr' || '' }})
+      ${{ matrix.image }}
+      (${{ matrix.uki == 'local' && 'uki-self-signed' || matrix.uki == 'yes' && 'uki-obs-signed' || 'kernel+initrd' }},
+      ${{ matrix.secure-boot && 'secure-boot' || 'no-secure-boot' }}${{ matrix.xbootldr && ', xbootldr' || '' }}):
+      ${{ matrix.scenarios }}
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      ARTIFACT: ${{ matrix.scenario }}-${{ matrix.image }}${{ matrix.secure-boot && '-sb' || '' }}${{ matrix.xbootldr && '-xbootldr' || '' }}${{ matrix.uki && format('-uki-{0}', matrix.uki) || '' }}
+      ARTIFACT: ${{ strategy.job-index }}-${{ matrix.image }}${{ matrix.secure-boot && '-sb' || '' }}${{ matrix.xbootldr && '-xbootldr' || '' }}${{ matrix.uki && format('-uki-{0}', matrix.uki) || '' }}
     strategy:
       fail-fast: false
       # The concurrent jobs are shared by the whole organization
       max-parallel: 4
-      # Every scenario on one image, the main ones on the others
+      # Every scenario on one image, the main ones on the others.  A job
+      # runs 3 VMs at a time, and its scenarios share one first boot
+      # (--cache).  The first scenario makes it: not one with its own
+      # combustion (enroll, pin, mok, sbat, jeos, escrow, lockout,
+      # measured_os, more_disks, soft_reboot)
       matrix:
-        scenario: [enroll, kernel]
-        image: [tw-sdboot, tw-grub-bls, microos-sdboot, microos-grub-bls]
-        # A dimension, or the entries below would only change existing jobs
-        secure-boot: [false]
-        xbootldr: [false]
-        uki: [""]
         include:
-          - {scenario: rollback, image: tw-sdboot}
-          - {scenario: bootloader_rollback, image: tw-sdboot}
-          - {scenario: bootloader_rollback, image: tw-grub-bls}
-          - {scenario: mok, image: tw-sdboot}
-          - {scenario: mok, image: tw-grub-bls}
-          - {scenario: pin, image: tw-sdboot}
-          - {scenario: recovery, image: tw-sdboot}
-          - {scenario: kernel, image: tw-sdboot, secure-boot: true}
-          - {scenario: kernel, image: tw-grub-bls, secure-boot: true}
-          - {scenario: kernel, image: tw-sdboot, xbootldr: true}
-          - {scenario: kernel_update, image: tw-sdboot}
-          - {scenario: kernel_update, image: microos-sdboot}
-          - {scenario: update, image: tw-sdboot}
-          - {scenario: update, image: microos-sdboot}
-          - {scenario: tpm2_clear, image: tw-sdboot}
-          - {scenario: tpm2_clear, image: tw-grub-bls}
-          - {scenario: tpm2_clear, image: tw-sdboot, uki: local}
-          - {scenario: secure_boot_off, image: tw-sdboot, secure-boot: true}
-          - {scenario: secure_boot_off, image: tw-grub-bls, secure-boot: true}
-          - {scenario: methods_change, image: tw-sdboot}
-          - {scenario: old_snapshot, image: tw-sdboot}
-          - {scenario: old_snapshot, image: tw-grub-bls}
-          - {scenario: cmdline_dropin, image: tw-sdboot}
-          - {scenario: cmdline_dropin, image: tw-grub-bls}
-          - {scenario: cmdline_dropin, image: tw-sdboot, uki: local}
-          - {scenario: portable, image: tw-sdboot}
-          - {scenario: portable, image: tw-grub-bls}
-          - {scenario: many_updates, image: tw-sdboot}
-          - {scenario: many_updates, image: tw-grub-bls}
-          - {scenario: many_updates, image: microos-sdboot}
-          - {scenario: many_updates, image: microos-grub-bls}
-          - {scenario: cmdline, image: tw-sdboot}
-          - {scenario: cmdline, image: tw-grub-bls}
-          - {scenario: measured_os, image: tw-sdboot}
-          - {scenario: measured_os, image: tw-grub-bls}
-          - {scenario: measured_os, image: tw-sdboot, uki: local}
-          - {scenario: more_disks, image: tw-sdboot}
-          - {scenario: more_disks, image: tw-sdboot, uki: local}
-          - {scenario: soft_reboot, image: tw-sdboot}
-          - {scenario: soft_reboot, image: tw-sdboot, uki: local}
-          - {scenario: transaction, image: microos-sdboot}
-          - {scenario: transaction, image: microos-grub-bls}
-          - {scenario: tu_rollback, image: microos-sdboot}
-          - {scenario: tu_rollback, image: microos-grub-bls}
-          - {scenario: tu_twice, image: microos-sdboot}
-          - {scenario: tu_apply, image: microos-sdboot}
-          - {scenario: tu_apply, image: microos-grub-bls}
-          - {scenario: kexec, image: tw-sdboot}
-          - {scenario: kexec, image: microos-sdboot}
-          - {scenario: snapper, image: tw-sdboot}
-          - {scenario: sbat, image: tw-sdboot}
-          - {scenario: sbat, image: tw-sdboot, secure-boot: true}
-          - {scenario: sbat, image: tw-grub-bls, secure-boot: true}
-          - {scenario: nvram_reset, image: tw-sdboot}
-          - {scenario: nvram_reset, image: microos-sdboot}
-          - {scenario: nvram_reset, image: microos-grub-bls}
-          - {scenario: jeos, image: tw-sdboot}
-          - {scenario: jeos, image: tw-grub-bls}
-          - {scenario: escrow, image: tw-sdboot}
-          - {scenario: kmp, image: tw-sdboot}
-          - {scenario: kmp, image: tw-grub-bls}
-          - {scenario: lockout, image: tw-sdboot}
-          - {scenario: uki, image: tw-sdboot, uki: local}
-          - {scenario: cmdline, image: tw-sdboot, uki: local}
+          - image: tw-sdboot
+            scenarios: kernel rollback enroll pin recovery kernel_update update
+          - image: tw-sdboot
+            scenarios: bootloader_rollback tpm2_clear mok measured_os methods_change old_snapshot cmdline_dropin
+          - image: tw-sdboot
+            scenarios: portable many_updates more_disks soft_reboot cmdline kexec snapper
+          - image: tw-sdboot
+            scenarios: nvram_reset kmp sbat jeos escrow lockout
+          - image: tw-grub-bls
+            scenarios: kernel bootloader_rollback enroll mok tpm2_clear old_snapshot cmdline_dropin
+          - image: tw-grub-bls
+            scenarios: portable many_updates measured_os cmdline jeos kmp
+          - image: microos-sdboot
+            scenarios: kernel enroll kernel_update update many_updates transaction
+          - image: microos-sdboot
+            scenarios: tu_rollback tu_twice tu_apply kexec nvram_reset
+          - image: microos-grub-bls
+            scenarios: kernel enroll many_updates transaction tu_rollback tu_apply nvram_reset
+          - image: tw-sdboot
+            uki: local
+            scenarios: tpm2_clear cmdline_dropin measured_os more_disks soft_reboot uki cmdline
+          - image: tw-sdboot
+            secure-boot: true
+            scenarios: kernel secure_boot_off sbat
+          - image: tw-grub-bls
+            secure-boot: true
+            scenarios: kernel secure_boot_off sbat
+          - image: tw-sdboot
+            xbootldr: true
+            scenarios: kernel
     steps:
       # For tests/timing-summary
       - name: Start
@@ -146,9 +111,9 @@ jobs:
           key: image-${{ matrix.image }}-${{ steps.image.outputs.sha }}
       - name: Run
         run: |
-          tests/integration-vm ${{ matrix.scenario }} --image ${{ matrix.image }} ${{ matrix.secure-boot && '--secure-boot' || '' }} \
+          tests/integration-vm ${{ matrix.scenarios }} -j 3 --image ${{ matrix.image }} ${{ matrix.secure-boot && '--secure-boot' || '' }} \
             ${{ matrix.xbootldr && '--xbootldr' || '' }} ${{ matrix.uki && format('--uki {0}', matrix.uki) || '' }} \
-            --rpms "$RUNNER_TEMP/rpms" --artifacts "$RUNNER_TEMP/artifacts"
+            --rpms "$RUNNER_TEMP/rpms" --cache "$RUNNER_TEMP/cache" --artifacts "$RUNNER_TEMP/artifacts"
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
@@ -159,11 +124,12 @@ jobs:
         with:
           name: avc-${{ env.ARTIFACT }}
           path: |
-            ${{ runner.temp }}/artifacts/avc.log
-            ${{ runner.temp }}/artifacts/timing.json
+            ${{ runner.temp }}/artifacts/*/avc.log
+            ${{ runner.temp }}/artifacts/*/timing.json
           if-no-files-found: ignore
 
-  # The AVC denials and the time of all the jobs, in the summary of the run
+  # The AVC denials and the time of all the scenarios, in the summary of
+  # the run.  One directory for each scenario
   avc:
     needs: scenario
     if: always() && needs.scenario.result != 'skipped'
@@ -174,6 +140,7 @@ jobs:
         with:
           pattern: avc-*
           path: ${{ runner.temp }}/avc
+          merge-multiple: true
       - name: Summary
         run: |
           tests/avc-summary "$RUNNER_TEMP"/avc/* >> "$GITHUB_STEP_SUMMARY"

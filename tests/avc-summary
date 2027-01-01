@@ -9,8 +9,8 @@
 # Usage:
 #   tests/avc-summary DIR...
 #
-# Each DIR has the avc.log of one job (tests/integration-vm --artifacts).
-# The name of DIR is the name of the job, without an "avc-" prefix.
+# Each DIR has the avc.log of one scenario (tests/integration-vm
+# --artifacts).  The name of DIR names the scenario.
 
 import os
 import re
@@ -57,7 +57,7 @@ def main(dirs):
         if not os.path.exists(path):
             continue
         seen += 1
-        job = os.path.basename(os.path.normpath(d)).removeprefix("avc-")
+        job = os.path.basename(os.path.normpath(d))
         with open(path, errors="replace") as f:
             for line in f:
                 k = kind(line)
