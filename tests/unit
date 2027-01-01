@@ -5871,7 +5871,12 @@ t_foreign_tpm2_slots()
 	}
 	is "other TPM2" "2,6,7" "$(foreign_tpm2_slots /dev/t)"
 	tpm2_readpublic() { return 1; }
-	is "unknown SRK" "" "$(foreign_tpm2_slots /dev/t)"
+	tpm2_getcap() { echo "- 0x81000010"; }
+	is "no SRK in this TPM2" "1,2,6,7" "$(foreign_tpm2_slots /dev/t)"
+	tpm2_getcap() { echo "- 0x81000001"; }
+	is "unreadable SRK" "" "$(foreign_tpm2_slots /dev/t)"
+	tpm2_getcap() { return 1; }
+	is "unreadable TPM2" "" "$(foreign_tpm2_slots /dev/t)"
 }
 
 # `set_default_entry` takes only the entries in the ESP, also those without a file
