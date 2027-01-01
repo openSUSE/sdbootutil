@@ -1062,11 +1062,13 @@ sdbootutil enroll --method tpm2 --ask-recovery-pin
 === Enroll again after a new TPM2
 
 A new motherboard, or a cleared TPM2, cannot open the old TPM2 slots.
-The devices ask for the password, or for the recovery key.  Enroll
-again, with a new recovery PIN:
+The devices ask for the password, or for the recovery key.  *status*
+says that the policy was made for another TPM2, and *update-predictions*
+fails.  Enroll again, with the same method and a new recovery PIN.  For
+example, with *tpm2+pin*:
 
 ----
-sdbootutil enroll --method tpm2 --ask-recovery-pin
+sdbootutil enroll --method tpm2+pin --ask-recovery-pin
 ----
 
 The slots and the policy of the old TPM2 are removed.  The other slots

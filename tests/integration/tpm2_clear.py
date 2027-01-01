@@ -23,7 +23,17 @@ def run(vm):
     check_boot(vm, vm.reboot())
 
     log("power cycle with a new TPM2: the password")
-    check_boot(vm, vm.power_cycle(reset_tpm=True), ("passphrase",))
+    prompts = vm.power_cycle(reset_tpm=True)
+    if len(prompts) != 1 or "passphrase" not in prompts[0]:
+        raise Failure(f"prompts on the console: {prompts}, expected one passphrase")
+    # The boot service keeps the policy, and says to enroll again
+    vm.ssh("systemctl is-active -q sdbootutil-update-predictions.service"
+           " && while systemctl is-active -q sdbootutil-update-predictions.service; do sleep 2; done", check=False)
+    if vm.ssh("systemctl show -P Result sdbootutil-update-predictions.service").stdout.strip() == "success":
+        raise Failure("the boot service did not fail with the policy of another TPM2")
+    if "ANOTHER TPM2" not in vm.ssh("sdbootutil status", check=False).stdout:
+        raise Failure("status does not say that the policy is of another TPM2")
+    vm.ssh("systemctl reset-failed sdbootutil-update-predictions.service")
 
     log("enroll the TPM2 again, with a new recovery PIN")
     r = vm.ssh(f"RECOVERY_PIN={PIN} sdbootutil enroll --method tpm2", check=False)
