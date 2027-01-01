@@ -485,9 +485,10 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
                 self.messages.clear()
         return self.wait_boot()
 
-    def power_cycle(self, reset_nvram=False, reset_tpm=False):
+    def power_cycle(self, reset_nvram=False, reset_tpm=False, vars_args=()):
         """Power off and on.  reset_nvram: the EFI variables of a new VM,
-        with the same Secure Boot keys.  reset_tpm: a new TPM2.  Returns
+        with the same Secure Boot keys.  reset_tpm: a new TPM2.
+        vars_args: a change of the EFI variables (virt-fw-vars).  Returns
         the prompts typed."""
         self.oneshot = efivar(self, "LoaderEntryOneShot")
         self.ssh("systemctl poweroff", check=False)
@@ -497,6 +498,9 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
             raise Failure("the VM did not power off in 120 s")
         if reset_nvram:
             shutil.copy(next(f[1] for f in FIRMWARE[self.secure_boot] if f[0] == self.ovmf), f"{self.work}/vars.fd")
+        if vars_args:
+            subprocess.run(["virt-fw-vars", "-i", f"{self.work}/vars.fd", "-o", f"{self.work}/vars.fd",
+                            *vars_args], check=True, capture_output=True)
         if reset_tpm:
             self.new_tpm()
         self.swtpm()
