@@ -744,11 +744,13 @@ def fde_state(vm):
     fails = [line.strip() for line in r.stdout.splitlines() if line.lstrip().startswith("FAIL")]
     if r.returncode != 0 and not fails:
         fails = [f"fde-state exits {r.returncode}: {r.stderr.strip()[-300:]}"]
-    # Issue 597.  An autofs and the mount it makes share the target
-    stacked = vm.ssh("findmnt -rno TARGET,FSTYPE | awk '$2 == \"autofs\" {a[$1]} {n[$1]++}"
-                     " END {for (t in n) if (n[t] > 1 && !(t in a)) print t}'").stdout.split()
+    # Issue 597: a mount on a copy of itself.  transactional-update apply
+    # mounts another snapshot on /etc, and mounts again what is below
+    # its new /usr and /boot
+    stacked = vm.ssh("findmnt -rno ID,PARENT,TARGET,SOURCE,FSROOT | awk '{m[$1] = $3 \" \" $4 \" \" $5; p[$1] = $2}"
+                     " END {for (i in m) if (m[p[i]] == m[i]) {split(m[i], f, \" \"); print f[1]}}'").stdout.split()
     if stacked:
-        fails.append(f"mounted more than once: {' '.join(sorted(stacked))}")
+        fails.append(f"mounted on itself: {' '.join(sorted(stacked))}")
     return fails
 
 
