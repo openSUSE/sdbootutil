@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
 #
 # One boot into an older snapshot, as from the boot menu (Tumbleweed):
-# the TPM2 opens it, and the next boot is the default snapshot again
+# the TPM2 opens it (on grub2-bls, the password: PolicyOR), and the next
+# boot is the default snapshot again
 
 import re
 
@@ -34,11 +35,25 @@ def run(vm):
         raise Failure(f"no entry for the pre snapshot {pre}")
 
     log(f"reboot once into snapshot {pre}")
+    grub = vm.ssh("sdbootutil bootloader").stdout.strip() == "grub2-bls"
     vm.ssh(f"bootctl set-oneshot {re.sub(r'[+][0-9-]+[.]conf$', '.conf', name)}")
     prompts = vm.reboot()
     # aaa_base writes /etc, read-only in a snapshot (not ours)
     vm.ssh("systemctl reset-failed create-import-pubring.service", check=False)
-    check_boot(vm, prompts)
+    if grub:
+        # PolicyOR (systemd 262): PCR 9 of grub2-bls has room for 2
+        # entries, and 643 doubles it after zypper.  Without the TPM2,
+        # the boot service cannot replace the policy, so it stays stale
+        if len(prompts) != 1 or "passphrase" not in prompts[0]:
+            raise Failure(f"prompts on the console: {prompts}, expected the password")
+        vm.ssh("for i in $(seq 60); do systemctl -q is-active sdbootutil-update-predictions.service || break;"
+               " sleep 5; done")
+        if "Error creating the systemd-pcrlock policy" not in vm.ssh(
+                "journalctl -b -o cat -u sdbootutil-update-predictions.service").stdout:
+            raise Failure("the boot service did not fail on the policy")
+        vm.ssh("systemctl reset-failed sdbootutil-update-predictions.service")
+    else:
+        check_boot(vm, prompts)
     if not booted(vm, pre):
         raise Failure(f"the root is not snapshot {pre}")
     if vm.ssh(f"rpm -q {PACKAGE}", check=False).returncode == 0:
