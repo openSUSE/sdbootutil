@@ -199,6 +199,10 @@ class VM:
         # The one-shot entry of the last reboot
         self.oneshot = ""
         self.avc = 0
+        # For the timing table (tests/timing-summary): the seconds of each
+        # boot, and when first_boot ended
+        self.boots = []
+        self.ready = None
         # What the console types at a prompt
         self.password = PASSWORD
         self.work = tempfile.mkdtemp(prefix="integration.", dir="/var/tmp")
@@ -463,6 +467,7 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
     def wait_boot(self, timeout=900):
         """Wait for the end of the boot, and for ssh.  Returns the prompts typed."""
         prompts = len(self.prompts)
+        start = time.monotonic()
         self.wait_message("READY=1", timeout)
         # qemu can lose the reply of swtpm to a TPM command (seen with
         # qemu 11.1.3).  OVMF then disables the TPM, and the boot is not
@@ -476,6 +481,7 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
             if time.monotonic() > end:
                 raise Failure("No ssh after the boot")
             time.sleep(2)
+        self.boots.append(time.monotonic() - start)
         return self.prompts[prompts:]
 
     def firmware_ran(self):
