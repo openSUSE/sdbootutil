@@ -13,8 +13,11 @@ import argparse
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import traceback
 
@@ -23,11 +26,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "int
 import vm as vmlib  # noqa: E402
 
 parser = argparse.ArgumentParser()
-parser.add_argument("scenario", nargs="?")
+parser.add_argument("scenario", nargs="*", help="one or more; several run in their own processes")
+parser.add_argument("-j", "--jobs", type=int, default=1, help="how many scenarios run at a time")
 parser.add_argument("--build", metavar="DIR", help="only build the RPMs into DIR, for --rpms")
 parser.add_argument("--image", default="tw-sdboot", help="a name of vm.IMAGES, or a qcow2 file")
 parser.add_argument("--artifacts", help="where the logs go on a failure (default: in the work directory)")
 parser.add_argument("--keep", action="store_true", help="keep the work directory")
+parser.add_argument("--cache", metavar="DIR",
+                    help="reuse the first boot of the first scenario, saved in DIR (new for each run)")
 parser.add_argument("--rpms", help="use the RPMs in this directory, instead of a build")
 parser.add_argument("--hold", action="store_true", help="on a failure, leave the VM running")
 parser.add_argument("--secure-boot", action="store_true", help="OVMF with Secure Boot and the keys of Microsoft")
@@ -41,6 +47,9 @@ if args.build:
     sys.exit(0)
 if not args.scenario:
     parser.error("a scenario is needed")
+if args.cache:
+    vmlib.CACHE = os.path.abspath(args.cache)
+    os.makedirs(vmlib.CACHE, exist_ok=True)
 
 # JOB_START: the start of the CI job, before the packages and the image
 started = time.monotonic()
@@ -54,6 +63,66 @@ if image in vmlib.IMAGES:
                        check=True)
         os.rename(f"{image}.part", image)
 
+
+def several():
+    """Run each scenario as a child, JOBS at a time, with the same RPMs.
+    Each one has its artifacts in a directory named like the CI job.
+    Returns the exit code"""
+    rpms = args.rpms
+    if not rpms:
+        rpms = tempfile.mkdtemp(prefix="integration-rpms.", dir="/var/tmp")
+        vmlib.log("building the RPMs")
+        vmlib.build_rpms(rpms)
+    opts = ["--image", args.image, "--rpms", rpms] + \
+        [f"--{n.replace('_', '-')}" for n in ("secure_boot", "xbootldr", "fido2", "keep", "hold") if getattr(args, n)]
+    for n in ("uki", "pcr_banks", "cache"):
+        if getattr(args, n):
+            opts += [f"--{n.replace('_', '-')}", getattr(args, n)]
+    suffix = f"-{args.image}" + ("-sb" if args.secure_boot else "") + ("-xbootldr" if args.xbootldr else "") + \
+        (f"-uki-{args.uki}" if args.uki else "")
+
+    # With --cache, the others wait for the first boot of the first one
+    shared = threading.Event()
+    if not args.cache:
+        shared.set()
+
+    def relay(name, p):
+        for line in p.stdout:
+            print(f"{name}: {line}", end="", flush=True)
+            if "first boot: saved in" in line or "first boot: from" in line:
+                shared.set()
+        shared.set()
+
+    todo, running, results = list(args.scenario), {}, {}
+    while todo or running:
+        while todo and len(running) < (args.jobs if shared.is_set() else 1):
+            s = todo.pop(0)
+            arts = ["--artifacts", f"{args.artifacts}/{s}{suffix}"] if args.artifacts else []
+            # The setup of the job counts once, in the first scenario
+            env = dict(os.environ)
+            if results or running:
+                env["JOB_START"] = str(time.time())
+            p = subprocess.Popen([sys.executable, os.path.abspath(__file__), s, *opts, *arts], env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            t = threading.Thread(target=relay, args=(s, p))
+            t.start()
+            running[s] = (p, t)
+        time.sleep(1)
+        for s, (p, t) in list(running.items()):
+            if p.poll() is not None:
+                t.join()
+                results[s] = p.returncode
+                del running[s]
+    if not args.rpms:
+        shutil.rmtree(rpms)
+    for s in args.scenario:
+        vmlib.log(f"{s}: {'PASS' if results[s] == 0 else 'FAIL'}")
+    return 0 if not any(results.values()) else 1
+
+
+if len(args.scenario) > 1 or args.jobs > 1:
+    sys.exit(several())
+args.scenario = args.scenario[0]
 scenario = importlib.import_module(args.scenario)
 
 

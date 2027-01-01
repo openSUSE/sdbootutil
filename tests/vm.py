@@ -7,6 +7,8 @@
 # console is read to see a passphrase prompt, and written to answer it.
 
 import base64
+import hashlib
+import json
 import os
 import re
 import shlex
@@ -106,6 +108,9 @@ printf '[main]\ndownload.use_geoip_mirror = false\ndownload.min_download_speed =
 
 OBS = "https://download.opensuse.org/repositories/home:/aplanas:/branches:/Base:/System"
 
+# The first boot to reuse (tests/integration-vm --cache), or None
+CACHE = None
+
 
 def uki_stack(uki, select=True):
     """The shell for combustion that installs what UKI="yes" or "local"
@@ -200,9 +205,12 @@ class VM:
         self.oneshot = ""
         self.avc = 0
         # For the timing table (tests/timing-summary): the seconds of each
-        # boot, and when first_boot ended
+        # boot after first_boot, and when first_boot ended
         self.boots = []
         self.ready = None
+        # The files of /run/issue.d after the first boot (the recovery
+        # key), for a VM from the cache
+        self.issue = {}
         # What the console types at a prompt
         self.password = PASSWORD
         self.work = tempfile.mkdtemp(prefix="integration.", dir="/var/tmp")
@@ -302,8 +310,51 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
         subprocess.run([mkiso, "-quiet", "-R", "-o", f"{w}/combustion.iso", "-V", "combustion", f"{w}/config"],
                        check=True)
 
-        self.new_tpm()
+    def recipe(self):
+        """The name of the first boot in CACHE: the image, the options and
+        the combustion files.  Of the RPMs only the names: they have the
+        build time"""
+        h = hashlib.sha256(repr((os.path.basename(self.image), os.path.getsize(self.image), self.secure_boot,
+                                 self.xbootldr, self.data_disk, self.pcr_banks)).encode())
+        for root, _, files in sorted(os.walk(f"{self.work}/config")):
+            for n in sorted(files):
+                h.update(n.encode())
+                if not n.endswith(".rpm"):
+                    h.update(open(os.path.join(root, n), "rb").read())
+        return f"{CACHE}/{h.hexdigest()[:16]}"
+
+    def save(self, path):
+        """Copy the VM, powered off, into path.  Another VM can already
+        have saved it"""
+        tmp = tempfile.mkdtemp(prefix=".", dir=CACHE)
+        for f in ("disk.qcow2", "data.qcow2", "vars.fd", "id", "id.pub", "combustion.iso"):
+            if os.path.exists(f"{self.work}/{f}"):
+                shutil.copy(f"{self.work}/{f}", tmp)
+        shutil.copytree(f"{self.work}/tpm", f"{tmp}/tpm")
+        with open(f"{tmp}/issue.json", "w") as f:
+            json.dump(self.issue, f)
+        try:
+            os.rename(tmp, path)
+        except OSError:
+            shutil.rmtree(tmp)
+        # tests/integration-vm starts the other scenarios on this line
+        log(f"first boot: saved in {path}")
+
+    def restore(self, path):
+        """Start from the VM in path.  The disks are overlays of its disks"""
+        w = self.work
+        for f in ("disk.qcow2", "data.qcow2"):
+            if os.path.exists(f"{path}/{f}"):
+                os.remove(f"{w}/{f}")
+                subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", f"{path}/{f}", "-F", "qcow2",
+                                f"{w}/{f}"], check=True)
+        for f in ("vars.fd", "id", "id.pub", "combustion.iso"):
+            shutil.copy(f"{path}/{f}", w)
+        shutil.copytree(f"{path}/tpm", f"{w}/tpm")
+        with open(f"{path}/issue.json") as f:
+            self.issue = json.load(f)
         self.swtpm()
+        self.start()
 
     def new_tpm(self):
         """A TPM2 state never used: no keys, no NV index."""
@@ -503,17 +554,19 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
                 self.messages.clear()
         return self.wait_boot()
 
-    def power_cycle(self, reset_nvram=False, reset_tpm=False, vars_args=()):
+    def power_cycle(self, reset_nvram=False, reset_tpm=False, vars_args=(), save=None):
         """Power off and on.  reset_nvram: the EFI variables of a new VM,
         with the same Secure Boot keys.  reset_tpm: a new TPM2.
-        vars_args: a change of the EFI variables (virt-fw-vars).  Returns
-        the prompts typed."""
+        vars_args: a change of the EFI variables (virt-fw-vars).  save:
+        where to copy the VM while it is off.  Returns the prompts typed."""
         self.oneshot = efivar(self, "LoaderEntryOneShot")
         self.ssh("systemctl poweroff", check=False)
         try:
             self.qemu.wait(120)
         except subprocess.TimeoutExpired:
             raise Failure("the VM did not power off in 120 s")
+        if save:
+            self.save(save)
         if reset_nvram:
             shutil.copy(next(f[1] for f in FIRMWARE[self.secure_boot] if f[0] == self.ovmf), f"{self.work}/vars.fd")
         if vars_args:

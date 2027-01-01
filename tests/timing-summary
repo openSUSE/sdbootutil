@@ -3,33 +3,29 @@
 # SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
 #
 # Summarise where the time of the integration tests goes, in markdown
-# for the summary of a GitHub run.  One line per job, the slowest
-# first, and the share of each part in all the jobs.
+# for the summary of a GitHub run.  One line per scenario, the slowest
+# first, and the share of each part in all of them.
 #
 # Usage:
 #   tests/timing-summary DIR...
 #
-# Each DIR has the timing.json of one job (tests/integration-vm
-# --artifacts).  The name of DIR is the name of the job, without an
-# "avc-" prefix.
+# Each DIR has the timing.json of one scenario (tests/integration-vm
+# --artifacts).  The name of DIR names the scenario.
 #
-# setup: the job before the test (packages, image).  first boot: the
-# VM until the TPM2 is enrolled.  boots: the other boots.  rest: the
+# setup: the job before the test (packages, image), in the first
+# scenario of a job.  first boot: the VM until the TPM2 is enrolled, or
+# a copy of it and a cold boot.  boots: the other boots.  rest: the
 # commands of the scenario
 
 import json
 import os
 import sys
 
-# max-parallel of .github/workflows/integration.yml
-PARALLEL = 4
-
 
 def parts(t):
-    boots = t["boots"][1:] if t["first_boot"] is not None else t["boots"]
     first = t["first_boot"] or 0
-    return {"setup": t["setup"], "first boot": first, "boots": sum(boots),
-            "rest": t["total"] - first - sum(boots)}, len(boots)
+    return {"setup": t["setup"], "first boot": first, "boots": sum(t["boots"]),
+            "rest": t["total"] - first - sum(t["boots"])}, len(t["boots"])
 
 
 def mmss(s):
@@ -45,19 +41,19 @@ def main(dirs):
         with open(path) as f:
             t = json.load(f)
         p, n = parts(t)
-        rows.append((sum(p.values()), os.path.basename(os.path.normpath(d)).removeprefix("avc-"), t["result"], p, n))
+        rows.append((sum(p.values()), os.path.basename(os.path.normpath(d)), t["result"], p, n))
     if not rows:
         return
     rows.sort(key=lambda r: -r[0])
     total = sum(r[0] for r in rows)
     share = {k: sum(r[3][k] for r in rows) for k in rows[0][3]}
     print("## Time\n")
-    print(f"{len(rows)} jobs, {mmss(total)} in all, about {mmss(total / PARALLEL)} with {PARALLEL} at a time.  "
+    print(f"{len(rows)} scenarios, {mmss(total)} in all.  "
           + ", ".join(f"{k} {100 * v / total:.0f}%" for k, v in share.items()) + ".\n")
-    print("| job | result | time | setup | first boot | boots | rest |")
+    print("| scenario | result | time | setup | first boot | boots | rest |")
     print("|---|---|---|---|---|---|---|")
-    for s, job, result, p, n in rows:
-        print(f"| {job} | {result} | {mmss(s)} | {mmss(p['setup'])} | {mmss(p['first boot'])} | "
+    for s, name, result, p, n in rows:
+        print(f"| {name} | {result} | {mmss(s)} | {mmss(p['setup'])} | {mmss(p['first boot'])} | "
               f"{mmss(p['boots'])} ({n}) | {mmss(p['rest'])} |")
 
 
