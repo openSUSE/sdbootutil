@@ -69,6 +69,8 @@ jobs:
           - {scenario: tpm2_clear, image: tw-sdboot}
           - {scenario: tpm2_clear, image: tw-grub-bls}
           - {scenario: tpm2_clear, image: tw-sdboot, uki: local}
+          - {scenario: secure_boot_off, image: tw-sdboot, secure-boot: true}
+          - {scenario: secure_boot_off, image: tw-grub-bls, secure-boot: true}
           - {scenario: cmdline, image: tw-sdboot}
           - {scenario: cmdline, image: tw-grub-bls}
           - {scenario: measured_os, image: tw-sdboot}
@@ -109,7 +111,7 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm genisoimage socat
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm genisoimage socat python3-virt-firmware
           sudo modprobe vhost_vsock
           sudo chmod 666 /dev/vhost-vsock
       - uses: actions/checkout@v5
