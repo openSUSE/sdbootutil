@@ -74,6 +74,9 @@ jobs:
           - {scenario: methods_change, image: tw-sdboot}
           - {scenario: old_snapshot, image: tw-sdboot}
           - {scenario: old_snapshot, image: tw-grub-bls}
+          - {scenario: cmdline_dropin, image: tw-sdboot}
+          - {scenario: cmdline_dropin, image: tw-grub-bls}
+          - {scenario: cmdline_dropin, image: tw-sdboot, uki: local}
           - {scenario: cmdline, image: tw-sdboot}
           - {scenario: cmdline, image: tw-grub-bls}
           - {scenario: measured_os, image: tw-sdboot}
