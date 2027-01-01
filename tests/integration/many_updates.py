@@ -11,7 +11,7 @@ from tu_rollback import tu
 from vm import Failure, check_boot, check_state, log
 
 RUNS = 5
-NESTED = "/var/lib/integration-nested"
+NESTED = ("/var/lib/integration-nested", "/home/integration-nested")
 
 
 # After the predictions that the run started.  Services with PrivateTmp
@@ -20,7 +20,7 @@ def footprint(vm, esp):
     vm.ssh("for i in $(seq 60); do systemctl -q is-active sdbootutil-update-predictions.timer"
            " sdbootutil-update-predictions.service || break; sleep 5; done")
     cmd = ("echo mounts $(findmnt -rn | wc -l); echo loop $(losetup -nl | wc -l); echo dm $(dmsetup ls | wc -l);"
-           f" echo nested $(findmnt -rno TARGET | grep -cx {NESTED});"
+           + "".join(f" echo nested {t} $(findmnt -rno TARGET | grep -cx {t});" for t in NESTED) +
            " find /tmp /var/tmp /run/sdbootutil -mindepth 1 -maxdepth 1 ! -name 'systemd-private-*' -printf 'file %p\\n' 2> /dev/null;")
     if esp:
         cmd += " echo esp $(find /boot/efi -type f | wc -l)"
@@ -42,8 +42,9 @@ def run(vm):
             vm.ssh(f"sdbootutil mkinitrd {snap} > /root/mkinitrd.log 2>&1 || {{ tail -20 /root/mkinitrd.log; exit 1; }}")
         # On MicroOS each run is a new snapshot, with its files in the ESP
         now = footprint(vm, not transactional)
-        if "nested 1" not in now:
-            raise Failure(f"{NESTED} is not mounted once after run {i}")
+        wrong = [t for t in NESTED if f"nested {t} 1" not in now]
+        if wrong:
+            raise Failure(f"not mounted once after run {i}: {' '.join(wrong)}")
         if first is None:
             first = now
         elif now != first:
