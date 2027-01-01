@@ -88,14 +88,18 @@ printf '%s' "$PASSWORD" | cryptsetup luksFormat -q --pbkdf pbkdf2 --pbkdf-force-
 echo "data UUID=$(cryptsetup luksUUID "$data") none" >> /etc/crypttab
 """
 
-# An ext4 file system below /var, in the fstab.  The chroot of a new
-# snapshot binds it separately (issue 597).  Combustion may not mount /var
-NESTED = r"""# TEST ONLY: a mount below another mount
+# Ext4 file systems below /var and /home, in the fstab.  The chroot of a
+# new snapshot binds them separately (issue 597).  Combustion may not
+# mount /var
+NESTED = r"""# TEST ONLY: mounts below other mounts
 umount_var=
 mountpoint -q /var || { mount /var && umount_var=1; }
-truncate -s 16M /var/lib/integration-nested.img && mkfs.ext4 -q /var/lib/integration-nested.img || exit 1
+for img in /var/lib/integration-nested.img /var/lib/integration-nested-home.img; do
+	truncate -s 16M "$img" && mkfs.ext4 -q "$img" || exit 1
+done
 [ -z "$umount_var" ] || umount /var
 echo "/var/lib/integration-nested.img /var/lib/integration-nested ext4 loop 0 0" >> /etc/fstab
+echo "/var/lib/integration-nested-home.img /home/integration-nested ext4 loop 0 0" >> /etc/fstab
 """
 
 # zypp sends every download to the geoip mirror, even a very slow one.
