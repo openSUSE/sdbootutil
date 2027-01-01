@@ -4,7 +4,8 @@
 # Many initrds of another snapshot without a reboot, built in its
 # chroot: "transactional-update initrd" (MicroOS), "sdbootutil
 # mkinitrd" on a snapper snapshot (Tumbleweed).  Mounts, devices and
-# temporary files do not grow (issue 597 stacked a mount at each run)
+# temporary files do not grow (issue 597 stacked a mount at each run).
+# The mounts of a container host are there too
 
 from enroll import first_boot
 from tu_rollback import tu
@@ -12,6 +13,15 @@ from vm import Failure, check_boot, check_state, log
 
 RUNS = 5
 NESTED = ("/var/lib/integration-nested", "/home/integration-nested")
+# Below an ext4 mount, so the chroot binds the binds too
+MOUNTS = r"""set -e
+d=/var/lib/integration-nested
+mkdir -p $d/src $d/ovl/lower $d/ovl/upper $d/ovl/work $d/ovl/merged
+mount -t overlay overlay -o lowerdir=$d/ovl/lower,upperdir=$d/ovl/upper,workdir=$d/ovl/work $d/ovl/merged
+for i in $(seq 20); do mkdir -p $d/bind$i && mount --bind $d/src $d/bind$i; done
+systemd-mount --automount=yes --type=tmpfs tmpfs /var/lib/integration-auto
+ls /var/lib/integration-auto > /dev/null
+"""
 
 
 # After the predictions that the run started.  Services with PrivateTmp
@@ -32,6 +42,8 @@ def run(vm):
     transactional = vm.ssh("findmnt -no OPTIONS /").stdout.startswith("ro")
     if not transactional:
         snap = vm.ssh("snapper create -p -c number -d integration").stdout.strip()
+    log("an overlay, 20 binds and an automount")
+    vm.ssh(MOUNTS)
     first = None
     for i in range(1, RUNS + 1):
         if transactional:
