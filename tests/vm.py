@@ -86,6 +86,16 @@ printf '%s' "$PASSWORD" | cryptsetup luksFormat -q --pbkdf pbkdf2 --pbkdf-force-
 echo "data UUID=$(cryptsetup luksUUID "$data") none" >> /etc/crypttab
 """
 
+# An ext4 file system below /var, in the fstab.  The chroot of a new
+# snapshot binds it separately (issue 597).  Combustion may not mount /var
+NESTED = r"""# TEST ONLY: a mount below another mount
+umount_var=
+mountpoint -q /var || { mount /var && umount_var=1; }
+truncate -s 16M /var/lib/integration-nested.img && mkfs.ext4 -q /var/lib/integration-nested.img || exit 1
+[ -z "$umount_var" ] || umount /var
+echo "/var/lib/integration-nested.img /var/lib/integration-nested ext4 loop 0 0" >> /etc/fstab
+"""
+
 # zypp sends every download to the geoip mirror, even a very slow one.
 # Without it, download.opensuse.org picks a mirror for each file, and a
 # transfer slower than 100 KB/s for 60 s fails
@@ -210,7 +220,7 @@ class VM:
     def combustion(self, script, version):
         script = script.replace("# combustion: prepare", "# combustion: prepare network", 1)
         lines = script.rstrip("\n").split("\n")
-        block = (XBOOTLDR if self.xbootldr else "") + (DATA_DISK if self.data_disk else "") + ZYPP + f"""# TEST ONLY: the package under test, ssh over vsock, the serial console
+        block = (XBOOTLDR if self.xbootldr else "") + (DATA_DISK if self.data_disk else "") + NESTED + ZYPP + f"""# TEST ONLY: the package under test, ssh over vsock, the serial console
 # The built subpackages that the image has
 sel=()
 for f in rpms/*.rpm; do
@@ -669,11 +679,17 @@ def check_boot(vm, prompts, expect=()):
 
 def fde_state(vm):
     """The failures of tests/fde-state check: the ESP matches the
-    snapshots and the kernels, and the TPM2 still opens the devices."""
+    snapshots and the kernels, the TPM2 still opens the devices, and no
+    mount is stacked on itself."""
     r = vm.ssh("bash -s check", input=open(f"{TOP}/tests/fde-state").read(), check=False)
     fails = [line.strip() for line in r.stdout.splitlines() if line.lstrip().startswith("FAIL")]
     if r.returncode != 0 and not fails:
         fails = [f"fde-state exits {r.returncode}: {r.stderr.strip()[-300:]}"]
+    # Issue 597.  An autofs and the mount it makes share the target
+    stacked = vm.ssh("findmnt -rno TARGET,FSTYPE | awk '$2 == \"autofs\" {a[$1]} {n[$1]++}"
+                     " END {for (t in n) if (n[t] > 1 && !(t in a)) print t}'").stdout.split()
+    if stacked:
+        fails.append(f"mounted more than once: {' '.join(sorted(stacked))}")
     return fails
 
 
