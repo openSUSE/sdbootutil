@@ -6494,6 +6494,7 @@ t_status_policy_rules()
 	next_boot_uki() { [ -n "$t_next_uki" ]; }
 	pcr15_measured() { [ -n "$t_measured" ]; }
 	pcrlock() { return 1; }
+	other_tpm_srk() { false; }
 	local out
 	# The next boot is a kernel and an initrd: the policy can bind PCR 9 and 11
 	out="$(status_policy 2>&1)"
@@ -6505,6 +6506,24 @@ t_status_policy_rules()
 	out="$(status_policy 2>&1)"
 	says "UKI next, PCR 9" "$out" "while the UKIs are selected"
 	says "UKI next, PCR 11" "$out" "PCR 11, 15 cannot be in"
+	other_tpm_srk() { :; }
+	says "another TPM2" "$(status_policy 2>&1)" "MADE FOR ANOTHER TPM2"
+	return 0
+}
+
+# `generate_tpm2_predictions_pcrlock` does not update a policy of another TPM2
+# shellcheck disable=SC2329  # called by the sourced library
+t_predictions_other_tpm()
+{
+	load
+	scratch_dir /var/lib/systemd
+	echo '{"srkHandle": "x"}' > /var/lib/systemd/pcrlock.json
+	other_tpm_srk() { :; }
+	select_entries_for_prediction() { echo "PREDICTED"; }
+	local out
+	out="$(generate_tpm2_predictions_pcrlock 2>&1)" && fail "the prediction did not fail"
+	says "refused" "$out" "made for another TPM2"
+	says_not "before the prediction" "$out" "PREDICTED"
 	return 0
 }
 
@@ -7671,6 +7690,7 @@ done <<-'EOF'
 	t_pcrlock_file_cache        a cached variation is written also when its directory is gone; another systemd misses it
 	t_list_devices_none         list-devices without encrypted devices lists nothing and succeeds
 	t_status_policy_rules       status leaves PCRs out of the policy by the rules of the prediction
+	t_predictions_other_tpm     generate_tpm2_predictions_pcrlock does not update a policy of another TPM2
 	t_snapshot_ids_for_prediction the snapshots of the prediction, in order and without repeats
 	t_pcrlock_policy_pcrs       pcrlock_policy_pcrs leaves out PCR 11 with the UKIs, and PCR 15 also when a device measures
 	t_pcr15_measured            pcr15_measured finds a device that measures, not a comment

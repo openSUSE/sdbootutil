@@ -6990,6 +6990,13 @@ generate_tpm2_predictions_pcrlock()
 
 	info "Generating TPM2 predictions"
 
+	# A new NVIndex needs a new recovery PIN.  In the boot service it
+	# would go to the journal, so only enroll makes one
+	if other_tpm_policy /var/lib/systemd/pcrlock.json; then
+		warn "The TPM2 policy was made for another TPM2.  Enroll the TPM2 again, with the same method (tpm2, tpm2+pin or tpm2+fido2) and --ask-recovery-pin"
+		return 1
+	fi
+
 	select_entries_for_prediction
 
 	# For a UKI, PCR 9 has the cpio archives that systemd-stub
@@ -8037,6 +8044,12 @@ foreign_tpm2_slots()
 	done < <(luks_header "$1" | jq -r '.tokens[] | select(.type == "systemd-tpm2" and .tpm2_srk)
 		| [(.keyslots | join(",")), .tpm2_srk] | @tsv')
 	echo "$found"
+}
+
+# Whether the pcrlock policy $1 names the SRK of another TPM2
+other_tpm_policy()
+{
+	[ -s "$1" ] && other_tpm_srk "$(jq -r '.srkHandle // empty' "$1")"
 }
 
 # The kinds of the TPM2 slots, for --wipe-slot.  A TPM2 slot replaces
@@ -9388,8 +9401,7 @@ enroll()
 		# initrd puts in /run first (dracut-pcr-signature)
 		local policy
 		for policy in /run/systemd/pcrlock.json /var/lib/systemd/pcrlock.json "${esp_root}${esp_dst}/pcrlock.json"; do
-			[ -s "$policy" ] || continue
-			other_tpm_srk "$(jq -r '.srkHandle // empty' "$policy")" || continue
+			other_tpm_policy "$policy" || continue
 			info "Removing $policy, made for another TPM2"
 			rm -f "$policy"
 		done
@@ -9861,6 +9873,10 @@ status_policy()
 
 	[ -n "$have_policy" ] || {
 		status_row "Policy" "$status_policy_backend, the PCRs it binds are unknown"
+		return 0
+	}
+	! other_tpm_policy "$policy" || {
+		status_row "Policy" "$status_policy_backend, MADE FOR ANOTHER TPM2: enroll the TPM2 again"
 		return 0
 	}
 
