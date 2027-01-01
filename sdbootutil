@@ -2662,13 +2662,12 @@ mount_chroot()
 
 	# dracut finds the type of the root from the mounts in the chroot
 	findmnt -o TARGET,FSTYPE,FSROOT -Rv --json / > "$tmpdir/mounts"
-	mount --bind "$snapshot_dir" "$snapshot_dir"
-	# The bind is a peer of the shared /.snapshots mount.  Without
-	# this, every mount below it would also appear on the host
-	mount --make-slave "$snapshot_dir"
+	# Every bind is a slave.  A peer of a shared host mount would put on
+	# the host every mount made below it (issue 597)
+	mount --bind --make-slave "$snapshot_dir" "$snapshot_dir"
 	# Set before the mounts, so cleanup undoes them on a failure
 	chroot_dir="$snapshot_dir"
-	local target fstype fsroot
+	local target fstype fsroot i
 	while IFS=$'\t' read -r target fstype fsroot; do
 		[ "$fstype" = "btrfs" ] || [ "$fstype" = "vfat" ] || [ "$fstype" = "xfs" ] || [[ "$fstype" == ext* ]] || continue
 		[ "$target" != "/" ] || continue
@@ -2685,20 +2684,17 @@ mount_chroot()
 			dbg "Skipping $target, not present in $snapshot_dir"
 			continue
 		fi
-		mountpoint --quiet "$snapshot_dir$target" || {
-			mount --bind "$target" "$snapshot_dir$target"
-			mount --make-slave "$snapshot_dir$target"
-		}
+		mountpoint --quiet "$snapshot_dir$target" || mount --bind --make-slave "$target" "$snapshot_dir$target"
 	done < <(jq -r '..|objects|select(has("target"))|[.target,.fstype,.fsroot]|@tsv' "$tmpdir/mounts")
 	rm "$tmpdir/mounts"
 
 	mount -t tmpfs -o size=10m tmpfs "$snapshot_dir/run"
 	if [ -e /run/systemd/journal ]; then
 		mkdir -p "$snapshot_dir/run/systemd/journal"
-		mount --bind /run/systemd/journal "$snapshot_dir/run/systemd/journal"
+		mount --bind --make-slave /run/systemd/journal "$snapshot_dir/run/systemd/journal"
 	fi
 	for i in proc dev sys tmp; do
-		mount --bind "/$i" "$snapshot_dir/$i"
+		mount --bind --make-slave "/$i" "$snapshot_dir/$i"
 	done
 }
 
@@ -2706,9 +2702,9 @@ umount_chroot()
 {
 	local snapshot_dir="$1"
 
-	# The binds are peers of the host mounts, so they get its new mounts (a
-	# FUSE mount in /home).  Unmounting those copies would unmount the
-	# originals (issue 459)
+	# The binds get the new host mounts (a FUSE mount in /home).  From a
+	# peer, unmounting those copies would unmount the originals (issue
+	# 459).  The binds are slaves already: this covers a new one that is not
 	mount --make-rslave "$snapshot_dir"
 	umount -R "$snapshot_dir"
 	chroot_dir=
