@@ -79,6 +79,8 @@ jobs:
           - {scenario: cmdline_dropin, image: tw-sdboot, uki: local}
           - {scenario: portable, image: tw-sdboot}
           - {scenario: portable, image: tw-grub-bls}
+          - {scenario: nested_mount, image: microos-sdboot}
+          - {scenario: nested_mount, image: microos-grub-bls}
           - {scenario: cmdline, image: tw-sdboot}
           - {scenario: cmdline, image: tw-grub-bls}
           - {scenario: measured_os, image: tw-sdboot}
