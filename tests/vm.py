@@ -286,11 +286,16 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
         subprocess.run([mkiso, "-quiet", "-R", "-o", f"{w}/combustion.iso", "-V", "combustion", f"{w}/config"],
                        check=True)
 
-        os.makedirs(f"{w}/tpm")
-        if self.pcr_banks:
-            subprocess.run(["swtpm_setup", "--tpm2", "--tpmstate", f"{w}/tpm", "--pcr-banks", self.pcr_banks],
-                           check=True, capture_output=True)
+        self.new_tpm()
         self.swtpm()
+
+    def new_tpm(self):
+        """A TPM2 state never used: no keys, no NV index."""
+        shutil.rmtree(f"{self.work}/tpm", ignore_errors=True)
+        os.makedirs(f"{self.work}/tpm")
+        if self.pcr_banks:
+            subprocess.run(["swtpm_setup", "--tpm2", "--tpmstate", f"{self.work}/tpm", "--pcr-banks",
+                            self.pcr_banks], check=True, capture_output=True)
 
     # --terminate: it ends with qemu
     def swtpm(self):
@@ -480,9 +485,10 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
                 self.messages.clear()
         return self.wait_boot()
 
-    def power_cycle(self, reset_nvram=False):
+    def power_cycle(self, reset_nvram=False, reset_tpm=False):
         """Power off and on.  reset_nvram: the EFI variables of a new VM,
-        with the same Secure Boot keys.  Returns the prompts typed."""
+        with the same Secure Boot keys.  reset_tpm: a new TPM2.  Returns
+        the prompts typed."""
         self.oneshot = efivar(self, "LoaderEntryOneShot")
         self.ssh("systemctl poweroff", check=False)
         try:
@@ -491,6 +497,8 @@ sed -i -e 's/ *console=[^ ]*//g' -e 's/$/ console=tty0 console=ttyS0,115200/' /e
             raise Failure("the VM did not power off in 120 s")
         if reset_nvram:
             shutil.copy(next(f[1] for f in FIRMWARE[self.secure_boot] if f[0] == self.ovmf), f"{self.work}/vars.fd")
+        if reset_tpm:
+            self.new_tpm()
         self.swtpm()
         with self.lock:
             self.messages.clear()
