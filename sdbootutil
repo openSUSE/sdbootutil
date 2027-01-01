@@ -8010,13 +8010,17 @@ knows_tpm2_fido2()
 
 # Whether a serialized handle (base64, from a token or pcrlock.json) is
 # the SRK of another TPM2: it stores the handle and the name of the key.
-# False if the SRK of this TPM2 cannot be read, or for a key that is
-# not an SRK
+# False if the TPM2 cannot be read, or for a key that is not an SRK
 other_tpm_srk()
 {
 	local srk handle
 	srk="$(tpm2_readpublic -c 0x81000001 2> /dev/null | sed -n 's/^name: //p')"
-	[ -n "$srk" ] || return 1
+	# A new TPM2 gets the SRK at its first seal.  Without the SRK, this TPM2
+	# sealed nothing
+	if [ -z "$srk" ]; then
+		handle="$(tpm2_getcap handles-persistent 2> /dev/null)" || return 1
+		[[ "$handle" != *0x81000001* ]] || return 1
+	fi
 	handle="$(base64 -d <<< "$1" 2> /dev/null | od -An -tx1 -v -N40 | tr -d ' \n')"
 	[[ "$handle" == 810000010022* ]] && [ "${handle:12:68}" != "$srk" ]
 }
