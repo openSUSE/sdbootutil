@@ -2685,7 +2685,10 @@ mount_chroot()
 			dbg "Skipping $target, not present in $snapshot_dir"
 			continue
 		fi
-		mountpoint --quiet "$snapshot_dir$target" || mount --bind "$target" "$snapshot_dir$target"
+		mountpoint --quiet "$snapshot_dir$target" || {
+			mount --bind "$target" "$snapshot_dir$target"
+			mount --make-slave "$snapshot_dir$target"
+		}
 	done < <(jq -r '..|objects|select(has("target"))|[.target,.fstype,.fsroot]|@tsv' "$tmpdir/mounts")
 	rm "$tmpdir/mounts"
 
