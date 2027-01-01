@@ -66,6 +66,9 @@ jobs:
           - {scenario: kernel_update, image: microos-sdboot}
           - {scenario: update, image: tw-sdboot}
           - {scenario: update, image: microos-sdboot}
+          - {scenario: tpm2_clear, image: tw-sdboot}
+          - {scenario: tpm2_clear, image: tw-grub-bls}
+          - {scenario: tpm2_clear, image: tw-sdboot, uki: local}
           - {scenario: cmdline, image: tw-sdboot}
           - {scenario: cmdline, image: tw-grub-bls}
           - {scenario: measured_os, image: tw-sdboot}
